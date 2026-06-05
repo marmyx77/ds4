@@ -61,6 +61,14 @@ void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts);
 uint64_t ds4_gpu_recommended_working_set_size(void);
 uint32_t ds4_gpu_stream_expert_cache_configured_count(void);
 uint32_t ds4_gpu_stream_expert_cache_current_count(void);
+
+/* Cumulative routed-expert streaming counters since model load. Snapshot the
+   delta across exactly the decode loop to attribute the SSD stall to generation:
+   ds4_gpu_print_memory_report() prints at graph boundaries and so conflates
+   prefill with decode. Any out pointer may be NULL. Zero on non-streaming or
+   non-Metal backends. */
+void ds4_gpu_stream_expert_cache_stats(uint64_t *hits, uint64_t *misses,
+                                       double *missing_wait_ms, double *pread_ms);
 uint32_t ds4_gpu_stream_expert_cache_budget_for_expert_size(
         uint64_t gate_expert_bytes,
         uint64_t down_expert_bytes);

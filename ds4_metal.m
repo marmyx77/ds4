@@ -7159,6 +7159,17 @@ uint32_t ds4_gpu_stream_expert_cache_current_count(void) {
     return g_stream_expert_cache_entry_count;
 }
 
+void ds4_gpu_stream_expert_cache_stats(uint64_t *hits, uint64_t *misses,
+                                       double *missing_wait_ms, double *pread_ms) {
+    if (hits) *hits = g_stream_expert_cache_hits;
+    if (misses) *misses = g_stream_expert_cache_misses;
+    /* missing_wait is the GPU-idle wait forced before the missing-expert matmul on
+       the split-deferred decode path; pread is total SSD read time. Together they
+       bound the exposed decode stall a higher hit-rate is meant to remove. */
+    if (missing_wait_ms) *missing_wait_ms = g_stream_expert_timing_split_missing_wait_ms;
+    if (pread_ms) *pread_ms = g_stream_expert_cache_pread_ms;
+}
+
 uint32_t ds4_gpu_stream_expert_cache_budget_for_expert_size(
         uint64_t gate_expert_bytes,
         uint64_t down_expert_bytes) {

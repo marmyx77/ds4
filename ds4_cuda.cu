@@ -1800,6 +1800,15 @@ extern "C" uint32_t ds4_gpu_stream_expert_cache_current_count(void) {
     return 0;
 }
 
+extern "C" void ds4_gpu_stream_expert_cache_stats(uint64_t *hits, uint64_t *misses,
+                                                  double *missing_wait_ms,
+                                                  double *pread_ms) {
+    if (hits) *hits = 0;
+    if (misses) *misses = 0;
+    if (missing_wait_ms) *missing_wait_ms = 0.0;
+    if (pread_ms) *pread_ms = 0.0;
+}
+
 extern "C" uint32_t ds4_gpu_stream_expert_cache_budget_for_expert_size(
         uint64_t gate_expert_bytes,
         uint64_t down_expert_bytes) {
