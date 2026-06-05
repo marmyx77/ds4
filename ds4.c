@@ -18118,6 +18118,109 @@ static bool metal_graph_encode_layer_batch(
     return ok;
 }
 
+/* ---- SSD streaming routed-expert prefetch --------------------------------- *
+ * Decode stalls on the slowest missing-expert SSD read in each MoE layer, and the
+ * implemented split-deferred overlap only hides it behind one token's shared +
+ * resident matmul (a few small GEMVs). We widen that window without touching the
+ * single-slot install path: issue F_RDADVISE willneed hints for experts we can
+ * name BEFORE a layer runs, so the OS pulls them into the unified-memory page
+ * cache and the per-layer pread hits warm cache instead of cold SSD.
+ *   #2 Hash-routed early layers: exact, from the token-id table, at token top.
+ *   #1 Learned layers: predicted from the previous token's per-layer routing
+ *      (strong step-to-step MoE locality), prefetched a few layers ahead while
+ *      the current layers compute.
+ * Both are advisory only: the real pread still loads the correct experts, so a
+ * wrong prediction only wastes a hint and never changes decode output. */
+#define DS4_STREAM_PREFETCH_LAYERS_AHEAD 2u
+
+static int32_t g_decode_prev_selected[DS4_MAX_LAYER][DS4_MAX_EXPERT_USED];
+static bool    g_decode_prev_selected_valid;
+
+static void metal_graph_stream_prefetch_experts(
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const int32_t           *expert_ids,
+        uint32_t                 n_experts) {
+    if (!model || !layer ||
+        !layer->ffn_gate_exps || !layer->ffn_up_exps || !layer->ffn_down_exps) {
+        return;
+    }
+    const uint64_t gate_expert_bytes =
+        (uint64_t)layer->ffn_gate_exps->dim[1] *
+        routed_expert_row_bytes(layer->ffn_gate_exps);
+    const uint64_t down_expert_bytes =
+        (uint64_t)layer->ffn_down_exps->dim[1] *
+        routed_expert_row_bytes(layer->ffn_down_exps);
+    if (gate_expert_bytes == 0 || down_expert_bytes == 0) return;
+    for (uint32_t i = 0; i < n_experts; i++) {
+        const int32_t id = expert_ids[i];
+        if (id < 0 || (uint32_t)id >= DS4_N_EXPERT) continue;
+        const uint64_t expert_id = (uint64_t)id;
+        if (expert_id > UINT64_MAX / gate_expert_bytes ||
+            expert_id > UINT64_MAX / down_expert_bytes) {
+            continue;
+        }
+        const uint64_t gate_rel = expert_id * gate_expert_bytes;
+        const uint64_t down_rel = expert_id * down_expert_bytes;
+        metal_graph_stream_readahead_range_impl(
+            model, layer->ffn_gate_exps->abs_offset + gate_rel, gate_expert_bytes, true);
+        metal_graph_stream_readahead_range_impl(
+            model, layer->ffn_up_exps->abs_offset + gate_rel, gate_expert_bytes, true);
+        metal_graph_stream_readahead_range_impl(
+            model, layer->ffn_down_exps->abs_offset + down_rel, down_expert_bytes, true);
+    }
+}
+
+/* #2: prefetch the hash-routed early layers exactly, from the token id. */
+static void metal_graph_stream_prefetch_hash_layers(
+        const ds4_model   *model,
+        const ds4_weights *weights,
+        int                token) {
+    for (uint32_t il = 0; il < DS4_N_HASH_LAYER && il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *layer = &weights->layer[il];
+        if (!layer->ffn_gate_tid2eid) continue;
+        int     selected[DS4_MAX_EXPERT_USED];
+        int32_t selected_i32[DS4_MAX_EXPERT_USED];
+        layer_hash_selected_experts(selected, model, layer, token);
+        for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
+            selected_i32[i] = (int32_t)selected[i];
+        }
+        metal_graph_stream_prefetch_experts(model, layer, selected_i32,
+                                            DS4_N_EXPERT_USED);
+    }
+}
+
+/* #1: prefetch one learned layer from the previous token's routing. The hash
+   layers are handled exactly above, so skip them here. */
+static void metal_graph_stream_prefetch_predicted_layer(
+        const ds4_model   *model,
+        const ds4_weights *weights,
+        uint32_t           il) {
+    if (!g_decode_prev_selected_valid ||
+        il < DS4_N_HASH_LAYER || il >= DS4_N_LAYER) {
+        return;
+    }
+    metal_graph_stream_prefetch_experts(model, &weights->layer[il],
+                                        g_decode_prev_selected[il],
+                                        DS4_N_EXPERT_USED);
+}
+
+/* #1: record the experts a layer actually used this token, to predict the next.
+   Reads the routed-MoE selected override that every streaming decode path sets
+   before the routed matmul; advisory only, so an occasionally stale read is
+   harmless. */
+static void metal_graph_stream_capture_selected(uint32_t il) {
+    if (il >= DS4_MAX_LAYER) return;
+    int32_t selected[DS4_MAX_EXPERT_USED];
+    const uint32_t n =
+        ds4_gpu_routed_moe_get_selected_override(selected, DS4_N_EXPERT_USED);
+    if (n == 0) return;
+    for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
+        g_decode_prev_selected[il][i] = i < n ? selected[i] : -1;
+    }
+    if (il + 1u >= DS4_N_LAYER) g_decode_prev_selected_valid = true;
+}
+
 static bool metal_graph_eval_token_raw_swa_streaming(
         ds4_gpu_graph *g,
         const ds4_model       *model,
@@ -18154,6 +18257,15 @@ static bool metal_graph_eval_token_raw_swa_streaming(
     if (ok && !static_decode_map && DS4_N_LAYER > 0) {
         metal_graph_stream_readahead_layer_decode(model, weights, 0);
     }
+    if (ok && g->ssd_streaming) {
+        /* Warm the hash-layer experts exactly (#2) and the first learned layers
+           predictively (#1 prime), before embed and the layer loop even start. */
+        metal_graph_stream_prefetch_hash_layers(model, weights, token);
+        for (uint32_t a = 0; a < DS4_STREAM_PREFETCH_LAYERS_AHEAD; a++) {
+            metal_graph_stream_prefetch_predicted_layer(model, weights,
+                                                        DS4_N_HASH_LAYER + a);
+        }
+    }
     if (ok) ok = ds4_gpu_begin_commands() != 0;
     if (ok) {
         ok = ds4_gpu_embed_token_hc_tensor(g->cur_hc,
@@ -18167,6 +18279,10 @@ static bool metal_graph_eval_token_raw_swa_streaming(
     }
     if (batch_static_decode) {
         for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
+            if (g->ssd_streaming) {
+                metal_graph_stream_prefetch_predicted_layer(
+                    model, weights, il + DS4_STREAM_PREFETCH_LAYERS_AHEAD);
+            }
             ok = metal_graph_encode_decode_layer(g,
                                                  model,
                                                  &weights->layer[il],
@@ -18182,6 +18298,7 @@ static bool metal_graph_eval_token_raw_swa_streaming(
                 g->cur_hc = g->after_ffn_hc;
                 g->after_ffn_hc = tmp;
             }
+            if (ok && g->ssd_streaming) metal_graph_stream_capture_selected(il);
         }
         if (ok && logits) {
             ok = metal_graph_encode_output_head(g, model, weights, weights->output->dim[1]);
@@ -18219,6 +18336,10 @@ static bool metal_graph_eval_token_raw_swa_streaming(
     double execute_s = 0.0;
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
         const double tl0 = profile ? now_sec() : 0.0;
+        if (g->ssd_streaming) {
+            metal_graph_stream_prefetch_predicted_layer(
+                model, weights, il + DS4_STREAM_PREFETCH_LAYERS_AHEAD);
+        }
         if (!static_decode_map && !metal_graph_stream_map_layer_decode(model, weights, il)) {
             ok = false;
             break;
@@ -18250,6 +18371,7 @@ static bool metal_graph_eval_token_raw_swa_streaming(
         }
         const double tl_encoded = profile ? now_sec() : 0.0;
         if (ok) ok = ds4_gpu_end_commands() != 0;
+        if (ok && g->ssd_streaming) metal_graph_stream_capture_selected(il);
         const double tl_done = profile ? now_sec() : 0.0;
         if (profile) {
             encode_s += tl_encoded - tl0;

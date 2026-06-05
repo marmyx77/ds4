@@ -707,6 +707,10 @@ int ds4_gpu_router_select_batch_tensor(
         uint32_t                n_tokens);
 
 int ds4_gpu_routed_moe_set_selected_override(const int32_t *selected, uint32_t n_selected);
+/* Read back the last routed-MoE selected-expert override (the experts the most
+   recent decode layer used). Returns the count copied into out (<= max). Used by
+   the streaming prefetcher to predict the next token's per-layer routing. */
+uint32_t ds4_gpu_routed_moe_get_selected_override(int32_t *out, uint32_t max);
 
 int ds4_gpu_routed_moe_one_tensor(
         ds4_gpu_tensor       *out,

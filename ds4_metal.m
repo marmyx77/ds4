@@ -21184,6 +21184,15 @@ int ds4_gpu_routed_moe_set_selected_override(const int32_t *selected, uint32_t n
     return 1;
 }
 
+uint32_t ds4_gpu_routed_moe_get_selected_override(int32_t *out, uint32_t max) {
+    const uint32_t n = g_routed_moe_selected_override_n < max ?
+        g_routed_moe_selected_override_n : max;
+    if (out) {
+        for (uint32_t i = 0; i < n; i++) out[i] = g_routed_moe_selected_override[i];
+    }
+    return n;
+}
+
 int ds4_gpu_routed_moe_one_tensor(
         ds4_gpu_tensor       *out,
         ds4_gpu_tensor       *gate,
