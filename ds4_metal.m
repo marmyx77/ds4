@@ -8820,6 +8820,31 @@ static int ds4_gpu_stream_expert_cache_is_protected(
     return 0;
 }
 
+/* Half-life, in cache-touch ticks of g_stream_expert_cache_clock, for aging the
+   routed-expert LFU use_count during eviction. Mirrors the kvstore exp2 decay
+   (ds4_kvstore.c) but tick-based, not wall-clock: the expert cache has no clock in
+   its hot path, and one touch == one router hit/miss is its natural recency unit.
+   Larger = longer memory. At 43 layers x top-6 there are ~258 touches per decoded
+   token, so 32768 ticks is roughly a recent 127-token window. Tune against the warm
+   long-session bench (see speed-bench); workload dependent. */
+#define DS4_METAL_STREAM_EXPERT_USE_HALF_LIFE_TICKS 32768.0
+
+/* Working-set-aware eviction weight: age the raw LFU use_count by the half-life so
+   experts hot long ago, or merely seeded by the static popularity hotlist, lose to
+   experts hot in the recent decode window. This is exactly the staleness the kvstore
+   already avoids with exp2 half-life decay, which the expert cache never inherited.
+   Eviction ORDER only: it never changes which expert a token uses, so decode output
+   stays bit-identical to the non-streaming reference. */
+static double ds4_gpu_stream_expert_effective_use(
+        const ds4_gpu_stream_expert_cache_entry *e) {
+    double use = (double)e->use_count;
+    if (e->last_used != 0 && g_stream_expert_cache_clock > e->last_used) {
+        use *= exp2(-(double)(g_stream_expert_cache_clock - e->last_used) /
+                    DS4_METAL_STREAM_EXPERT_USE_HALF_LIFE_TICKS);
+    }
+    return use;
+}
+
 static void ds4_gpu_stream_expert_cache_prune_layer(
         uint32_t layer,
         uint32_t n_total_expert,
@@ -8834,7 +8859,7 @@ static void ds4_gpu_stream_expert_cache_prune_layer(
 
     while (g_stream_expert_cache_layer_count[layer] > cap) {
         uint32_t victim = UINT32_MAX;
-        uint64_t lowest_use_count = UINT64_MAX;
+        double lowest_eff_use = DBL_MAX;
         uint64_t oldest = UINT64_MAX;
         for (uint32_t expert = 0; expert < n_total_expert; expert++) {
             ds4_gpu_stream_expert_cache_entry *e =
@@ -8843,9 +8868,10 @@ static void ds4_gpu_stream_expert_cache_prune_layer(
                 ds4_gpu_stream_expert_cache_is_protected(expert, protect_ids, n_protect)) {
                 continue;
             }
-            if (e->use_count < lowest_use_count ||
-                (e->use_count == lowest_use_count && e->last_used < oldest)) {
-                lowest_use_count = e->use_count;
+            const double eff = ds4_gpu_stream_expert_effective_use(e);
+            if (eff < lowest_eff_use ||
+                (eff == lowest_eff_use && e->last_used < oldest)) {
+                lowest_eff_use = eff;
                 oldest = e->last_used;
                 victim = expert;
             }
@@ -8904,7 +8930,7 @@ static int ds4_gpu_stream_expert_cache_take_reusable(
 
     uint32_t victim_layer = UINT32_MAX;
     uint32_t victim_expert = UINT32_MAX;
-    uint64_t lowest_use_count = UINT64_MAX;
+    double lowest_eff_use = DBL_MAX;
     uint64_t oldest = UINT64_MAX;
     for (uint32_t layer = 0;
          layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER;
@@ -8924,9 +8950,10 @@ static int ds4_gpu_stream_expert_cache_take_reusable(
                                                             n_protect)) {
                 continue;
             }
-            if (e->use_count < lowest_use_count ||
-                (e->use_count == lowest_use_count && e->last_used < oldest)) {
-                lowest_use_count = e->use_count;
+            const double eff = ds4_gpu_stream_expert_effective_use(e);
+            if (eff < lowest_eff_use ||
+                (eff == lowest_eff_use && e->last_used < oldest)) {
+                lowest_eff_use = eff;
                 oldest = e->last_used;
                 victim_layer = layer;
                 victim_expert = expert;
@@ -9072,7 +9099,7 @@ static void ds4_gpu_stream_expert_cache_prune_global(
     while (g_stream_expert_cache_entry_count > budget) {
         uint32_t victim_layer = UINT32_MAX;
         uint32_t victim_expert = UINT32_MAX;
-        uint64_t lowest_use_count = UINT64_MAX;
+        double lowest_eff_use = DBL_MAX;
         uint64_t oldest = UINT64_MAX;
         for (uint32_t layer = 0;
              layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER;
@@ -9090,9 +9117,10 @@ static void ds4_gpu_stream_expert_cache_prune_global(
                                                                 n_protect)) {
                     continue;
                 }
-                if (e->use_count < lowest_use_count ||
-                    (e->use_count == lowest_use_count && e->last_used < oldest)) {
-                    lowest_use_count = e->use_count;
+                const double eff = ds4_gpu_stream_expert_effective_use(e);
+                if (eff < lowest_eff_use ||
+                    (eff == lowest_eff_use && e->last_used < oldest)) {
+                    lowest_eff_use = eff;
                     oldest = e->last_used;
                     victim_layer = layer;
                     victim_expert = expert;
