@@ -18136,12 +18136,24 @@ static bool metal_graph_encode_layer_batch(
 static int32_t g_decode_prev_selected[DS4_MAX_LAYER][DS4_MAX_EXPERT_USED];
 static bool    g_decode_prev_selected_valid;
 
+/* Diagnostic kill-switch to A/B the prefetch against the one release path with an
+   identical binary and page-cache state. Not a semantic variant: output is the
+   same either way. */
+static bool metal_graph_stream_prefetch_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = getenv("DS4_DISABLE_STREAM_PREFETCH") == NULL ? 1 : 0;
+    }
+    return cached != 0;
+}
+
 static void metal_graph_stream_prefetch_experts(
         const ds4_model         *model,
         const ds4_layer_weights *layer,
         const int32_t           *expert_ids,
         uint32_t                 n_experts) {
-    if (!model || !layer ||
+    if (!metal_graph_stream_prefetch_enabled() ||
+        !model || !layer ||
         !layer->ffn_gate_exps || !layer->ffn_up_exps || !layer->ffn_down_exps) {
         return;
     }
