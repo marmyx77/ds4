@@ -18150,6 +18150,7 @@ static bool metal_graph_stream_prefetch_enabled(void) {
 static void metal_graph_stream_prefetch_experts(
         const ds4_model         *model,
         const ds4_layer_weights *layer,
+        uint32_t                 layer_index,
         const int32_t           *expert_ids,
         uint32_t                 n_experts) {
     if (!metal_graph_stream_prefetch_enabled() ||
@@ -18167,6 +18168,9 @@ static void metal_graph_stream_prefetch_experts(
     for (uint32_t i = 0; i < n_experts; i++) {
         const int32_t id = expert_ids[i];
         if (id < 0 || (uint32_t)id >= DS4_N_EXPERT) continue;
+        /* Skip experts already resident: hinting them is a wasted syscall, and when
+           the cache is large (high hit-rate) that overhead is the whole cost. */
+        if (ds4_gpu_stream_expert_cache_is_resident(layer_index, (uint32_t)id)) continue;
         const uint64_t expert_id = (uint64_t)id;
         if (expert_id > UINT64_MAX / gate_expert_bytes ||
             expert_id > UINT64_MAX / down_expert_bytes) {
@@ -18197,7 +18201,7 @@ static void metal_graph_stream_prefetch_hash_layers(
         for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
             selected_i32[i] = (int32_t)selected[i];
         }
-        metal_graph_stream_prefetch_experts(model, layer, selected_i32,
+        metal_graph_stream_prefetch_experts(model, layer, il, selected_i32,
                                             DS4_N_EXPERT_USED);
     }
 }
@@ -18212,7 +18216,7 @@ static void metal_graph_stream_prefetch_predicted_layer(
         il < DS4_N_HASH_LAYER || il >= DS4_N_LAYER) {
         return;
     }
-    metal_graph_stream_prefetch_experts(model, &weights->layer[il],
+    metal_graph_stream_prefetch_experts(model, &weights->layer[il], il,
                                         g_decode_prev_selected[il],
                                         DS4_N_EXPERT_USED);
 }

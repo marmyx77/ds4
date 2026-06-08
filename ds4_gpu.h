@@ -69,6 +69,10 @@ uint32_t ds4_gpu_stream_expert_cache_current_count(void);
    non-Metal backends. */
 void ds4_gpu_stream_expert_cache_stats(uint64_t *hits, uint64_t *misses,
                                        double *missing_wait_ms, double *pread_ms);
+/* O(1) residency probe for the routed-expert cache (advisory, lock-free read of
+   the residency bit). Lets the prefetcher skip experts already in RAM so its
+   readahead hints cost nothing when the cache is large and hit-rate is high. */
+bool ds4_gpu_stream_expert_cache_is_resident(uint32_t layer, uint32_t expert);
 uint32_t ds4_gpu_stream_expert_cache_budget_for_expert_size(
         uint64_t gate_expert_bytes,
         uint64_t down_expert_bytes);

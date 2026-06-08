@@ -7170,6 +7170,14 @@ void ds4_gpu_stream_expert_cache_stats(uint64_t *hits, uint64_t *misses,
     if (pread_ms) *pread_ms = g_stream_expert_cache_pread_ms;
 }
 
+bool ds4_gpu_stream_expert_cache_is_resident(uint32_t layer, uint32_t expert) {
+    if (layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
+        expert >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) {
+        return false;
+    }
+    return g_stream_expert_cache[layer][expert].valid;
+}
+
 uint32_t ds4_gpu_stream_expert_cache_budget_for_expert_size(
         uint64_t gate_expert_bytes,
         uint64_t down_expert_bytes) {
@@ -21175,20 +21183,30 @@ int ds4_gpu_router_select_batch_tensor(
     return 1;
 }
 
+/* Persisted snapshot of the last routed-MoE selection, for the streaming
+   prefetcher only. g_routed_moe_selected_override_n is consumed (reset to 0) inside
+   ds4_gpu_routed_moe_one_tensor, so a getter keyed on it reads 0 after the layer
+   encode; this snapshot survives the consume so decode can predict the next token's
+   routing. Advisory; never feeds the matmul. */
+static int32_t  g_routed_moe_last_selected[6];
+static uint32_t g_routed_moe_last_selected_n;
+
 int ds4_gpu_routed_moe_set_selected_override(const int32_t *selected, uint32_t n_selected) {
     if (n_selected > 6 || (!selected && n_selected != 0)) return 0;
     for (uint32_t i = 0; i < n_selected; i++) {
         g_routed_moe_selected_override[i] = selected[i];
+        g_routed_moe_last_selected[i] = selected[i];
     }
     g_routed_moe_selected_override_n = n_selected;
+    g_routed_moe_last_selected_n = n_selected;
     return 1;
 }
 
 uint32_t ds4_gpu_routed_moe_get_selected_override(int32_t *out, uint32_t max) {
-    const uint32_t n = g_routed_moe_selected_override_n < max ?
-        g_routed_moe_selected_override_n : max;
+    const uint32_t n = g_routed_moe_last_selected_n < max ?
+        g_routed_moe_last_selected_n : max;
     if (out) {
-        for (uint32_t i = 0; i < n; i++) out[i] = g_routed_moe_selected_override[i];
+        for (uint32_t i = 0; i < n; i++) out[i] = g_routed_moe_last_selected[i];
     }
     return n;
 }
