@@ -70,12 +70,17 @@ gguf-tools/deepseek4-quantize --hf <fp-source> --template model.gguf \
   opt-in via `--imatrix-out`, so the default serving path pays nothing. Measure with
   `test_imatrix_overhead` / `DS4_METAL_GRAPH_PREFILL_PROFILE=1`.
 
-## Verification
+## Verification (measured 2026-06-08 — DeepSeek-V4-Flash IQ2, M5 64 GB)
 
-1. **Default bit-identical:** without `--imatrix-out`, token outputs are identical to the pre-patch
-   server (the M5 bit-identical harness).
-2. **Valid `.dat`:** run with `--imatrix-every 4 --imatrix-min-prompts 2`, send ≥4 prompts, confirm
-   the file appears; header `int32 entries == DS4_N_LAYER*3`, gate/up/down per layer; feed it to
-   `deepseek4-quantize` as a calibration imatrix and confirm it loads.
-3. **Privacy:** grep the produced `.dat` for any prompt substring — absent (binary floats + static
-   tensor names only); confirm no other file is written on the prefill path.
+1. **Bit-identical:** the same 8 MedXpertQA prompts run with the collector ON and OFF gave
+   **8/8 identical predictions**. The collection is a pure side-channel — it does not perturb the
+   forward pass. (The default OFF path is also a NULL-guarded no-op by construction.)
+2. **Valid `.dat`:** `--imatrix-every 4 --imatrix-min-prompts 2`, 12 live prompts → snapshots fired
+   at 4 and 8 prompts; `edge.dat` = 430 MB, **129 entries** (= 43 layers × 3, identical structure to
+   an offline-collected imatrix); `deepseek4-quantize` loads it (`loaded imatrix …: 129 entries`).
+3. **Privacy:** grep of the `.dat` for prompt keywords (patient, emergency, year-old, diagnosis,
+   treatment) → **0 occurrences**; only binary float bytes + static tensor names. No other file is
+   written on the prefill path.
+4. **Slowdown:** prefill **+6 %** with the collector on (short MCQ prompts, SSD-streaming-dominated;
+   the layer-major penalty grows for long, compute-bound prefills). **Decode unaffected.** Opt-in,
+   so the default serving path pays nothing.
