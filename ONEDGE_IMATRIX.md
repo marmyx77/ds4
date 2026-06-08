@@ -81,6 +81,10 @@ gguf-tools/deepseek4-quantize --hf <fp-source> --template model.gguf \
 3. **Privacy:** grep of the `.dat` for prompt keywords (patient, emergency, year-old, diagnosis,
    treatment) → **0 occurrences**; only binary float bytes + static tensor names. No other file is
    written on the prefill path.
-4. **Slowdown:** prefill **+6 %** with the collector on (short MCQ prompts, SSD-streaming-dominated;
-   the layer-major penalty grows for long, compute-bound prefills). **Decode unaffected.** Opt-in,
-   so the default serving path pays nothing.
+4. **Slowdown (prefill only; decode unaffected).** Measured on the server path, same prompts OFF vs
+   ON, fresh restarts. Short MCQ prompts (~300 tok): **+6 %** (SSD-streaming-dominated). Long prompts
+   (~4 k tok, 4 distinct, mean): **+31 %** (OFF 26.0 s → ON 34.1 s) — once the prefill is
+   compute-bound the layer-major path penalty dominates, so the cost **grows with prompt length**.
+   **Decode is unaffected.** Mitigations: it is **opt-in** (default serving pays nothing), and
+   collection is normally run for a window of real traffic, then disabled before re-quantizing — you
+   do not pay it continuously.
