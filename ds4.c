@@ -22028,6 +22028,9 @@ struct ds4_session {
     void *progress_ud;
     ds4_session_progress_fn display_progress;
     void *display_progress_ud;
+#ifndef DS4_NO_GPU
+    ds4_imatrix_collector *imatrix;   /* on-edge adaptive imatrix; NULL unless enabled */
+#endif
     uint32_t prefill_cap;
     int ctx_size;
     bool checkpoint_valid;
@@ -24792,6 +24795,7 @@ void ds4_session_free(ds4_session *s) {
     else {
         metal_graph_free(&s->graph);
     }
+    if (s->imatrix) { imatrix_collector_free(s->imatrix); free(s->imatrix); s->imatrix = NULL; }
 #endif
     token_vec_free(&s->checkpoint);
     free(s->logits);
@@ -24841,6 +24845,51 @@ void ds4_session_report_progress(ds4_session *s, const char *event, int current,
     if (!s || !s->progress || !event) return;
     s->progress(s->progress_ud, event, current, total);
 }
+
+/* On-edge adaptive imatrix (privacy-first): the collector lives in the session and
+ * accumulates aggregate routed-MoE second-moment stats during live prefills. No prompt
+ * text is ever stored — only per-expert importance vectors. Metal backend only. */
+#ifndef DS4_NO_GPU
+int ds4_session_imatrix_enable(ds4_session *s) {
+    if (!s) return 1;
+    if (ds4_session_is_cpu(s)) return 2;   /* GPU/Metal backend only */
+    if (s->imatrix) return 0;              /* idempotent */
+    s->imatrix = xmalloc(sizeof(ds4_imatrix_collector));
+    if (!s->imatrix) return 1;
+    /* cap_tokens = prefill chunk width: only sizes per-chunk scratch; the per-expert
+     * accumulators are model-shaped and grow additively forever (constant memory for an
+     * unbounded stream). dataset_path = NULL so no label leaks into the file. */
+    if (!imatrix_collector_init(s->imatrix, s->prefill_cap, NULL)) {
+        imatrix_collector_free(s->imatrix);
+        free(s->imatrix);
+        s->imatrix = NULL;
+        return 1;
+    }
+    return 0;
+}
+
+int ds4_session_imatrix_save(ds4_session *s, const char *path) {
+    if (!s || !s->imatrix || !path) return 1;
+    /* non-destructive snapshot (collector is const here); full-rewrite each call */
+    return imatrix_collector_save(s->imatrix, &s->engine->weights, path) ? 0 : 1;
+}
+
+uint64_t ds4_session_imatrix_observed_tokens(const ds4_session *s) {
+    return (s && s->imatrix) ? s->imatrix->observed_tokens : 0;
+}
+
+void ds4_session_imatrix_disable(ds4_session *s) {
+    if (!s || !s->imatrix) return;
+    imatrix_collector_free(s->imatrix);
+    free(s->imatrix);
+    s->imatrix = NULL;
+}
+#else
+int ds4_session_imatrix_enable(ds4_session *s) { (void)s; return 2; }
+int ds4_session_imatrix_save(ds4_session *s, const char *path) { (void)s; (void)path; return 1; }
+uint64_t ds4_session_imatrix_observed_tokens(const ds4_session *s) { (void)s; return 0; }
+void ds4_session_imatrix_disable(ds4_session *s) { (void)s; }
+#endif
 
 int ds4_session_layer_slice_reset(ds4_session *s, char *err, size_t errlen) {
     if (!s) {
@@ -25364,7 +25413,7 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
                                                         progress_fn ? &progress : NULL,
                                                         s->display_progress,
                                                         s->display_progress_ud,
-                                                        NULL);
+                                                        s->imatrix);
             if (!ok) {
                 snprintf(err, errlen, "%s resumed prefill failed while extending checkpoint", backend_name);
                 s->checkpoint_valid = false;
@@ -25406,11 +25455,18 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
         };
         ds4_session_progress_fn progress_fn =
             s->progress ? ds4_session_note_prefill_progress : NULL;
-        ok = metal_graph_prefill_chunked(&s->graph, &e->model, &e->weights,
-                                         prompt, prompt->len, s->logits, false,
-                                         progress_fn, progress_fn ? &progress : NULL,
-                                         s->display_progress,
-                                         s->display_progress_ud);
+        ok = metal_graph_prefill_chunked_range(&s->graph, &e->model, &e->weights,
+                                               prompt, 0, (uint32_t)prompt->len, s->logits, false,
+                                               progress_fn, progress_fn ? &progress : NULL,
+                                               s->display_progress,
+                                               s->display_progress_ud, s->imatrix);
+    } else if (s->imatrix) {
+        /* on-edge imatrix needs the layer-major readback path; raw_swa has no hook */
+        ok = metal_graph_prefill_chunked_range(&s->graph, &e->model, &e->weights,
+                                               prompt, 0, (uint32_t)prompt->len, s->logits, false,
+                                               NULL, NULL,
+                                               s->display_progress,
+                                               s->display_progress_ud, s->imatrix);
     } else {
         ok = metal_graph_prefill_raw_swa(&s->graph, &e->model, &e->weights,
                                          prompt, prompt->len, s->logits, false,
