@@ -1,3 +1,69 @@
+# ds4 — medical fork (DeepSeek‑V4‑Flash on a 64 GB Mac)
+
+> A fork of **[antirez/ds4](https://github.com/antirez/ds4)** ("DwarfStar"), Salvatore
+> Sanfilippo's native DeepSeek‑V4 inference engine. **Everything below the line — the
+> engine, the Metal kernels, the quantizer, and the SSD‑streaming design — is antirez's
+> work.** Full credit and thanks. This fork adds decode‑latency instrumentation and
+> optimizations, and tracks a medical‑specialization pipeline on top. MIT, like upstream.
+
+## Why this fork
+
+ds4 already does something remarkable: it runs **DeepSeek‑V4‑Flash** (284 B total /
+13 B active — an ~81 GB 2‑bit GGUF) on a **single 64 GB Apple Silicon Mac**, by keeping
+the non‑routed weights resident and **streaming the routed MoE experts from SSD** (a
+24 GB expert cache → the 81 GB model runs in ~28 GB of RAM). Our goal is to take that
+capability and **specialize the model for the medical domain** while squeezing out
+every bit of efficiency, so a large, near‑frontier model can run **privately, on‑prem,
+on a laptop**.
+
+## What this fork adds on top of ds4
+
+Branch [`feat/streaming-decode-prefetch`](../../tree/feat/streaming-decode-prefetch).
+Every change is **correctness‑preserving** — streaming decode stays **bit‑identical** to
+the reference (verified with `ds4_test --streaming-decode-prefill-correctness`).
+
+1. **Decode‑scoped streaming metrics.** New `ds4-bench` CSV columns `gen_hit_rate` and
+   `gen_miss_wait_ms_per_tok` (+ a `ds4_gpu_stream_expert_cache_stats()` accessor) that
+   attribute the 64 GB decode stall to the generation window — the stock memory report
+   prints at graph boundaries and conflates prefill with decode.
+2. **Working‑set‑aware expert eviction.** The routed‑expert cache ages its LFU
+   `use_count` with the same `exp2` half‑life decay ds4 already trusts for the KV cache,
+   so long / topic‑drifting sessions stop re‑missing on the now‑hot experts.
+3. **Routed‑expert prefetch — and an honest negative result.** We added F_RDADVISE
+   prefetch of routed experts (exact for the hash‑routed early layers, predicted from
+   the previous token for the learned layers). **Measured outcome: it does not help, and
+   slightly hurts.** On this M5 the SSD‑streaming decode is **bandwidth‑bound**, not
+   latency‑bound — speculative reads steal SSD bandwidth from the critical‑path reads.
+   The lesson for 64 GB: the levers that matter are **fewer bits per expert** and a
+   **higher cache hit‑rate**, not prefetch. Full rationale, benchmarks, and the
+   cold‑cache A/B are in
+   [`STREAMING_DECODE_PREFETCH.md`](STREAMING_DECODE_PREFETCH.md).
+
+## Medical‑specialization track (in progress)
+
+The plan to make DeepSeek‑V4‑Flash a medical model while keeping it runnable on 64 GB,
+using ds4's own toolchain:
+
+- **Domain‑calibrated quantization.** Collect the ds4 routed‑MoE *imatrix* on a medical
+  corpus, so the asymmetric 2‑bit quant (experts `IQ2_XXS`/`Q2_K`, the rest `Q8`)
+  preserves precision *where the medical domain actually activates the experts*. Free at
+  runtime, no GPUs.
+- **Fine‑tuning, only if the eval gate isn't met.** LoRA SFT on a medical corpus in the
+  cloud, **merged into the BF16 weights and re‑quantized** with ds4's
+  `gguf-tools/deepseek4-quantize` (ds4 has no runtime adapters, so we merge before
+  quantizing). Base: `RedHatAI/DeepSeek-V4-Flash-BF16`.
+- **Evaluation.** MedQA‑USMLE / PubMedQA for broad medical capability, against a
+  MedGemma‑class baseline.
+
+## Credit & license
+
+This fork stands entirely on **[antirez/ds4](https://github.com/antirez/ds4)** (MIT):
+the inference engine, the DeepSeek‑V4 Metal/CUDA paths, the asymmetric 2‑bit quantizer,
+and the SSD‑streaming idea are his. The original `ds4` / DwarfStar README follows
+unchanged below.
+
+---
+
 # DwarfStar
 
 **DwarfStar** is a small native inference engine optimized first for
