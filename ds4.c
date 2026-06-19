@@ -2215,6 +2215,190 @@ static void inspect_print_layer_span(const char *label,
     printf(" (%u)\n", n_present);
 }
 
+typedef enum {
+    DS4_INSPECT_GLM_RESIDENT_NONE = 0,
+    DS4_INSPECT_GLM_RESIDENT_EMBED_OR_HEAD,
+    DS4_INSPECT_GLM_RESIDENT_ATTENTION,
+    DS4_INSPECT_GLM_RESIDENT_INDEXER,
+    DS4_INSPECT_GLM_RESIDENT_DENSE_FFN,
+    DS4_INSPECT_GLM_RESIDENT_ROUTER,
+    DS4_INSPECT_GLM_RESIDENT_SHARED_EXPERT,
+    DS4_INSPECT_GLM_RESIDENT_NORM,
+    DS4_INSPECT_GLM_RESIDENT_PARTS,
+} ds4_inspect_glm_resident_part;
+
+static const char *inspect_glm_resident_part_name(
+        ds4_inspect_glm_resident_part part) {
+    switch (part) {
+    case DS4_INSPECT_GLM_RESIDENT_EMBED_OR_HEAD:  return "embed_or_lm_head";
+    case DS4_INSPECT_GLM_RESIDENT_ATTENTION:      return "base_attention";
+    case DS4_INSPECT_GLM_RESIDENT_INDEXER:        return "base_indexer";
+    case DS4_INSPECT_GLM_RESIDENT_DENSE_FFN:      return "base_dense_mlp";
+    case DS4_INSPECT_GLM_RESIDENT_ROUTER:         return "base_router";
+    case DS4_INSPECT_GLM_RESIDENT_SHARED_EXPERT:  return "base_shared_expert";
+    case DS4_INSPECT_GLM_RESIDENT_NORM:           return "base_norm";
+    default:                                      return "unknown";
+    }
+}
+
+static bool tensor_type_has_resident_kernel(uint32_t type) {
+    return type == DS4_TENSOR_F32 ||
+           type == DS4_TENSOR_F16 ||
+           type == DS4_TENSOR_Q8_0;
+}
+
+static ds4_inspect_glm_resident_part inspect_glm_resident_part(
+        ds4_str name) {
+    if (ds4_streq(name, "token_embd.weight") ||
+        ds4_streq(name, "output.weight"))
+    {
+        return DS4_INSPECT_GLM_RESIDENT_EMBED_OR_HEAD;
+    }
+    if (ds4_streq(name, "output_norm.weight")) {
+        return DS4_INSPECT_GLM_RESIDENT_NORM;
+    }
+
+    ds4_str suffix = {0};
+    if (!inspect_parse_blk_layer_suffix(name, NULL, &suffix)) {
+        return DS4_INSPECT_GLM_RESIDENT_NONE;
+    }
+
+    if (ds4_streq(suffix, "ffn_gate_exps.weight") ||
+        ds4_streq(suffix, "ffn_up_exps.weight") ||
+        ds4_streq(suffix, "ffn_down_exps.weight"))
+    {
+        return DS4_INSPECT_GLM_RESIDENT_NONE;
+    }
+
+    if (ds4_streq(suffix, "attn_norm.weight") ||
+        ds4_streq(suffix, "ffn_norm.weight"))
+    {
+        return DS4_INSPECT_GLM_RESIDENT_NORM;
+    }
+
+    if (ds4_streq(suffix, "attn_q_a.weight") ||
+        ds4_streq(suffix, "attn_q_a_norm.weight") ||
+        ds4_streq(suffix, "attn_q_b.weight") ||
+        ds4_streq(suffix, "attn_kv_a_mqa.weight") ||
+        ds4_streq(suffix, "attn_kv_a_norm.weight") ||
+        ds4_streq(suffix, "attn_k_b.weight") ||
+        ds4_streq(suffix, "attn_v_b.weight") ||
+        ds4_streq(suffix, "attn_output.weight"))
+    {
+        return DS4_INSPECT_GLM_RESIDENT_ATTENTION;
+    }
+
+    if (ds4_streq(suffix, "indexer.attn_k.weight") ||
+        ds4_streq(suffix, "indexer.attn_q_b.weight") ||
+        ds4_streq(suffix, "indexer.k_norm.bias") ||
+        ds4_streq(suffix, "indexer.k_norm.weight") ||
+        ds4_streq(suffix, "indexer.proj.weight"))
+    {
+        return DS4_INSPECT_GLM_RESIDENT_INDEXER;
+    }
+
+    if (ds4_streq(suffix, "ffn_gate.weight") ||
+        ds4_streq(suffix, "ffn_up.weight") ||
+        ds4_streq(suffix, "ffn_down.weight"))
+    {
+        return DS4_INSPECT_GLM_RESIDENT_DENSE_FFN;
+    }
+
+    if (ds4_streq(suffix, "ffn_gate_inp.weight") ||
+        ds4_streq(suffix, "exp_probs_b.bias"))
+    {
+        return DS4_INSPECT_GLM_RESIDENT_ROUTER;
+    }
+
+    if (ds4_streq(suffix, "ffn_gate_shexp.weight") ||
+        ds4_streq(suffix, "ffn_up_shexp.weight") ||
+        ds4_streq(suffix, "ffn_down_shexp.weight"))
+    {
+        return DS4_INSPECT_GLM_RESIDENT_SHARED_EXPERT;
+    }
+
+    return DS4_INSPECT_GLM_RESIDENT_NONE;
+}
+
+static void model_summary_glm_resident_kernels(const ds4_model *m) {
+    enum { DS4_INSPECT_MAX_GGUF_TYPE = sizeof(gguf_types) / sizeof(gguf_types[0]) };
+
+    uint64_t part_counts[DS4_INSPECT_GLM_RESIDENT_PARTS] = {0};
+    uint64_t unsupported_counts[DS4_INSPECT_GLM_RESIDENT_PARTS][DS4_INSPECT_MAX_GGUF_TYPE] = {{0}};
+    uint64_t unsupported_bytes[DS4_INSPECT_GLM_RESIDENT_PARTS][DS4_INSPECT_MAX_GGUF_TYPE] = {{0}};
+    uint64_t resident_tensors = 0;
+    uint64_t resident_bytes = 0;
+    uint64_t unsupported_tensors = 0;
+    uint64_t unsupported_total_bytes = 0;
+
+    for (uint64_t i = 0; i < m->n_tensors; i++) {
+        const ds4_tensor *t = &m->tensors[i];
+        const ds4_inspect_glm_resident_part part =
+            inspect_glm_resident_part(t->name);
+        if (part == DS4_INSPECT_GLM_RESIDENT_NONE) continue;
+
+        resident_tensors++;
+        resident_bytes += t->bytes;
+        part_counts[part]++;
+
+        if (t->type < DS4_INSPECT_MAX_GGUF_TYPE &&
+            !tensor_type_has_resident_kernel(t->type))
+        {
+            unsupported_tensors++;
+            unsupported_total_bytes += t->bytes;
+            unsupported_counts[part][t->type]++;
+            unsupported_bytes[part][t->type] += t->bytes;
+        }
+    }
+
+    if (resident_tensors == 0) return;
+
+    printf("glm-dsa resident kernel support:\n");
+    printf("  resident tensors: %" PRIu64 ", described bytes: ",
+           resident_tensors);
+    print_size(resident_bytes);
+    printf("\n");
+
+    if (unsupported_tensors == 0) {
+        printf("  current ds4 resident kernel support: all inspected resident tensor types have generic kernels\n");
+        return;
+    }
+
+    printf("  unsupported resident tensor types: %" PRIu64 " tensors, ",
+           unsupported_tensors);
+    print_size(unsupported_total_bytes);
+    printf("\n");
+    for (uint32_t part = DS4_INSPECT_GLM_RESIDENT_EMBED_OR_HEAD;
+         part < DS4_INSPECT_GLM_RESIDENT_PARTS;
+         part++)
+    {
+        if (part_counts[part] == 0) continue;
+        bool any = false;
+        for (uint32_t type = 0; type < DS4_INSPECT_MAX_GGUF_TYPE; type++) {
+            if (unsupported_counts[part][type] != 0) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) continue;
+
+        printf("    %s:", inspect_glm_resident_part_name(
+                   (ds4_inspect_glm_resident_part)part));
+        bool printed = false;
+        for (uint32_t type = 0; type < DS4_INSPECT_MAX_GGUF_TYPE; type++) {
+            if (unsupported_counts[part][type] == 0) continue;
+            printf("%s %s %" PRIu64 " / ",
+                   printed ? "," : "",
+                   tensor_type_name(type),
+                   unsupported_counts[part][type]);
+            print_size(unsupported_bytes[part][type]);
+            printed = true;
+        }
+        printf("\n");
+    }
+    printf("  current ds4 resident kernel support: incomplete\n");
+}
+
 static void model_summary_routed_experts(const ds4_model *m,
                                          uint32_t n_expert) {
     enum {
@@ -2724,7 +2908,10 @@ static void model_summary(const ds4_model *m) {
         }
     }
 
-    if (is_glm_dsa) model_summary_glm_tensor_roles(m);
+    if (is_glm_dsa) {
+        model_summary_glm_tensor_roles(m);
+        model_summary_glm_resident_kernels(m);
+    }
     model_summary_routed_experts(m, n_expert);
 }
 

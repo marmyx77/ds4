@@ -111,7 +111,11 @@ compatibility block.  That block lists ds4 compile-time shape caps exceeded by
 the inspected model, such as layer count, vocabulary size, MLA dimensions,
 selected routed experts, and indexer top-k.  Tensor-bearing GLM shards also
 print layer-role coverage for the GLM-specific tensor names used by attention,
-indexer, dense FFN, and MoE blocks.
+indexer, dense FFN, and MoE blocks.  They also print a resident kernel support
+summary for non-routed tensor families such as embeddings, attention, indexer,
+dense FFN, routers, norms, and shared experts.  This keeps routed expert
+streaming support separate from the generic resident tensor kernels needed
+before a GLM shard can run.
 
 Normal inference still uses the DeepSeek-specific validation and tensor binding
 paths.  Inspecting a GLM-DSA shard does not make it executable by ds4; running a
@@ -180,7 +184,10 @@ header slice.  Its first shard uses routed `q2_k` tensors, which ds4 can stream,
 and routed `q3_k` down-projection tensors, which now have generic ds4 CPU and
 Metal routed kernels.  This makes it a useful adaptation target, but not a
 plug-and-play runtime input: the GLM-DSA shape, top-8 routing, metadata binding,
-and non-routed residency work are still separate from routed quant support.
+and non-routed residency work are still separate from routed quant support.  On
+the inspected first shard, the resident kernel summary still reports unsupported
+resident `q2_k`, `q3_k`, `q4_0`, and `q6_k` tensors in embedding/output,
+attention, indexer, dense FFN, and shared-expert families.
 
 ## Generate An Imatrix
 

@@ -10,6 +10,7 @@ GGUF_STRING = 8
 GGUF_UINT32 = 4
 GGUF_UINT64 = 10
 GGML_TYPE_F32 = 0
+GGML_TYPE_Q2_K = 10
 
 
 def pack_string(value):
@@ -29,12 +30,12 @@ def kv_u64(key, value):
     return pack_string(key) + struct.pack("<I", GGUF_UINT64) + struct.pack("<Q", value)
 
 
-def tensor_desc(name):
+def tensor_desc(name, type_id=GGML_TYPE_F32):
     return (
         pack_string(name)
         + struct.pack("<I", 1)
         + struct.pack("<Q", 1)
-        + struct.pack("<I", GGML_TYPE_F32)
+        + struct.pack("<I", type_id)
         + struct.pack("<Q", 0)
     )
 
@@ -74,8 +75,12 @@ def write_minimal_glm_dsa(path, tensor_names=()):
         f.write(struct.pack("<IQQ", 3, len(tensor_names), len(kv)))
         for entry in kv:
             f.write(entry)
-        for name in tensor_names:
-            f.write(tensor_desc(name))
+        for desc in tensor_names:
+            if isinstance(desc, tuple):
+                name, type_id = desc
+            else:
+                name, type_id = desc, GGML_TYPE_F32
+            f.write(tensor_desc(name, type_id))
 
 
 def run(cmd, expected_code):
@@ -122,7 +127,7 @@ def main():
             tensor_names=(
                 "token_embd.weight",
                 "output_norm.weight",
-                "output.weight",
+                ("output.weight", GGML_TYPE_Q2_K),
                 "blk.0.attn_norm.weight",
                 "blk.0.attn_q_a.weight",
                 "blk.0.attn_q_a_norm.weight",
@@ -150,6 +155,10 @@ def main():
         require(coverage, "attention-complete layers: 0 (1)")
         require(coverage, "indexer-complete layers: 0 (1)")
         require(coverage, "dense-ffn-complete layers: 0 (1)")
+        require(coverage, "glm-dsa resident kernel support:")
+        require(coverage, "unsupported resident tensor types: 1 tensors")
+        require(coverage, "embed_or_lm_head: q2_k 1 /")
+        require(coverage, "current ds4 resident kernel support: incomplete")
 
     print("GLM-DSA inspect/reject test: PASS")
 
