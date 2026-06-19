@@ -244,16 +244,43 @@ def parse_layer_set(spec: str) -> set[int]:
     return layers
 
 
-def should_take_donor(name: str, q4_layers: set[int]) -> bool:
+def parse_family_set(spec: str) -> set[str]:
+    aliases = {
+        "w1": "gate",
+        "gate": "gate",
+        "w2": "down",
+        "down": "down",
+        "w3": "up",
+        "up": "up",
+    }
+    families: set[str] = set()
+    for part in spec.split(","):
+        part = part.strip().lower()
+        if not part:
+            continue
+        family = aliases.get(part)
+        if family is None:
+            raise ValueError(f"unknown expert family {part!r}; use gate/up/down or w1/w2/w3")
+        families.add(family)
+    if not families:
+        raise ValueError("no expert families selected")
+    return families
+
+
+def should_take_donor(name: str, q4_layers: set[int], families: set[str]) -> bool:
     match = EXPERT_TENSOR_RE.match(name)
-    return match is not None and int(match.group(1)) in q4_layers
+    return (
+        match is not None
+        and int(match.group(1)) in q4_layers
+        and match.group(2) in families
+    )
 
 
 def qtype_name(ggml_type: int) -> str:
     return GGML_QUANT_SIZES.get(ggml_type, (0, 0, f"type_{ggml_type}"))[2]
 
 
-def build_plan(base: GGUFInfo, donor: GGUFInfo, q4_layers: set[int]) -> list[SplicePlan]:
+def build_plan(base: GGUFInfo, donor: GGUFInfo, q4_layers: set[int], families: set[str]) -> list[SplicePlan]:
     if base.version != donor.version:
         raise ValueError(f"GGUF version mismatch: base={base.version} donor={donor.version}")
     if base.tensor_count != donor.tensor_count:
@@ -269,7 +296,7 @@ def build_plan(base: GGUFInfo, donor: GGUFInfo, q4_layers: set[int]) -> list[Spl
             raise ValueError(f"donor is missing tensor {base_tensor.name}")
         if base_tensor.dims != donor_tensor.dims:
             raise ValueError(f"shape mismatch for {base_tensor.name}: {base_tensor.dims} vs {donor_tensor.dims}")
-        use_donor = should_take_donor(base_tensor.name, q4_layers)
+        use_donor = should_take_donor(base_tensor.name, q4_layers, families)
         source_tensor = donor_tensor if use_donor else base_tensor
         plan.append(SplicePlan(
             name=base_tensor.name,
@@ -374,16 +401,20 @@ def main() -> int:
     parser.add_argument("--donor", required=True, type=Path, help="donor GGUF used for selected routed expert layers")
     parser.add_argument("--out", required=True, type=Path, help="output mixed GGUF")
     parser.add_argument("--q4-layers", required=True, help="comma-separated layer IDs/ranges to take from donor, e.g. 37-42")
+    parser.add_argument("--families", default="gate,up,down",
+                        help="comma-separated routed expert families to take from donor: gate/up/down or w1/w2/w3")
     parser.add_argument("--dry-run", action="store_true", help="print the plan without writing the output")
     parser.add_argument("--force", action="store_true", help="overwrite --out if it already exists")
     args = parser.parse_args()
 
     q4_layers = parse_layer_set(args.q4_layers)
+    families = parse_family_set(args.families)
     print("q4 layers:", ",".join(str(x) for x in sorted(q4_layers)))
+    print("families:", ",".join(sorted(families)))
 
     base = parse_gguf(args.base)
     donor = parse_gguf(args.donor)
-    plan = build_plan(base, donor, q4_layers)
+    plan = build_plan(base, donor, q4_layers, families)
     summarize(base, donor, plan)
 
     if args.dry_run:

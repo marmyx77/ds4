@@ -13841,6 +13841,13 @@ static bool metal_graph_streaming_expert_hotlist_enabled(const ds4_gpu_graph *g)
            getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_HOTLIST") == NULL;
 }
 
+static bool metal_graph_streaming_expert_hotlist_before_prefill_enabled(
+        const ds4_gpu_graph *g) {
+    return metal_graph_streaming_expert_hotlist_enabled(g) &&
+           getenv("DS4_METAL_STREAMING_EXPERT_HOTLIST_BEFORE_PREFILL") != NULL &&
+           getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_HOTLIST_BEFORE_PREFILL") == NULL;
+}
+
 static bool metal_graph_streaming_expert_hotlist_add(
         uint32_t    layer,
         uint32_t    expert,
@@ -20489,6 +20496,11 @@ static bool metal_graph_prefill_layer_major(
     if (g->ssd_streaming) {
         g->streaming_static_decode_map_current = false;
         if (!metal_graph_stream_map_token(model, weights)) return false;
+    }
+    if (metal_graph_streaming_expert_hotlist_before_prefill_enabled(g)) {
+        if (!metal_graph_seed_streaming_expert_cache_from_hotlist(g, model, weights)) {
+            return false;
+        }
     }
     metal_graph_stream_prefill_selected_profile_reset(g);
     metal_graph_stream_prepare_slot layer_prepare_slots[DS4_STREAM_PREFILL_MAX_PREPARE_AHEAD];

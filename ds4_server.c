@@ -1,5 +1,8 @@
 #include "ds4.h"
 #include "ds4_distributed.h"
+#ifndef DS4_NO_GPU
+#include "ds4_gpu.h"
+#endif
 #include "ds4_help.h"
 #include "ds4_kvstore.h"
 #include "rax.h"
@@ -11868,6 +11871,11 @@ int main(int argc, char **argv) {
     pthread_cond_broadcast(&s.cv);
     pthread_mutex_unlock(&s.mu);
     pthread_join(worker, NULL);
+#ifndef DS4_NO_GPU
+    if (getenv("DS4_METAL_MEMORY_REPORT") != NULL) {
+        ds4_gpu_print_memory_report("server shutdown");
+    }
+#endif
     pthread_mutex_lock(&s.mu);
     while (s.clients > 0) pthread_cond_wait(&s.clients_cv, &s.mu);
     pthread_mutex_unlock(&s.mu);
