@@ -128,9 +128,9 @@ Use `--matrix` to print a context/non-routed-bpw table.  This estimates the
 maximum routed expert cache left after OS, runtime, KV, and non-routed resident
 weights are subtracted.  For example, at 32k context, non-routed 8 bpw leaves
 roughly 25.7 GiB for routed experts at the default reserves, enough for about
-15% of base layer-expert entries at routed 2 bpw.  A 64 GiB run therefore depends
-on route locality and profile-guided hot expert seeding, not just on having an
-SSD-backed cache.
+11% of base layer-expert entries with the default routed 2.625 bpw Q2_K byte
+accounting.  A 64 GiB run therefore depends on route locality and
+profile-guided hot expert seeding, not just on having an SSD-backed cache.
 
 Use `--tensor-sizes` when an exact family-size manifest is needed:
 
@@ -140,8 +140,7 @@ python3 gguf-tools/glm_dsa_plan.py \
   --index https://huggingface.co/zai-org/GLM-5.2/raw/main/model.safetensors.index.json \
   --tensor-sizes \
   --quant-policy 64g-capacity \
-  --non-routed-bpw 8 \
-  --routed-bpw 2
+  --non-routed-bpw 8
 ```
 
 This mode reads safetensors headers only.  For remote Hugging Face URLs it uses
@@ -152,9 +151,11 @@ and a configured-size estimate for each classified tensor family.
 
 `--quant-policy 64g-capacity` is a dry-run accounting preset, not a quality
 recipe.  It leaves routers and norms at 16 bpw, uses the global `--routed-bpw`
-for routed experts, and accounts the other resident families at 8 bpw.  Use
-repeatable `--family-bpw family=bpw` overrides to try variants without changing
-the tool.
+for routed experts, and accounts the other resident families at 8 bpw.  The
+default `--routed-bpw` is 2.625, matching GGUF Q2_K's 84-byte block for 256
+values.  Pass `--routed-bpw 2` only when intentionally modeling an idealized
+2-bit format.  Use repeatable `--family-bpw family=bpw` overrides to try
+variants without changing the tool.
 
 Use `--runtime-recipe` with `--tensor-sizes` when a concrete PTQ target-type
 plan is needed:

@@ -1511,7 +1511,7 @@ def emit_report(
     emit_gguf_streaming_geometry(gguf, shape, expert_cache)
 
     print("\nFlat bpw model size estimates")
-    for rb in (1.5, 1.75, 2.0, 2.5, 4.0):
+    for rb in (1.5, 1.75, 2.0, 2.5, 2.625, 4.0):
         total = params.non_routed_params * non_routed_bpw / 8.0 + params.routed_params * rb / 8.0
         print(f"non-routed {non_routed_bpw:.2f} bpw + routed {rb:.2f} bpw -> {fmt_bytes(total)}")
 
@@ -1590,7 +1590,7 @@ def main() -> int:
     parser.add_argument("--scratch-reserve", default="6GiB", help="runtime scratch/Metal reserve")
     parser.add_argument("--dsa-reserve", default="4GiB", help="extra sparse-index/runtime reserve")
     parser.add_argument("--kv-bpw", default=16.0, type=float, help="KV cache bits per stored value")
-    parser.add_argument("--routed-bpw", default=2.0, type=float, help="routed expert bits per weight for cache-entry math")
+    parser.add_argument("--routed-bpw", default=2.625, type=float, help="routed expert bits per weight for cache-entry math; default matches GGUF q2_k")
     parser.add_argument("--non-routed-bpw", default=16.0, type=float, help="assumed resident non-routed bits per weight")
     parser.add_argument("--tensor-sizes", action="store_true", help="read safetensors shard headers and print exact family sizes")
     parser.add_argument("--quant-policy", default="none", choices=sorted(FAMILY_BPW_PRESETS), help="named dry-run family bpw policy")
