@@ -512,9 +512,27 @@ def read_u64(src: BinaryIO) -> int:
     return struct.unpack("<Q", read_exact(src, 8))[0]
 
 
+def write_u32(dst: BinaryIO, value: int) -> None:
+    dst.write(struct.pack("<I", value))
+
+
+def write_u64(dst: BinaryIO, value: int) -> None:
+    dst.write(struct.pack("<Q", value))
+
+
 def read_string(src: BinaryIO) -> str:
     n = read_u64(src)
     return read_exact(src, n).decode("utf-8", "replace")
+
+
+def write_string(dst: BinaryIO, value: str) -> None:
+    raw = value.encode("utf-8")
+    write_u64(dst, len(raw))
+    dst.write(raw)
+
+
+def string_record_size(value: str) -> int:
+    return 8 + len(value.encode("utf-8"))
 
 
 def skip_value(src: BinaryIO, value_type: int) -> Any:
@@ -601,6 +619,38 @@ def parse_gguf_metadata(path: Path) -> GGUFMetadata:
         tensors=tuple(tensors),
         data_start=data_start,
     )
+
+
+def read_gguf_kv_records(path: Path, drop_prefixes: tuple[str, ...]) -> tuple[int, tuple[bytes, ...], int]:
+    records: list[bytes] = []
+    alignment = 32
+    with path.open("rb") as src:
+        if read_exact(src, 4) != b"GGUF":
+            die(f"{path} is not a GGUF file")
+        version = read_u32(src)
+        tensor_count = read_u64(src)
+        kv_count = read_u64(src)
+        for _ in range(kv_count):
+            rec_start = src.tell()
+            key = read_string(src)
+            value_type = read_u32(src)
+            value = skip_value(src, value_type)
+            rec_end = src.tell()
+            if key == "general.alignment":
+                try:
+                    alignment = int(value)
+                except (TypeError, ValueError):
+                    alignment = 32
+            if any(key.startswith(prefix) for prefix in drop_prefixes):
+                continue
+            src.seek(rec_start)
+            records.append(read_exact(src, rec_end - rec_start))
+            src.seek(rec_end)
+        for _ in range(tensor_count):
+            read_string(src)
+            ndim = read_u32(src)
+            src.seek(ndim * 8 + 4 + 8, 1)
+    return version, tuple(records), alignment
 
 
 def cfg_int(cfg: dict[str, Any], name: str, default: int | None = None) -> int:
@@ -1406,6 +1456,44 @@ def write_runtime_gguf_plan_tsv(path: Path, rows: tuple[RuntimeGGUFTensor, ...])
             )
 
 
+def write_runtime_gguf_template(
+    path: Path,
+    source_gguf: Path,
+    rows: tuple[RuntimeGGUFTensor, ...],
+) -> None:
+    version, kv_records, alignment = read_gguf_kv_records(source_gguf, ("split.",))
+    tensor_info_size = 0
+    for row in rows:
+        tensor_info_size += string_record_size(row.name) + 4 + len(row.shape) * 8 + 4 + 8
+    meta_size = 4 + 4 + 8 + 8 + sum(len(record) for record in kv_records) + tensor_info_size
+    data_start = align_up(meta_size, alignment)
+
+    offsets: list[int] = []
+    offset = 0
+    for row in rows:
+        offsets.append(offset)
+        offset += align_up(row.target_bytes, alignment)
+
+    with path.open("wb") as fp:
+        fp.write(b"GGUF")
+        write_u32(fp, version)
+        write_u64(fp, len(rows))
+        write_u64(fp, len(kv_records))
+        for record in kv_records:
+            fp.write(record)
+        for row, rel_offset in zip(rows, offsets):
+            write_string(fp, row.name)
+            write_u32(fp, len(row.shape))
+            for dim in row.shape:
+                write_u64(fp, dim)
+            write_u32(fp, row.type_id)
+            write_u64(fp, rel_offset)
+        padding = data_start - fp.tell()
+        if padding < 0:
+            die("GGUF template metadata exceeded planned size")
+        fp.write(b"\0" * padding)
+
+
 def emit_runtime_recipe(
     tensors: tuple[HFTensorSize, ...] | None,
     args: argparse.Namespace,
@@ -1424,6 +1512,8 @@ def emit_runtime_recipe(
     gguf_rows = build_runtime_gguf_plan(tensors, args.runtime_recipe, shape)
     if args.dump_runtime_gguf_plan:
         write_runtime_gguf_plan_tsv(args.dump_runtime_gguf_plan, gguf_rows)
+    if args.write_runtime_gguf_template:
+        write_runtime_gguf_template(args.write_runtime_gguf_template, args.gguf_meta, gguf_rows)
 
     by_family_type: dict[tuple[str, int], HFFamilySize] = {}
     source_bytes = 0
@@ -1899,6 +1989,7 @@ def main() -> int:
     parser.add_argument("--runtime-recipe", default="none", choices=sorted(RUNTIME_RECIPES), help="print a concrete ds4 runtime-oriented PTQ type recipe")
     parser.add_argument("--dump-runtime-recipe", type=Path, help="write the concrete PTQ type recipe as per-tensor TSV")
     parser.add_argument("--dump-runtime-gguf-plan", type=Path, help="write the concrete PTQ recipe as post-transform GGUF tensor TSV")
+    parser.add_argument("--write-runtime-gguf-template", type=Path, help="write a header-only GGUF template from --gguf-meta and the post-transform recipe")
     parser.add_argument("--matrix", action="store_true", help="print a context/non-routed-bpw budget matrix")
     parser.add_argument("--matrix-contexts", default="8192,16384,32768,65536", help="comma-separated contexts for --matrix")
     parser.add_argument("--matrix-non-routed-bpw", default="4,5,6,8", help="comma-separated non-routed bpw values for --matrix")
@@ -1908,10 +1999,12 @@ def main() -> int:
     index = load_json(args.index) if args.index else None
     if args.tensor_sizes and not args.index:
         die("--tensor-sizes requires --index")
-    if (args.runtime_recipe != "none" or args.dump_runtime_recipe or args.dump_runtime_gguf_plan) and not args.tensor_sizes:
-        die("--runtime-recipe, --dump-runtime-recipe, and --dump-runtime-gguf-plan require --tensor-sizes")
-    if (args.dump_runtime_recipe or args.dump_runtime_gguf_plan) and args.runtime_recipe == "none":
-        die("--dump-runtime-recipe and --dump-runtime-gguf-plan require --runtime-recipe")
+    if (args.runtime_recipe != "none" or args.dump_runtime_recipe or args.dump_runtime_gguf_plan or args.write_runtime_gguf_template) and not args.tensor_sizes:
+        die("--runtime-recipe, --dump-runtime-recipe, --dump-runtime-gguf-plan, and --write-runtime-gguf-template require --tensor-sizes")
+    if (args.dump_runtime_recipe or args.dump_runtime_gguf_plan or args.write_runtime_gguf_template) and args.runtime_recipe == "none":
+        die("--dump-runtime-recipe, --dump-runtime-gguf-plan, and --write-runtime-gguf-template require --runtime-recipe")
+    if args.write_runtime_gguf_template and not args.gguf_meta:
+        die("--write-runtime-gguf-template requires --gguf-meta")
     if args.dump_gguf_tensors and not args.gguf_meta:
         die("--dump-gguf-tensors requires --gguf-meta")
     if (args.quant_policy != "none" or args.family_bpw) and not args.tensor_sizes:

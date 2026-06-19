@@ -168,7 +168,9 @@ python3 gguf-tools/glm_dsa_plan.py \
   --expert-cache 23GiB \
   --runtime-recipe ds4-native-64g \
   --dump-runtime-recipe /tmp/glm52-ds4-native-64g.tsv \
-  --dump-runtime-gguf-plan /tmp/glm52-ds4-native-64g-gguf-plan.tsv
+  --dump-runtime-gguf-plan /tmp/glm52-ds4-native-64g-gguf-plan.tsv \
+  --gguf-meta gguf/glm52/UD-IQ2_M/GLM-5.2-UD-IQ2_M-00001-of-00006.gguf \
+  --write-runtime-gguf-template /tmp/glm52-ds4-native-64g-template.gguf
 ```
 
 This is still read-only.  It chooses ds4-native GGUF types for each HF tensor
@@ -196,6 +198,16 @@ After applying the planned transforms, the full GLM-5.2 header manifest becomes
 79 split K-B tensors, and 79 split V-B tensors.  That post-transform manifest has
 zero current ds4 type/kernel, quantizer-target, and block-alignment blockers for
 the `ds4-native-64g` recipe, with 244.13 GiB of target tensor bytes.
+
+`--write-runtime-gguf-template` copies metadata and tokenizer records from a
+source GLM GGUF, drops `split.*` keys, and writes a header-only single-file GGUF
+with the post-transform tensor directory and offsets.  It does not write tensor
+payloads.  The generated template is useful for `--inspect` validation and as
+the metadata/tensor-order contract for a future GLM writer.  A template generated
+from the current full GLM-5.2 headers is accepted by `./ds4 --inspect`, which
+reports 1524 tensor descriptors, 244.13 GiB of described tensor bytes, complete
+attention and MoE tensor-role coverage, and no current resident-kernel or routed
+streaming type blockers.
 
 Use `--dump-gguf-tensors` to write the parsed GGUF tensor directory as TSV:
 

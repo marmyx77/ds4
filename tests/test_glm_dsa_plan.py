@@ -1,7 +1,41 @@
 #!/usr/bin/env python3
 import importlib.util
+import struct
 import sys
+import tempfile
 from pathlib import Path
+
+
+GGUF_STRING = 8
+GGUF_UINT32 = 4
+
+
+def pack_string(value):
+    raw = value.encode("utf-8")
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def kv_string(key, value):
+    return pack_string(key) + struct.pack("<I", GGUF_STRING) + pack_string(value)
+
+
+def kv_u32(key, value):
+    return pack_string(key) + struct.pack("<I", GGUF_UINT32) + struct.pack("<I", value)
+
+
+def write_source_gguf(path):
+    kvs = [
+        kv_string("general.architecture", "glm-dsa"),
+        kv_u32("general.alignment", 32),
+        kv_u32("split.count", 6),
+        kv_u32("split.no", 0),
+        kv_u32("split.tensors.count", 1809),
+    ]
+    with path.open("wb") as fp:
+        fp.write(b"GGUF")
+        fp.write(struct.pack("<IQQ", 3, 0, len(kvs)))
+        for kv in kvs:
+            fp.write(kv)
 
 
 def load_planner():
@@ -153,6 +187,19 @@ def main():
     require_equal(by_name["blk.3.attn_k_b.weight"].shape, (64, 32, 2))
     require_equal(by_name["blk.3.attn_v_b.weight"].transform, "split_kv_b_v")
     require_equal(by_name["blk.3.attn_v_b.weight"].shape, (32, 32, 2))
+
+    with tempfile.TemporaryDirectory(prefix="glm-dsa-plan-") as tmp:
+        source = Path(tmp) / "source.gguf"
+        out = Path(tmp) / "runtime-template.gguf"
+        write_source_gguf(source)
+        planner.write_runtime_gguf_template(out, source, output_rows)
+        meta = planner.parse_gguf_metadata(out)
+        require_equal(meta.version, 3)
+        require_equal(meta.tensor_count, 3)
+        require_equal(meta.values["general.architecture"], "glm-dsa")
+        require_equal("split.count" in meta.values, False)
+        require_equal(tuple(t.name for t in meta.tensors), tuple(sorted(by_name)))
+        require_equal(meta.tensors[0].dims, by_name[meta.tensors[0].name].shape)
 
     print("GLM-DSA planner test: PASS")
 
