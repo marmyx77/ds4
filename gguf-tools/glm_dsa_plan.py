@@ -85,10 +85,16 @@ GGUF_TENSOR_TYPES = {
     30: ("bf16", 1, 2),
 }
 
-DS4_STREAM_ROUTED_TYPES = {
+DS4_STREAM_ROUTED_GATE_UP_TYPES = {
     10,  # q2_k
     12,  # q4_k
     16,  # iq2_xxs
+}
+
+DS4_STREAM_ROUTED_DOWN_TYPES = {
+    10,  # q2_k
+    11,  # q3_k
+    12,  # q4_k
 }
 
 HF_LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.")
@@ -714,6 +720,24 @@ def gguf_routed_part(name: str) -> str | None:
     return None
 
 
+def ds4_streams_routed_part(type_id: int, part: str) -> bool:
+    if part in ("gate", "up"):
+        return type_id in DS4_STREAM_ROUTED_GATE_UP_TYPES
+    if part == "down":
+        return type_id in DS4_STREAM_ROUTED_DOWN_TYPES
+    return False
+
+
+def gguf_routed_expert_count(gguf: GGUFMetadata, shape: GLMShape) -> int:
+    value = gguf.values.get("glm-dsa.expert_count")
+    if value is None:
+        return shape.routed_experts
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return shape.routed_experts
+
+
 def hf_tensor_inventory(index: dict[str, Any] | None, shape: GLMShape) -> HFTensorInventory | None:
     if not index:
         return None
@@ -1067,32 +1091,58 @@ def emit_gguf_streaming_geometry(
         return
 
     print("\nGGUF routed expert streaming geometry")
+    routed_experts = gguf_routed_expert_count(gguf, shape)
+    if routed_experts != shape.routed_experts:
+        print(
+            f"local GGUF expert_count={routed_experts} "
+            f"(config-derived expert_count={shape.routed_experts})"
+        )
     type_counts: dict[int, int] = {}
+    type_part_counts: dict[int, dict[str, int]] = {}
+    type_part_bytes: dict[int, dict[str, int]] = {}
     by_layer: dict[int, dict[str, GGUFTensor]] = {}
     bad_expert_dim: list[str] = []
     for tensor in routed:
         type_counts[tensor.type_id] = type_counts.get(tensor.type_id, 0) + 1
         layer = layer_id_from_gguf_name(tensor.name)
         part = gguf_routed_part(tensor.name)
+        if part is not None:
+            part_counts = type_part_counts.setdefault(tensor.type_id, {})
+            part_bytes = type_part_bytes.setdefault(tensor.type_id, {})
+            part_counts[part] = part_counts.get(part, 0) + 1
+            part_bytes[part] = part_bytes.get(part, 0) + tensor.bytes
         if layer is None or part is None:
             continue
         by_layer.setdefault(layer, {})[part] = tensor
-        if len(tensor.dims) < 3 or tensor.dims[2] != shape.routed_experts:
+        if len(tensor.dims) < 3 or tensor.dims[2] != routed_experts:
             bad_expert_dim.append(tensor.name)
 
     print(f"routed expert tensors in shard: {len(routed)}")
     print("routed quant types:")
     for type_id in sorted(type_counts):
-        support = "ds4-stream-ok" if type_id in DS4_STREAM_ROUTED_TYPES else "unsupported-by-ds4-stream"
+        part_counts = type_part_counts.get(type_id, {})
+        support_ok = bool(part_counts) and all(
+            ds4_streams_routed_part(type_id, part)
+            for part in part_counts
+        )
+        support = "ds4-stream-ok" if support_ok else "unsupported-by-ds4-stream"
         print(f"  {tensor_type_name(type_id):10s} {type_counts[type_id]:6d} tensors, {support}")
+        roles = []
+        for part in ("gate", "up", "down"):
+            count = part_counts.get(part, 0)
+            if count:
+                roles.append(f"{part} {count} / {fmt_bytes(type_part_bytes[type_id][part])}")
+        if roles:
+            print("    roles: " + ", ".join(roles))
 
     unsupported = sorted(
-        tensor_type_name(type_id)
-        for type_id in type_counts
-        if type_id not in DS4_STREAM_ROUTED_TYPES
+        f"{tensor_type_name(type_id)} {part}"
+        for type_id, part_counts in type_part_counts.items()
+        for part in part_counts
+        if not ds4_streams_routed_part(type_id, part)
     )
     if unsupported:
-        print("unsupported routed quant types for current ds4 streaming kernels: " + ", ".join(unsupported))
+        print("unsupported routed tensor roles for current ds4 streaming kernels: " + ", ".join(unsupported))
 
     complete_layers: list[int] = []
     partial_layers: list[int] = []

@@ -86,7 +86,10 @@ metadata but no local tensor descriptors; in that case the tool reports the
 `split.tensors.count` value and continues without reading tensor payloads.
 For tensor-bearing shards it also prints the local GGUF tensor type mix and
 routed-expert streaming geometry, including the per-expert cache size classes
-found in that shard.
+found in that shard.  Routed streaming support is reported by tensor role, so a
+quant type can be supported for `down` without being supported for `gate`/`up`.
+For pruned GGUF variants, the local `glm-dsa.expert_count` metadata is used for
+the local routed tensor geometry.
 
 The main `ds4` binary can also read GLM-DSA metadata in inspection mode:
 
