@@ -120,6 +120,10 @@ RUNTIME_RECIPES = {
 }
 
 HF_LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.")
+HF_LAYER_TENSOR_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
+HF_EXPERT_TENSOR_RE = re.compile(
+    r"^model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$"
+)
 GGUF_LAYER_RE = re.compile(r"^blk\.(\d+)\.")
 
 FETCH_RETRIES = 8
@@ -263,6 +267,8 @@ class QuantPolicySummary:
 @dataclass(frozen=True)
 class RuntimeRecipeTensor:
     name: str
+    gguf_name: str
+    gguf_expert: int | None
     family: str
     source_dtype: str
     shape: tuple[int, ...]
@@ -273,6 +279,7 @@ class RuntimeRecipeTensor:
     runtime_ok: bool
     quantizer_ok: bool
     block_ok: bool
+    mapping_ok: bool
 
 
 def die(msg: str) -> None:
@@ -779,6 +786,65 @@ def hf_routed_part(name: str) -> str | None:
     return None
 
 
+def gguf_name_for_hf_tensor(name: str) -> tuple[str, int | None]:
+    top = {
+        "model.embed_tokens.weight": "token_embd.weight",
+        "model.norm.weight": "output_norm.weight",
+        "lm_head.weight": "output.weight",
+    }
+    if name in top:
+        return top[name], None
+
+    expert = HF_EXPERT_TENSOR_RE.match(name)
+    if expert:
+        layer = int(expert.group(1))
+        expert_id = int(expert.group(2))
+        part = expert.group(3)
+        suffix = {
+            "gate_proj": "ffn_gate_exps.weight",
+            "up_proj": "ffn_up_exps.weight",
+            "down_proj": "ffn_down_exps.weight",
+        }[part]
+        return f"blk.{layer}.{suffix}", expert_id
+
+    m = HF_LAYER_TENSOR_RE.match(name)
+    if not m:
+        return "UNMAPPED", None
+    layer = int(m.group(1))
+    rest = m.group(2)
+    layer_map = {
+        "input_layernorm.weight": "attn_norm.weight",
+        "post_attention_layernorm.weight": "ffn_norm.weight",
+        "self_attn.q_a_proj.weight": "attn_q_a.weight",
+        "self_attn.q_a_layernorm.weight": "attn_q_a_norm.weight",
+        "self_attn.q_b_proj.weight": "attn_q_b.weight",
+        "self_attn.kv_a_proj_with_mqa.weight": "attn_kv_a_mqa.weight",
+        "self_attn.kv_a_layernorm.weight": "attn_kv_a_norm.weight",
+        "self_attn.o_proj.weight": "attn_output.weight",
+        "self_attn.indexer.wk.weight": "indexer.attn_k.weight",
+        "self_attn.indexer.wq_b.weight": "indexer.attn_q_b.weight",
+        "self_attn.indexer.k_norm.bias": "indexer.k_norm.bias",
+        "self_attn.indexer.k_norm.weight": "indexer.k_norm.weight",
+        "self_attn.indexer.weights_proj.weight": "indexer.proj.weight",
+        "mlp.gate_proj.weight": "ffn_gate.weight",
+        "mlp.up_proj.weight": "ffn_up.weight",
+        "mlp.down_proj.weight": "ffn_down.weight",
+        "mlp.gate.weight": "ffn_gate_inp.weight",
+        "mlp.gate.e_score_correction_bias": "exp_probs_b.bias",
+        "mlp.shared_experts.gate_proj.weight": "ffn_gate_shexp.weight",
+        "mlp.shared_experts.up_proj.weight": "ffn_up_shexp.weight",
+        "mlp.shared_experts.down_proj.weight": "ffn_down_shexp.weight",
+        "eh_proj.weight": "eh_proj.weight",
+        "enorm.weight": "enorm.weight",
+        "hnorm.weight": "hnorm.weight",
+        "shared_head.norm.weight": "shared_head.norm.weight",
+    }
+    suffix = layer_map.get(rest)
+    if suffix is None:
+        return "UNMAPPED", None
+    return f"blk.{layer}.{suffix}", None
+
+
 def ds4_streams_routed_part(type_id: int, part: str) -> bool:
     if part in ("gate", "up"):
         return type_id in DS4_STREAM_ROUTED_GATE_UP_TYPES
@@ -839,9 +905,13 @@ def build_runtime_recipe(
     rows: list[RuntimeRecipeTensor] = []
     for tensor in tensors:
         type_id = recipe_type_for_hf_tensor(tensor, recipe)
+        gguf_name, gguf_expert = gguf_name_for_hf_tensor(tensor.name)
+        mapping_ok = gguf_name != "UNMAPPED"
         rows.append(
             RuntimeRecipeTensor(
                 name=tensor.name,
+                gguf_name=gguf_name,
+                gguf_expert=gguf_expert,
                 family=tensor.family,
                 source_dtype=tensor.dtype,
                 shape=tensor.shape,
@@ -852,6 +922,7 @@ def build_runtime_recipe(
                 runtime_ok=recipe_tensor_runtime_ok(tensor, type_id),
                 quantizer_ok=type_id in DS4_QUANTIZER_OUTPUT_TYPES,
                 block_ok=recipe_tensor_block_ok(tensor, type_id),
+                mapping_ok=mapping_ok,
             )
         )
     return tuple(rows)
@@ -1121,13 +1192,18 @@ def summarize_quant_policy(
 def write_runtime_recipe_tsv(path: Path, rows: tuple[RuntimeRecipeTensor, ...]) -> None:
     with path.open("w") as fp:
         fp.write(
-            "name\tfamily\tsource_dtype\tshape\telements\tsource_bytes\t"
-            "target_type\ttarget_bpw\ttarget_bytes\truntime_ok\tquantizer_ok\tblock_ok\n"
+            "name\tgguf_name\tgguf_expert\tmapping_ok\tfamily\tsource_dtype\t"
+            "shape\telements\tsource_bytes\ttarget_type\ttarget_bpw\t"
+            "target_bytes\truntime_ok\tquantizer_ok\tblock_ok\n"
         )
         for row in rows:
             shape = "x".join(str(x) for x in row.shape)
+            gguf_expert = "" if row.gguf_expert is None else str(row.gguf_expert)
             fp.write(
                 f"{row.name}\t"
+                f"{row.gguf_name}\t"
+                f"{gguf_expert}\t"
+                f"{int(row.mapping_ok)}\t"
                 f"{row.family}\t"
                 f"{row.source_dtype}\t"
                 f"{shape}\t"
@@ -1168,6 +1244,7 @@ def emit_runtime_recipe(
     runtime_bad = 0
     quantizer_bad = 0
     block_bad = 0
+    mapping_bad = 0
     for row in rows:
         key = (row.family, row.type_id)
         size = by_family_type.setdefault(key, HFFamilySize())
@@ -1186,6 +1263,7 @@ def emit_runtime_recipe(
         runtime_bad += 0 if row.runtime_ok else 1
         quantizer_bad += 0 if row.quantizer_ok else 1
         block_bad += 0 if row.block_ok else 1
+        mapping_bad += 0 if row.mapping_ok else 1
 
     print("\nGLM PTQ runtime recipe")
     print(f"recipe: {args.runtime_recipe}")
@@ -1222,8 +1300,11 @@ def emit_runtime_recipe(
     print(f"current ds4 kernel type blockers: {runtime_bad}")
     print(f"current quantizer target blockers: {quantizer_bad}")
     print(f"quant block alignment blockers: {block_bad}")
-    if runtime_bad == 0 and quantizer_bad == 0 and block_bad == 0:
+    print(f"HF to GGUF mapping blockers: {mapping_bad}")
+    if runtime_bad == 0 and quantizer_bad == 0 and block_bad == 0 and mapping_bad == 0:
         print("recipe type support: compatible with current ds4 quantizer targets and known kernel type categories")
+    elif mapping_bad:
+        print("note: unmapped HF tensors require explicit transforms before this recipe can be emitted as GGUF")
     print("note: this is a PTQ tensor-type recipe only; GLM binding, graph, top-8 routing, and validation are separate runtime work")
 
 
