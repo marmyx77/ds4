@@ -37,7 +37,7 @@ Example using local files:
 python3 gguf-tools/glm_dsa_plan.py \
   --config /tmp/glm52_config.json \
   --index /tmp/glm52_model.safetensors.index.json \
-  --gguf-meta /tmp/GLM-5.2-UD-IQ1_S-00001-of-00006.gguf \
+  --gguf-meta /tmp/GLM-5.2-UD-IQ2_M-00001-of-00006.gguf \
   --ram 64GiB \
   --ctx 32768 \
   --expert-cache 24GiB \
@@ -88,7 +88,7 @@ metadata but no local tensor descriptors; in that case the tool reports the
 The main `ds4` binary can also read GLM-DSA metadata in inspection mode:
 
 ```sh
-./ds4 --inspect -m /tmp/GLM-5.2-UD-IQ1_S-00001-of-00006.gguf
+./ds4 --inspect -m /tmp/GLM-5.2-UD-IQ2_M-00001-of-00006.gguf
 ```
 
 This is intentionally metadata-only.  It prints the GLM-DSA architecture,
