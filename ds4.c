@@ -5165,7 +5165,9 @@ static void config_validate_glm_dsa_model(const ds4_model *m) {
     config_expect_u32("attention.key_length_mla", required_u32(m, "glm-dsa.attention.key_length_mla"), DS4_N_HEAD_DIM);
     config_expect_u32("attention.value_length", required_u32(m, "glm-dsa.attention.value_length"), 512);
     config_expect_u32("attention.value_length_mla", required_u32(m, "glm-dsa.attention.value_length_mla"), DS4_N_VALUE_DIM);
-    config_expect_u32("attention.sliding_window", required_u32(m, "glm-dsa.attention.sliding_window"), DS4_N_SWA);
+    uint32_t n_swa = 0;
+    model_get_u32(m, "glm-dsa.attention.sliding_window", &n_swa);
+    config_expect_u32("attention.sliding_window", n_swa, DS4_N_SWA);
     config_expect_u32("attention.q_lora_rank", required_u32(m, "glm-dsa.attention.q_lora_rank"), DS4_N_LORA_Q);
     config_expect_u32("attention.kv_lora_rank", required_u32(m, "glm-dsa.attention.kv_lora_rank"), 512);
     config_expect_u32("attention.indexer.head_count", required_u32(m, "glm-dsa.attention.indexer.head_count"), DS4_N_INDEXER_HEAD);
@@ -23911,6 +23913,7 @@ struct ds4_vocab {
     int think_start_id;
     int think_end_id;
     int dsml_id;
+    bool glm_dsa;
     str_i32_table token_to_id;
     str_i32_table merge_rank;
 };
@@ -24374,13 +24377,24 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
         table_put(&vocab->merge_rank, merge, (int)i);
     }
 
-    vocab->bos_id       = vocab_lookup(vocab, "<｜begin▁of▁sentence｜>");
-    vocab->eos_id       = vocab_lookup(vocab, "<｜end▁of▁sentence｜>");
-    vocab->user_id      = vocab_lookup(vocab, "<｜User｜>");
-    vocab->assistant_id = vocab_lookup(vocab, "<｜Assistant｜>");
-    vocab->think_start_id = vocab_lookup(vocab, "<think>");
-    vocab->think_end_id = vocab_lookup(vocab, "</think>");
-    vocab->dsml_id = vocab_lookup(vocab, "｜DSML｜");
+    vocab->glm_dsa = model_arch_is(model, "glm-dsa");
+    if (vocab->glm_dsa) {
+        vocab->bos_id       = vocab_lookup(vocab, "<sop>");
+        vocab->eos_id       = vocab_lookup(vocab, "<|endoftext|>");
+        vocab->user_id      = vocab_lookup(vocab, "<|user|>");
+        vocab->assistant_id = vocab_lookup(vocab, "<|assistant|>");
+        vocab->think_start_id = vocab_lookup(vocab, "<think>");
+        vocab->think_end_id = vocab_lookup(vocab, "</think>");
+        vocab->dsml_id = -1;
+    } else {
+        vocab->bos_id       = vocab_lookup(vocab, "<｜begin▁of▁sentence｜>");
+        vocab->eos_id       = vocab_lookup(vocab, "<｜end▁of▁sentence｜>");
+        vocab->user_id      = vocab_lookup(vocab, "<｜User｜>");
+        vocab->assistant_id = vocab_lookup(vocab, "<｜Assistant｜>");
+        vocab->think_start_id = vocab_lookup(vocab, "<think>");
+        vocab->think_end_id = vocab_lookup(vocab, "</think>");
+        vocab->dsml_id = vocab_lookup(vocab, "｜DSML｜");
+    }
 }
 
 static void vocab_free(ds4_vocab *vocab) {
@@ -24424,7 +24438,8 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
     struct special {
         const char *text;
         int token;
-    } specials[] = {
+    };
+    const struct special deepseek_specials[] = {
         {"<｜begin▁of▁sentence｜>", vocab->bos_id},
         {"<｜end▁of▁sentence｜>",   vocab->eos_id},
         {"<｜User｜>",              vocab->user_id},
@@ -24433,8 +24448,21 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
         {"</think>",               vocab->think_end_id},
         {"｜DSML｜",                vocab->dsml_id},
     };
+    const struct special glm_specials[] = {
+        {"<sop>",           vocab->bos_id},
+        {"<|endoftext|>",   vocab->eos_id},
+        {"<|user|>",        vocab->user_id},
+        {"<|assistant|>",   vocab->assistant_id},
+        {"<think>",         vocab->think_start_id},
+        {"</think>",        vocab->think_end_id},
+    };
+    const struct special *specials = vocab->glm_dsa ? glm_specials : deepseek_specials;
+    const size_t n_specials = vocab->glm_dsa ?
+        sizeof(glm_specials) / sizeof(glm_specials[0]) :
+        sizeof(deepseek_specials) / sizeof(deepseek_specials[0]);
 
-    for (size_t i = 0; i < sizeof(specials) / sizeof(specials[0]); i++) {
+    for (size_t i = 0; i < n_specials; i++) {
+        if (specials[i].token < 0) continue;
         size_t n = strlen(specials[i].text);
         if (!strncmp(p, specials[i].text, n)) {
             *token = specials[i].token;

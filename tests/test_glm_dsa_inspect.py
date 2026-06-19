@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import os
 import subprocess
 import struct
 import sys
@@ -7,8 +8,11 @@ from pathlib import Path
 
 
 GGUF_STRING = 8
+GGUF_ARRAY = 9
 GGUF_UINT32 = 4
 GGUF_UINT64 = 10
+GGUF_FLOAT32 = 6
+GGUF_BOOL = 7
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 GGML_TYPE_Q8_0 = 8
@@ -32,6 +36,21 @@ def kv_u64(key, value):
     return pack_string(key) + struct.pack("<I", GGUF_UINT64) + struct.pack("<Q", value)
 
 
+def kv_f32(key, value):
+    return pack_string(key) + struct.pack("<I", GGUF_FLOAT32) + struct.pack("<f", value)
+
+
+def kv_bool(key, value):
+    return pack_string(key) + struct.pack("<I", GGUF_BOOL) + struct.pack("<?", value)
+
+
+def kv_string_array(key, values):
+    raw = pack_string(key) + struct.pack("<IIQ", GGUF_ARRAY, GGUF_STRING, len(values))
+    for value in values:
+        raw += pack_string(value)
+    return raw
+
+
 def tensor_desc(name, type_id=GGML_TYPE_F32, dims=(1,)):
     raw = pack_string(name) + struct.pack("<I", len(dims))
     for dim in dims:
@@ -39,7 +58,7 @@ def tensor_desc(name, type_id=GGML_TYPE_F32, dims=(1,)):
     return raw + struct.pack("<I", type_id) + struct.pack("<Q", 0)
 
 
-def write_minimal_glm_dsa(path, tensor_names=()):
+def write_minimal_glm_dsa(path, tensor_names=(), include_tokenizer=False):
     kv = [
         kv_string("general.name", "GLM-DSA inspect fixture"),
         kv_string("general.architecture", "glm-dsa"),
@@ -51,7 +70,6 @@ def write_minimal_glm_dsa(path, tensor_names=()):
         kv_u32("glm-dsa.attention.head_count", 64),
         kv_u32("glm-dsa.attention.head_count_kv", 1),
         kv_u32("glm-dsa.attention.key_length", 576),
-        kv_u32("glm-dsa.attention.sliding_window", 0),
         kv_u32("glm-dsa.attention.key_length_mla", 256),
         kv_u32("glm-dsa.attention.value_length", 512),
         kv_u32("glm-dsa.attention.value_length_mla", 256),
@@ -60,7 +78,13 @@ def write_minimal_glm_dsa(path, tensor_names=()):
         kv_u32("glm-dsa.attention.indexer.head_count", 32),
         kv_u32("glm-dsa.attention.indexer.key_length", 128),
         kv_u32("glm-dsa.attention.indexer.top_k", 2048),
+        kv_u32("glm-dsa.attention.indexer.top_k_freq", 4),
+        kv_u32("glm-dsa.attention.indexer.skip_top_k_offset", 3),
+        kv_bool("glm-dsa.attention.indexer.share_for_mtp_iteration", True),
+        kv_bool("glm-dsa.attention.indexer.rope_interleave", True),
         kv_u32("glm-dsa.rope.dimension_count", 64),
+        kv_f32("glm-dsa.rope.freq_base", 8000000.0),
+        kv_bool("glm-dsa.rope.interleave", True),
         kv_u32("glm-dsa.expert_count", 256),
         kv_u32("glm-dsa.expert_used_count", 8),
         kv_u32("glm-dsa.expert_group_count", 1),
@@ -70,7 +94,23 @@ def write_minimal_glm_dsa(path, tensor_names=()):
         kv_u32("glm-dsa.feed_forward_length", 12288),
         kv_u32("glm-dsa.leading_dense_block_count", 3),
         kv_u32("glm-dsa.nextn_predict_layers", 1),
+        kv_f32("glm-dsa.expert_weights_scale", 2.5),
+        kv_bool("glm-dsa.expert_weights_norm", True),
+        kv_f32("glm-dsa.attention.layer_norm_rms_epsilon", 1.0e-5),
     ]
+    if include_tokenizer:
+        kv.extend([
+            kv_string("tokenizer.ggml.pre", "gpt2"),
+            kv_string_array("tokenizer.ggml.tokens", [
+                "<|endoftext|>",
+                "<sop>",
+                "<|user|>",
+                "<|assistant|>",
+                "<think>",
+                "</think>",
+            ]),
+            kv_string_array("tokenizer.ggml.merges", []),
+        ])
     with path.open("wb") as f:
         f.write(b"GGUF")
         f.write(struct.pack("<IQQ", 3, len(tensor_names), len(kv)))
@@ -89,7 +129,9 @@ def write_minimal_glm_dsa(path, tensor_names=()):
 
 
 def run(cmd, expected_code):
-    proc = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    env = os.environ.copy()
+    env.setdefault("DS4_LOCK_FILE", f"/tmp/ds4-test-{os.getpid()}.lock")
+    proc = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     output = proc.stdout + proc.stderr
     if proc.returncode != expected_code:
         print(output, file=sys.stderr)
@@ -125,6 +167,20 @@ def main():
         reject = run([str(ds4), "-m", str(model), "-p", "test", "-n", "1", "--cpu"], 1)
         require(reject, "GLM-DSA GGUFs are currently supported only by --inspect or --first-token-test")
         require(reject, "normal generation still needs multi-token MLA/DSA KV cache")
+
+        tokenizer_model = Path(tmp) / "glm-dsa-tokenizer.gguf"
+        write_minimal_glm_dsa(tokenizer_model, include_tokenizer=True)
+        first_token = run(
+            [str(ds4), "--cpu", "--first-token-test", "-m", str(tokenizer_model), "-p", "test"],
+            1,
+        )
+        require(first_token, "required tensor is missing: token_embd.weight")
+        if "required tokenizer token is missing" in first_token:
+            print(first_token, file=sys.stderr)
+            raise AssertionError("GLM first-token path did not accept GLM special tokens")
+        if "glm-dsa.attention.sliding_window" in first_token:
+            print(first_token, file=sys.stderr)
+            raise AssertionError("GLM first-token path did not default missing sliding_window to 0")
 
         coverage_model = Path(tmp) / "glm-dsa-coverage.gguf"
         write_minimal_glm_dsa(

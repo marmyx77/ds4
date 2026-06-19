@@ -232,6 +232,18 @@ experts, packs per-expert HF tensors into GGUF `*_exps` tensors, and splits HF
 generation still needs the multi-token MLA/DSA KV cache, indexer attention,
 session integration, MTP policy, and release-backend routed execution.
 
+The first full `ds4-native-64g` GLM-5.2 artifact was generated from the public
+HF safetensors with that command shape and a header-only runtime template.  The
+resulting single-file GGUF is 244.14 GiB on disk and describes 244.13 GiB of
+tensors: 17.56 GiB of `q8_0`, 2.14 GiB of `f16`, and 224.44 GiB of routed
+expert `q2_k`.  `./ds4 --inspect` accepts the file and reports 1524/1524
+recognized tensors matching the ds4-native layout.  On a 64 GiB `c7i.8xlarge`
+CPU instance, `./ds4 --cpu --first-token-test` traversed all 78 base GLM layers
+and produced finite logits in 37.15 seconds with a maximum resident set of about
+20.1 GiB and no swap.  That is a first inference diagnostic, not chat
+generation: only the single causal-token path is implemented, so Q/K/indexer
+attention and multi-token KV-cache behavior remain future work.
+
 Use `--dump-gguf-tensors` to write the parsed GGUF tensor directory as TSV:
 
 ```sh
