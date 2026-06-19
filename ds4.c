@@ -6869,11 +6869,32 @@ typedef struct {
     uint64_t row_bytes;
 } matvec_q2_k_ctx;
 
+typedef struct {
+    float *out0;
+    float *out1;
+    const uint8_t *base0;
+    const uint8_t *base1;
+    const block_q8_K *xq;
+    uint64_t in_dim;
+    uint64_t row_bytes0;
+    uint64_t row_bytes1;
+} matvec_q2_k_pair_ctx;
+
 static void matvec_q2_k_worker(void *vctx, uint64_t row0, uint64_t row1) {
     matvec_q2_k_ctx *ctx = vctx;
     for (uint64_t row = row0; row < row1; row++) {
         const block_q2_K *br = (const block_q2_K *)(ctx->base + row * ctx->row_bytes);
         ds4_vec_dot_q2_K_q8_K((int)ctx->in_dim, &ctx->out[row], br, ctx->xq);
+    }
+}
+
+static void matvec_q2_k_pair_worker(void *vctx, uint64_t row0, uint64_t row1) {
+    matvec_q2_k_pair_ctx *ctx = vctx;
+    for (uint64_t row = row0; row < row1; row++) {
+        const block_q2_K *br0 = (const block_q2_K *)(ctx->base0 + row * ctx->row_bytes0);
+        const block_q2_K *br1 = (const block_q2_K *)(ctx->base1 + row * ctx->row_bytes1);
+        ds4_vec_dot_q2_K_q8_K((int)ctx->in_dim, &ctx->out0[row], br0, ctx->xq);
+        ds4_vec_dot_q2_K_q8_K((int)ctx->in_dim, &ctx->out1[row], br1, ctx->xq);
     }
 }
 
@@ -6903,6 +6924,124 @@ static void matvec_q2_k_expert(
     ds4_parallel_for(out_dim, matvec_q2_k_worker, &ctx);
 
     free(xq);
+}
+
+static void matvec_q2_k_expert_pair_prequant(
+        float            *out0,
+        float            *out1,
+        const ds4_model  *m,
+        const ds4_tensor *w0,
+        const ds4_tensor *w1,
+        const block_q8_K *xq,
+        uint32_t          expert) {
+    if (w0->type != DS4_TENSOR_Q2_K || w1->type != DS4_TENSOR_Q2_K) {
+        ds4_die("expected Q2_K expert tensors");
+    }
+
+    uint64_t in_dim0, out_dim0, row_bytes0;
+    uint64_t in_dim1, out_dim1, row_bytes1;
+    const uint8_t *base0 = tensor_expert_bytes(m, w0, expert, &in_dim0, &out_dim0, &row_bytes0);
+    const uint8_t *base1 = tensor_expert_bytes(m, w1, expert, &in_dim1, &out_dim1, &row_bytes1);
+    if (in_dim0 != in_dim1 || out_dim0 != out_dim1) ds4_die("paired Q2_K expert tensors do not match");
+    if (in_dim0 % QK_K != 0) ds4_die("Q2_K expert row is not QK_K aligned");
+
+    matvec_q2_k_pair_ctx ctx = {
+        .out0 = out0,
+        .out1 = out1,
+        .base0 = base0,
+        .base1 = base1,
+        .xq = xq,
+        .in_dim = in_dim0,
+        .row_bytes0 = row_bytes0,
+        .row_bytes1 = row_bytes1,
+    };
+    ds4_parallel_for(out_dim0, matvec_q2_k_pair_worker, &ctx);
+}
+
+typedef struct {
+    float *mid;
+    const uint8_t *gate_base[DS4_MAX_EXPERT_USED];
+    const uint8_t *up_base[DS4_MAX_EXPERT_USED];
+    const block_q8_K *xq;
+    float expert_weight[DS4_MAX_EXPERT_USED];
+    float clamp;
+    uint64_t in_dim;
+    uint64_t out_dim;
+    uint64_t gate_row_bytes[DS4_MAX_EXPERT_USED];
+    uint64_t up_row_bytes[DS4_MAX_EXPERT_USED];
+    int n_expert;
+} matvec_q2_k_mid_ctx;
+
+static void matvec_q2_k_mid_worker(void *vctx, uint64_t row0, uint64_t row1) {
+    matvec_q2_k_mid_ctx *ctx = vctx;
+
+    for (uint64_t idx = row0; idx < row1; idx++) {
+        const int slot = (int)(idx / ctx->out_dim);
+        const uint64_t row = idx - (uint64_t)slot * ctx->out_dim;
+        float gate = 0.0f;
+        float up = 0.0f;
+
+        const block_q2_K *gate_row = (const block_q2_K *)(ctx->gate_base[slot] + row * ctx->gate_row_bytes[slot]);
+        const block_q2_K *up_row = (const block_q2_K *)(ctx->up_base[slot] + row * ctx->up_row_bytes[slot]);
+        ds4_vec_dot_q2_K_q8_K((int)ctx->in_dim, &gate, gate_row, ctx->xq);
+        ds4_vec_dot_q2_K_q8_K((int)ctx->in_dim, &up, up_row, ctx->xq);
+
+        if (ctx->clamp > 1.0e-6f) {
+            if (gate > ctx->clamp) gate = ctx->clamp;
+            if (up > ctx->clamp) up = ctx->clamp;
+            if (up < -ctx->clamp) up = -ctx->clamp;
+        }
+        ctx->mid[idx] = silu(gate) * up * ctx->expert_weight[slot];
+    }
+}
+
+static void matvec_q2_k_experts_mid_prequant(
+        float            *mid,
+        const ds4_model  *m,
+        const ds4_tensor *gate_w,
+        const ds4_tensor *up_w,
+        const block_q8_K *xq,
+        const int        *selected,
+        const float      *expert_weight,
+        int               n_expert,
+        float             clamp) {
+    if (gate_w->type != DS4_TENSOR_Q2_K || up_w->type != DS4_TENSOR_Q2_K) {
+        ds4_die("expected Q2_K expert tensors");
+    }
+    if (n_expert < 1 || (uint32_t)n_expert > DS4_N_EXPERT_USED) ds4_die("unexpected routed expert count");
+
+    uint64_t in_dim0 = 0;
+    uint64_t out_dim0 = 0;
+    matvec_q2_k_mid_ctx ctx = {
+        .mid = mid,
+        .xq = xq,
+        .clamp = clamp,
+        .n_expert = n_expert,
+    };
+
+    for (int i = 0; i < n_expert; i++) {
+        uint64_t gate_in_dim, gate_out_dim;
+        uint64_t up_in_dim, up_out_dim;
+        ctx.gate_base[i] = tensor_expert_bytes(m, gate_w, (uint32_t)selected[i],
+                                               &gate_in_dim, &gate_out_dim, &ctx.gate_row_bytes[i]);
+        ctx.up_base[i] = tensor_expert_bytes(m, up_w, (uint32_t)selected[i],
+                                             &up_in_dim, &up_out_dim, &ctx.up_row_bytes[i]);
+        if (gate_in_dim != up_in_dim || gate_out_dim != up_out_dim) {
+            ds4_die("paired Q2_K expert tensors do not match");
+        }
+        if (i == 0) {
+            in_dim0 = gate_in_dim;
+            out_dim0 = gate_out_dim;
+        } else if (gate_in_dim != in_dim0 || gate_out_dim != out_dim0) {
+            ds4_die("Q2_K expert tensors do not share a layout");
+        }
+        ctx.expert_weight[i] = expert_weight[i];
+    }
+    if (in_dim0 % QK_K != 0) ds4_die("Q2_K expert row is not QK_K aligned");
+
+    ctx.in_dim = in_dim0;
+    ctx.out_dim = out_dim0;
+    ds4_parallel_for((uint64_t)n_expert * out_dim0, matvec_q2_k_mid_worker, &ctx);
 }
 
 typedef struct {
@@ -6977,6 +7116,58 @@ typedef struct {
     uint32_t token;
     uint32_t slot;
 } ds4_expert_pair;
+
+typedef struct {
+    float *mid;
+    const uint8_t *gate_base[DS4_MAX_EXPERT];
+    const uint8_t *up_base[DS4_MAX_EXPERT];
+    const block_q8_K *xq;
+    const ds4_expert_pair *pairs;
+    const uint32_t *pair_ids;
+    const uint32_t *expert_offset;
+    const uint32_t *active_expert;
+    const float *pair_weight;
+    float clamp;
+    uint64_t in_dim;
+    uint64_t out_dim;
+    uint64_t gate_row_bytes[DS4_MAX_EXPERT];
+    uint64_t up_row_bytes[DS4_MAX_EXPERT];
+    uint64_t xq_blocks;
+} matvec_q2_k_batch_mid_ctx;
+
+static void matvec_q2_k_batch_mid_worker(void *vctx, uint64_t task0, uint64_t task1) {
+    matvec_q2_k_batch_mid_ctx *ctx = vctx;
+
+    for (uint64_t task = task0; task < task1; task++) {
+        const uint32_t active_idx = (uint32_t)(task / ctx->out_dim);
+        const uint64_t row = task - (uint64_t)active_idx * ctx->out_dim;
+        const uint32_t expert = ctx->active_expert[active_idx];
+        const uint32_t begin = ctx->expert_offset[expert];
+        const uint32_t end = ctx->expert_offset[expert + 1];
+
+        const block_q2_K *gate_row = (const block_q2_K *)(ctx->gate_base[expert] + row * ctx->gate_row_bytes[expert]);
+        const block_q2_K *up_row = (const block_q2_K *)(ctx->up_base[expert] + row * ctx->up_row_bytes[expert]);
+
+        for (uint32_t i = begin; i < end; i++) {
+            const uint32_t pair_id = ctx->pair_ids[i];
+            const ds4_expert_pair pair = ctx->pairs[pair_id];
+            const block_q8_K *xq = ctx->xq + (uint64_t)pair.token * ctx->xq_blocks;
+            float gate = 0.0f;
+            float up = 0.0f;
+
+            ds4_vec_dot_q2_K_q8_K((int)ctx->in_dim, &gate, gate_row, xq);
+            ds4_vec_dot_q2_K_q8_K((int)ctx->in_dim, &up, up_row, xq);
+
+            if (ctx->clamp > 1.0e-6f) {
+                if (gate > ctx->clamp) gate = ctx->clamp;
+                if (up > ctx->clamp) up = ctx->clamp;
+                if (up < -ctx->clamp) up = -ctx->clamp;
+            }
+
+            ctx->mid[(uint64_t)pair_id * ctx->out_dim + row] = silu(gate) * up * ctx->pair_weight[pair_id];
+        }
+    }
+}
 
 typedef struct {
     float *mid;
@@ -7546,6 +7737,9 @@ static void matvec_experts_mid_prequant(
     if (gate_w->type == DS4_TENSOR_IQ2_XXS) {
         matvec_iq2_xxs_experts_mid_prequant(mid, m, gate_w, up_w, xq,
                                             selected, expert_weight, n_expert, clamp);
+    } else if (gate_w->type == DS4_TENSOR_Q2_K) {
+        matvec_q2_k_experts_mid_prequant(mid, m, gate_w, up_w, xq,
+                                         selected, expert_weight, n_expert, clamp);
     } else if (gate_w->type == DS4_TENSOR_Q4_K) {
         matvec_q4_k_experts_mid_prequant(mid, m, gate_w, up_w, xq,
                                          selected, expert_weight, n_expert, clamp);
@@ -7584,6 +7778,8 @@ static void matvec_expert_pair_prequant(
         uint32_t          expert) {
     if (w0->type == DS4_TENSOR_IQ2_XXS) {
         matvec_iq2_xxs_expert_pair_prequant(out0, out1, m, w0, w1, xq, expert);
+    } else if (w0->type == DS4_TENSOR_Q2_K) {
+        matvec_q2_k_expert_pair_prequant(out0, out1, m, w0, w1, xq, expert);
     } else if (w0->type == DS4_TENSOR_Q4_K) {
         uint64_t in_dim0, out_dim0, rb0;
         uint64_t in_dim1, out_dim1, rb1;
@@ -9019,6 +9215,36 @@ static void layer_routed_moe_batch(
         }
 
         ds4_parallel_for((uint64_t)n_active * expert_out_dim, matvec_iq2_xxs_batch_mid_worker, &mid_ctx);
+    } else if (gate_type == DS4_TENSOR_Q2_K) {
+        matvec_q2_k_batch_mid_ctx mid_ctx = {
+            .mid = mid,
+            .xq = xq,
+            .pairs = pairs,
+            .pair_ids = pair_ids,
+            .expert_offset = counts,
+            .active_expert = active_expert,
+            .pair_weight = pair_weight,
+            .clamp = clamp,
+            .in_dim = expert_in_dim,
+            .out_dim = expert_out_dim,
+            .xq_blocks = xq_blocks,
+        };
+
+        for (uint32_t ai = 0; ai < n_active; ai++) {
+            const uint32_t e = active_expert[ai];
+            uint64_t gate_in_dim, gate_out_dim;
+            uint64_t up_in_dim, up_out_dim;
+            mid_ctx.gate_base[e] = tensor_expert_bytes(model, layer->ffn_gate_exps, e,
+                                                       &gate_in_dim, &gate_out_dim, &mid_ctx.gate_row_bytes[e]);
+            mid_ctx.up_base[e] = tensor_expert_bytes(model, layer->ffn_up_exps, e,
+                                                     &up_in_dim, &up_out_dim, &mid_ctx.up_row_bytes[e]);
+            if (gate_in_dim != expert_in_dim || up_in_dim != expert_in_dim ||
+                gate_out_dim != expert_out_dim || up_out_dim != expert_out_dim) {
+                ds4_die("batch expert tensor layout mismatch");
+            }
+        }
+
+        ds4_parallel_for((uint64_t)n_active * expert_out_dim, matvec_q2_k_batch_mid_worker, &mid_ctx);
     } else if (gate_type == DS4_TENSOR_Q4_K) {
         matvec_q4_k_batch_mid_ctx mid_ctx = {
             .mid = mid,
