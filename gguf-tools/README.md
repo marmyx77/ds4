@@ -85,6 +85,17 @@ metadata against the Hugging Face config.  Some split GGUF shards may contain
 metadata but no local tensor descriptors; in that case the tool reports the
 `split.tensors.count` value and continues without reading tensor payloads.
 
+The main `ds4` binary can also read GLM-DSA metadata in inspection mode:
+
+```sh
+./ds4 --inspect -m /tmp/GLM-5.2-UD-IQ1_S-00001-of-00006.gguf
+```
+
+This is intentionally metadata-only.  It prints the GLM-DSA architecture,
+layer count, leading dense / MTP layout, MLA dimensions, indexer shape, and
+routed expert counts, but it does not bypass the DeepSeek-specific runtime path
+for normal inference.
+
 Use `--matrix` to print a context/non-routed-bpw table.  This estimates the
 maximum routed expert cache left after OS, runtime, KV, and non-routed resident
 weights are subtracted.  For example, at 32k context, non-routed 8 bpw leaves

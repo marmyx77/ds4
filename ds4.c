@@ -1728,11 +1728,44 @@ static ds4_kv *model_find_kv(const ds4_model *m, const char *key) {
     return NULL;
 }
 
+static bool model_get_u32(const ds4_model *m, const char *key, uint32_t *out);
+static bool model_get_u64(const ds4_model *m, const char *key, uint64_t *out);
+
 static bool model_get_string(const ds4_model *m, const char *key, ds4_str *out) {
     ds4_kv *kv = model_find_kv(m, key);
     if (!kv || kv->type != GGUF_VALUE_STRING) return false;
     ds4_cursor c = cursor_at(m, kv->value_pos);
     return cursor_string(&c, out);
+}
+
+static bool model_arch_is(const ds4_model *m, const char *arch_name) {
+    ds4_str arch = {0};
+    return model_get_string(m, "general.architecture", &arch) &&
+           ds4_streq(arch, arch_name);
+}
+
+static bool model_prefixed_key(char *dst, size_t dst_len,
+                               const char *prefix, const char *suffix) {
+    int n = snprintf(dst, dst_len, "%s.%s", prefix, suffix);
+    return n >= 0 && (size_t)n < dst_len;
+}
+
+static bool model_get_prefixed_u32(const ds4_model *m,
+                                   const char *prefix,
+                                   const char *suffix,
+                                   uint32_t *out) {
+    char key[128];
+    if (!model_prefixed_key(key, sizeof(key), prefix, suffix)) return false;
+    return model_get_u32(m, key, out);
+}
+
+static bool model_get_prefixed_u64(const ds4_model *m,
+                                   const char *prefix,
+                                   const char *suffix,
+                                   uint64_t *out) {
+    char key[128];
+    if (!model_prefixed_key(key, sizeof(key), prefix, suffix)) return false;
+    return model_get_u64(m, key, out);
 }
 
 static bool model_get_u32(const ds4_model *m, const char *key, uint32_t *out) {
@@ -2011,24 +2044,44 @@ static void model_summary(const ds4_model *m) {
     uint32_t n_expert_used = 0;
     uint32_t n_expert_groups = 0;
     uint32_t n_group_used = 0;
+    uint32_t n_shared_expert = 0;
+    uint32_t n_leading_dense = 0;
+    uint32_t n_nextn = 0;
+    uint32_t q_lora_rank = 0;
+    uint32_t kv_lora_rank = 0;
+    uint32_t value_dim = 0;
+    uint32_t key_dim_mla = 0;
+    uint32_t value_dim_mla = 0;
     uint64_t tensor_bytes = 0;
     uint64_t params = 0;
 
     model_get_string(m, "general.name", &name);
     model_get_string(m, "general.architecture", &arch);
-    model_get_u32(m, "deepseek4.block_count", &layers);
-    model_get_u64(m, "deepseek4.context_length", &ctx_train);
-    model_get_u32(m, "deepseek4.attention.head_count", &n_head);
-    model_get_u32(m, "deepseek4.attention.head_count_kv", &n_head_kv);
-    model_get_u32(m, "deepseek4.attention.key_length", &head_dim);
-    model_get_u32(m, "deepseek4.attention.sliding_window", &n_swa);
-    model_get_u32(m, "deepseek4.attention.indexer.head_count", &indexer_heads);
-    model_get_u32(m, "deepseek4.attention.indexer.key_length", &indexer_head_dim);
-    model_get_u32(m, "deepseek4.attention.indexer.top_k", &indexer_top_k);
-    model_get_u32(m, "deepseek4.expert_count", &n_expert);
-    model_get_u32(m, "deepseek4.expert_used_count", &n_expert_used);
-    model_get_u32(m, "deepseek4.expert_group_count", &n_expert_groups);
-    model_get_u32(m, "deepseek4.expert_group_used_count", &n_group_used);
+    const bool is_glm_dsa = ds4_streq(arch, "glm-dsa");
+    const char *model_prefix = is_glm_dsa ? "glm-dsa" : "deepseek4";
+    model_get_prefixed_u32(m, model_prefix, "block_count", &layers);
+    model_get_prefixed_u64(m, model_prefix, "context_length", &ctx_train);
+    model_get_prefixed_u32(m, model_prefix, "attention.head_count", &n_head);
+    model_get_prefixed_u32(m, model_prefix, "attention.head_count_kv", &n_head_kv);
+    model_get_prefixed_u32(m, model_prefix, "attention.key_length", &head_dim);
+    model_get_prefixed_u32(m, model_prefix, "attention.sliding_window", &n_swa);
+    model_get_prefixed_u32(m, model_prefix, "attention.indexer.head_count", &indexer_heads);
+    model_get_prefixed_u32(m, model_prefix, "attention.indexer.key_length", &indexer_head_dim);
+    model_get_prefixed_u32(m, model_prefix, "attention.indexer.top_k", &indexer_top_k);
+    model_get_prefixed_u32(m, model_prefix, "expert_count", &n_expert);
+    model_get_prefixed_u32(m, model_prefix, "expert_used_count", &n_expert_used);
+    model_get_prefixed_u32(m, model_prefix, "expert_group_count", &n_expert_groups);
+    model_get_prefixed_u32(m, model_prefix, "expert_group_used_count", &n_group_used);
+    if (is_glm_dsa) {
+        model_get_prefixed_u32(m, model_prefix, "attention.key_length_mla", &key_dim_mla);
+        model_get_prefixed_u32(m, model_prefix, "attention.value_length", &value_dim);
+        model_get_prefixed_u32(m, model_prefix, "attention.value_length_mla", &value_dim_mla);
+        model_get_prefixed_u32(m, model_prefix, "attention.q_lora_rank", &q_lora_rank);
+        model_get_prefixed_u32(m, model_prefix, "attention.kv_lora_rank", &kv_lora_rank);
+        model_get_prefixed_u32(m, model_prefix, "expert_shared_count", &n_shared_expert);
+        model_get_prefixed_u32(m, model_prefix, "leading_dense_block_count", &n_leading_dense);
+        model_get_prefixed_u32(m, model_prefix, "nextn_predict_layers", &n_nextn);
+    }
 
     for (uint64_t i = 0; i < m->n_tensors; i++) {
         tensor_bytes += m->tensors[i].bytes;
@@ -2040,16 +2093,27 @@ static void model_summary(const ds4_model *m) {
     printf("gguf:  v%u, %" PRIu64 " metadata keys, %" PRIu64 " tensors\n",
         m->version, m->n_kv, m->n_tensors);
     if (layers) printf("layers: %u\n", layers);
+    if (n_leading_dense || n_nextn) {
+        printf("layout: leading_dense=%u nextn=%u\n", n_leading_dense, n_nextn);
+    }
     if (ctx_train) printf("train context: %" PRIu64 "\n", ctx_train);
     if (n_head || n_head_kv || head_dim || n_swa) {
         printf("attention: heads=%u kv_heads=%u head_dim=%u swa=%u\n",
                n_head, n_head_kv, head_dim, n_swa);
     }
+    if (key_dim_mla || value_dim || value_dim_mla || q_lora_rank || kv_lora_rank) {
+        printf("attention detail: key_mla=%u value=%u value_mla=%u q_lora=%u kv_lora=%u\n",
+               key_dim_mla, value_dim, value_dim_mla, q_lora_rank, kv_lora_rank);
+    }
     if (indexer_heads || indexer_head_dim || indexer_top_k) {
         printf("indexer: heads=%u head_dim=%u top_k=%u\n",
                indexer_heads, indexer_head_dim, indexer_top_k);
     }
-    if (n_expert || n_expert_used || n_expert_groups || n_group_used) {
+    if (is_glm_dsa &&
+        (n_expert || n_expert_used || n_shared_expert || n_expert_groups || n_group_used)) {
+        printf("experts: count=%u used=%u shared=%u groups=%u groups_used=%u\n",
+               n_expert, n_expert_used, n_shared_expert, n_expert_groups, n_group_used);
+    } else if (n_expert || n_expert_used || n_expert_groups || n_group_used) {
         printf("experts: count=%u used=%u groups=%u groups_used=%u\n",
                n_expert, n_expert_used, n_expert_groups, n_group_used);
     }
@@ -25606,7 +25670,13 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only);
     if (opt->warm_weights) model_warm_weights(&e->model);
     if (!opt->inspect_only) vocab_load(&e->vocab, &e->model);
-    config_validate_model(&e->model);
+    const bool glm_dsa_inspect =
+        opt->inspect_only && model_arch_is(&e->model, "glm-dsa");
+    if (!glm_dsa_inspect) config_validate_model(&e->model);
+    if (glm_dsa_inspect) {
+        *out = e;
+        return 0;
+    }
     if (e->ssd_streaming && !ds4_backend_supports_ssd_streaming(e->backend)) {
         fprintf(stderr, "ds4: --ssd-streaming is currently supported only with --metal/--cuda/--rocm\n");
         ds4_engine_close(e);
