@@ -73,6 +73,8 @@ def fake_shape(planner):
         index_topk=32,
         index_topk_freq=4,
         index_skip_topk_offset=3,
+        index_share_for_mtp_iteration=True,
+        indexer_rope_interleave=True,
         max_position_embeddings=1024,
         q_lora_rank=128,
         kv_lora_rank=32,
@@ -81,6 +83,7 @@ def fake_shape(planner):
         qk_rope_head_dim=32,
         v_head_dim=32,
         rope_theta=8000000,
+        rope_interleave=True,
     )
 
 
@@ -192,12 +195,17 @@ def main():
         source = Path(tmp) / "source.gguf"
         out = Path(tmp) / "runtime-template.gguf"
         write_source_gguf(source)
-        planner.write_runtime_gguf_template(out, source, output_rows)
+        planner.write_runtime_gguf_template(out, source, output_rows, fake_shape(planner))
         meta = planner.parse_gguf_metadata(out)
         require_equal(meta.version, 3)
         require_equal(meta.tensor_count, 3)
         require_equal(meta.values["general.architecture"], "glm-dsa")
         require_equal("split.count" in meta.values, False)
+        require_equal(meta.values["glm-dsa.attention.indexer.top_k_freq"], 4)
+        require_equal(meta.values["glm-dsa.attention.indexer.skip_top_k_offset"], 3)
+        require_equal(meta.values["glm-dsa.attention.indexer.share_for_mtp_iteration"], True)
+        require_equal(meta.values["glm-dsa.attention.indexer.rope_interleave"], True)
+        require_equal(meta.values["glm-dsa.rope.interleave"], True)
         require_equal(tuple(t.name for t in meta.tensors), tuple(sorted(by_name)))
         require_equal(meta.tensors[0].dims, by_name[meta.tensors[0].name].shape)
 

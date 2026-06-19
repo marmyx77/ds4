@@ -189,6 +189,8 @@ class GLMShape:
     index_topk: int
     index_topk_freq: int
     index_skip_topk_offset: int
+    index_share_for_mtp_iteration: bool
+    indexer_rope_interleave: bool
     max_position_embeddings: int
     q_lora_rank: int
     kv_lora_rank: int
@@ -197,6 +199,7 @@ class GLMShape:
     qk_rope_head_dim: int
     v_head_dim: int
     rope_theta: int
+    rope_interleave: bool
 
     @property
     def moe_layers(self) -> int:
@@ -531,6 +534,24 @@ def write_string(dst: BinaryIO, value: str) -> None:
     dst.write(raw)
 
 
+def gguf_kv_u32(key: str, value: int) -> bytes:
+    raw_key = key.encode("utf-8")
+    return (
+        struct.pack("<Q", len(raw_key))
+        + raw_key
+        + struct.pack("<II", GGUF_VALUE_UINT32, value)
+    )
+
+
+def gguf_kv_bool(key: str, value: bool) -> bytes:
+    raw_key = key.encode("utf-8")
+    return (
+        struct.pack("<Q", len(raw_key))
+        + raw_key
+        + struct.pack("<IB", GGUF_VALUE_BOOL, int(value))
+    )
+
+
 def string_record_size(value: str) -> int:
     return 8 + len(value.encode("utf-8"))
 
@@ -621,8 +642,8 @@ def parse_gguf_metadata(path: Path) -> GGUFMetadata:
     )
 
 
-def read_gguf_kv_records(path: Path, drop_prefixes: tuple[str, ...]) -> tuple[int, tuple[bytes, ...], int]:
-    records: list[bytes] = []
+def read_gguf_kv_records(path: Path, drop_prefixes: tuple[str, ...]) -> tuple[int, tuple[tuple[str, bytes], ...], int]:
+    records: list[tuple[str, bytes]] = []
     alignment = 32
     with path.open("rb") as src:
         if read_exact(src, 4) != b"GGUF":
@@ -644,7 +665,7 @@ def read_gguf_kv_records(path: Path, drop_prefixes: tuple[str, ...]) -> tuple[in
             if any(key.startswith(prefix) for prefix in drop_prefixes):
                 continue
             src.seek(rec_start)
-            records.append(read_exact(src, rec_end - rec_start))
+            records.append((key, read_exact(src, rec_end - rec_start)))
             src.seek(rec_end)
         for _ in range(tensor_count):
             read_string(src)
@@ -659,6 +680,15 @@ def cfg_int(cfg: dict[str, Any], name: str, default: int | None = None) -> int:
     if default is not None:
         return default
     die(f"config is missing {name}")
+
+
+def cfg_bool(cfg: dict[str, Any], name: str, default: bool = False) -> bool:
+    value = cfg.get(name, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.lower() in {"1", "true", "yes"}
+    return bool(value)
 
 
 def shape_from_config(cfg: dict[str, Any]) -> GLMShape:
@@ -679,6 +709,8 @@ def shape_from_config(cfg: dict[str, Any]) -> GLMShape:
         index_topk=cfg_int(cfg, "index_topk", 0),
         index_topk_freq=cfg_int(cfg, "index_topk_freq", 1),
         index_skip_topk_offset=cfg_int(cfg, "index_skip_topk_offset", 0),
+        index_share_for_mtp_iteration=cfg_bool(cfg, "index_share_for_mtp_iteration"),
+        indexer_rope_interleave=cfg_bool(cfg, "indexer_rope_interleave"),
         max_position_embeddings=cfg_int(cfg, "max_position_embeddings", 0),
         q_lora_rank=cfg_int(cfg, "q_lora_rank", 0),
         kv_lora_rank=cfg_int(cfg, "kv_lora_rank", 0),
@@ -687,6 +719,7 @@ def shape_from_config(cfg: dict[str, Any]) -> GLMShape:
         qk_rope_head_dim=cfg_int(cfg, "qk_rope_head_dim", 0),
         v_head_dim=cfg_int(cfg, "v_head_dim", 0),
         rope_theta=int(cfg.get("rope_parameters", {}).get("rope_theta", 0)),
+        rope_interleave=cfg_bool(cfg, "rope_interleave"),
     )
 
 
@@ -1262,12 +1295,18 @@ def compatibility_warnings(shape: GLMShape, gguf: GGUFMetadata | None) -> list[s
         if arch != "glm-dsa":
             warnings.append(f"GGUF architecture is {arch!r}, not 'glm-dsa'.")
         for key, expected in gguf_config_expectations(shape).items():
-            if key in gguf.values and int(float(gguf.values[key])) != expected:
+            if key in gguf.values and not gguf_value_matches(gguf.values[key], expected):
                 warnings.append(f"GGUF {key}={gguf.values[key]} does not match config-derived {expected}.")
     return warnings
 
 
-def gguf_config_expectations(shape: GLMShape) -> dict[str, int]:
+def gguf_value_matches(value: Any, expected: int | bool) -> bool:
+    if isinstance(expected, bool):
+        return bool(value) == expected
+    return int(float(value)) == expected
+
+
+def gguf_config_expectations(shape: GLMShape) -> dict[str, int | bool]:
     return {
         "glm-dsa.block_count": shape.block_count_with_mtp,
         "glm-dsa.embedding_length": shape.hidden_size,
@@ -1277,6 +1316,10 @@ def gguf_config_expectations(shape: GLMShape) -> dict[str, int]:
         "glm-dsa.attention.indexer.head_count": shape.index_heads,
         "glm-dsa.attention.indexer.key_length": shape.index_head_dim,
         "glm-dsa.attention.indexer.top_k": shape.index_topk,
+        "glm-dsa.attention.indexer.top_k_freq": shape.index_topk_freq,
+        "glm-dsa.attention.indexer.skip_top_k_offset": shape.index_skip_topk_offset,
+        "glm-dsa.attention.indexer.share_for_mtp_iteration": shape.index_share_for_mtp_iteration,
+        "glm-dsa.attention.indexer.rope_interleave": shape.indexer_rope_interleave,
         "glm-dsa.attention.kv_lora_rank": shape.kv_lora_rank,
         "glm-dsa.attention.q_lora_rank": shape.q_lora_rank,
         "glm-dsa.attention.value_length_mla": shape.v_head_dim,
@@ -1289,6 +1332,7 @@ def gguf_config_expectations(shape: GLMShape) -> dict[str, int]:
         "glm-dsa.nextn_predict_layers": shape.nextn_layers,
         "glm-dsa.rope.dimension_count": shape.qk_rope_head_dim,
         "glm-dsa.rope.freq_base": shape.rope_theta,
+        "glm-dsa.rope.interleave": shape.rope_interleave,
     }
 
 
@@ -1456,16 +1500,51 @@ def write_runtime_gguf_plan_tsv(path: Path, rows: tuple[RuntimeGGUFTensor, ...])
             )
 
 
+def glm_runtime_metadata_records(shape: GLMShape, existing_keys: set[str]) -> tuple[tuple[str, bytes], ...]:
+    records = (
+        (
+            "glm-dsa.attention.indexer.top_k_freq",
+            gguf_kv_u32("glm-dsa.attention.indexer.top_k_freq", shape.index_topk_freq),
+        ),
+        (
+            "glm-dsa.attention.indexer.skip_top_k_offset",
+            gguf_kv_u32("glm-dsa.attention.indexer.skip_top_k_offset", shape.index_skip_topk_offset),
+        ),
+        (
+            "glm-dsa.attention.indexer.share_for_mtp_iteration",
+            gguf_kv_bool(
+                "glm-dsa.attention.indexer.share_for_mtp_iteration",
+                shape.index_share_for_mtp_iteration,
+            ),
+        ),
+        (
+            "glm-dsa.attention.indexer.rope_interleave",
+            gguf_kv_bool("glm-dsa.attention.indexer.rope_interleave", shape.indexer_rope_interleave),
+        ),
+        (
+            "glm-dsa.rope.interleave",
+            gguf_kv_bool("glm-dsa.rope.interleave", shape.rope_interleave),
+        ),
+    )
+    return tuple(record for record in records if record[0] not in existing_keys)
+
+
 def write_runtime_gguf_template(
     path: Path,
     source_gguf: Path,
     rows: tuple[RuntimeGGUFTensor, ...],
+    shape: GLMShape | None = None,
 ) -> None:
     version, kv_records, alignment = read_gguf_kv_records(source_gguf, ("split.",))
+    kv_records = tuple(kv_records) + (
+        glm_runtime_metadata_records(shape, {key for key, _ in kv_records})
+        if shape is not None
+        else tuple()
+    )
     tensor_info_size = 0
     for row in rows:
         tensor_info_size += string_record_size(row.name) + 4 + len(row.shape) * 8 + 4 + 8
-    meta_size = 4 + 4 + 8 + 8 + sum(len(record) for record in kv_records) + tensor_info_size
+    meta_size = 4 + 4 + 8 + 8 + sum(len(record) for _, record in kv_records) + tensor_info_size
     data_start = align_up(meta_size, alignment)
 
     offsets: list[int] = []
@@ -1479,7 +1558,7 @@ def write_runtime_gguf_template(
         write_u32(fp, version)
         write_u64(fp, len(rows))
         write_u64(fp, len(kv_records))
-        for record in kv_records:
+        for _, record in kv_records:
             fp.write(record)
         for row, rel_offset in zip(rows, offsets):
             write_string(fp, row.name)
@@ -1513,7 +1592,7 @@ def emit_runtime_recipe(
     if args.dump_runtime_gguf_plan:
         write_runtime_gguf_plan_tsv(args.dump_runtime_gguf_plan, gguf_rows)
     if args.write_runtime_gguf_template:
-        write_runtime_gguf_template(args.write_runtime_gguf_template, args.gguf_meta, gguf_rows)
+        write_runtime_gguf_template(args.write_runtime_gguf_template, args.gguf_meta, gguf_rows, shape)
 
     by_family_type: dict[tuple[str, int], HFFamilySize] = {}
     source_bytes = 0
