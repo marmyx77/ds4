@@ -4218,7 +4218,10 @@ typedef struct {
     ds4_tensor *attn_compressor_kv;
     ds4_tensor *attn_compressor_gate;
     ds4_tensor *attn_compressor_norm;
+    ds4_tensor *indexer_attn_k;
     ds4_tensor *indexer_attn_q_b;
+    ds4_tensor *indexer_k_norm;
+    ds4_tensor *indexer_k_norm_b;
     ds4_tensor *indexer_proj;
     ds4_tensor *indexer_compressor_ape;
     ds4_tensor *indexer_compressor_kv;
@@ -5424,6 +5427,12 @@ static bool glm_dsa_layer_is_dense_ffn(uint32_t il) {
     return il < 3;
 }
 
+/* GLM-5.2 stores indexer tensors only for full-indexer layers; shared-indexer
+ * layers reuse the previous top-k selection. */
+static bool glm_dsa_layer_has_indexer(uint32_t il) {
+    return il < 3 || (il >= 6 && ((il - 6) % 4u) == 0);
+}
+
 static void weights_bind_glm_dsa_layer(ds4_layer_weights *l, const ds4_model *m, uint32_t il) {
     l->attn_norm          = required_tensorf(m, "blk.%u.attn_norm.weight", il);
     l->attn_q_a           = required_tensorf(m, "blk.%u.attn_q_a.weight", il);
@@ -5434,6 +5443,13 @@ static void weights_bind_glm_dsa_layer(ds4_layer_weights *l, const ds4_model *m,
     l->glm_attn_k_b       = required_tensorf(m, "blk.%u.attn_k_b.weight", il);
     l->glm_attn_v_b       = required_tensorf(m, "blk.%u.attn_v_b.weight", il);
     l->glm_attn_output    = required_tensorf(m, "blk.%u.attn_output.weight", il);
+    if (glm_dsa_layer_has_indexer(il)) {
+        l->indexer_attn_k   = required_tensorf(m, "blk.%u.indexer.attn_k.weight", il);
+        l->indexer_attn_q_b = required_tensorf(m, "blk.%u.indexer.attn_q_b.weight", il);
+        l->indexer_k_norm_b = required_tensorf(m, "blk.%u.indexer.k_norm.bias", il);
+        l->indexer_k_norm   = required_tensorf(m, "blk.%u.indexer.k_norm.weight", il);
+        l->indexer_proj     = required_tensorf(m, "blk.%u.indexer.proj.weight", il);
+    }
     l->ffn_norm           = required_tensorf(m, "blk.%u.ffn_norm.weight", il);
 
     if (glm_dsa_layer_is_dense_ffn(il)) {
@@ -5455,6 +5471,8 @@ static void weights_bind_glm_dsa_layer(ds4_layer_weights *l, const ds4_model *m,
 
 static void weights_validate_glm_dsa_layout(const ds4_weights *w) {
     const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t indexer_q_dim =
+        (uint64_t)DS4_N_INDEXER_HEAD * DS4_N_INDEXER_HEAD_DIM;
     const uint64_t kv_lora_rank = 512;
     const uint64_t k_nope_dim = DS4_N_HEAD_DIM - DS4_N_ROT;
     const uint64_t value_dim = 512;
@@ -5476,6 +5494,13 @@ static void weights_validate_glm_dsa_layout(const ds4_weights *w) {
         tensor_expect_layout(l->glm_attn_k_b,      DS4_TENSOR_Q8_0, 3, k_nope_dim, kv_lora_rank, DS4_N_HEAD);
         tensor_expect_layout(l->glm_attn_v_b,      DS4_TENSOR_Q8_0, 3, value_dim, DS4_N_VALUE_DIM, DS4_N_HEAD);
         tensor_expect_layout(l->glm_attn_output,   DS4_TENSOR_Q8_0, 2, (uint64_t)DS4_N_HEAD * DS4_N_VALUE_DIM, DS4_N_EMBD, 0);
+        if (glm_dsa_layer_has_indexer(il)) {
+            tensor_expect_layout(l->indexer_attn_k,   DS4_TENSOR_Q8_0, 2, DS4_N_EMBD, DS4_N_INDEXER_HEAD_DIM, 0);
+            tensor_expect_layout(l->indexer_attn_q_b, DS4_TENSOR_Q8_0, 2, DS4_N_LORA_Q, indexer_q_dim, 0);
+            tensor_expect_layout(l->indexer_k_norm_b, DS4_TENSOR_F32,  1, DS4_N_INDEXER_HEAD_DIM, 0, 0);
+            tensor_expect_layout(l->indexer_k_norm,   DS4_TENSOR_F32,  1, DS4_N_INDEXER_HEAD_DIM, 0, 0);
+            tensor_expect_layout(l->indexer_proj,     DS4_TENSOR_Q8_0, 2, DS4_N_EMBD, DS4_N_INDEXER_HEAD, 0);
+        }
         tensor_expect_layout(l->ffn_norm,          DS4_TENSOR_F32,  1, DS4_N_EMBD, 0, 0);
 
         if (glm_dsa_layer_is_dense_ffn(il)) {
@@ -5612,7 +5637,10 @@ static void model_map_span_vec_include_layer(ds4_model_map_span_vec *spans, cons
     DS4_INCLUDE_TENSOR(l->attn_compressor_kv);
     DS4_INCLUDE_TENSOR(l->attn_compressor_gate);
     DS4_INCLUDE_TENSOR(l->attn_compressor_norm);
+    DS4_INCLUDE_TENSOR(l->indexer_attn_k);
     DS4_INCLUDE_TENSOR(l->indexer_attn_q_b);
+    DS4_INCLUDE_TENSOR(l->indexer_k_norm);
+    DS4_INCLUDE_TENSOR(l->indexer_k_norm_b);
     DS4_INCLUDE_TENSOR(l->indexer_proj);
     DS4_INCLUDE_TENSOR(l->indexer_compressor_ape);
     DS4_INCLUDE_TENSOR(l->indexer_compressor_kv);
@@ -5652,7 +5680,10 @@ static void model_map_span_vec_include_layer_decode_static(ds4_model_map_span_ve
     DS4_INCLUDE_TENSOR(l->attn_compressor_kv);
     DS4_INCLUDE_TENSOR(l->attn_compressor_gate);
     DS4_INCLUDE_TENSOR(l->attn_compressor_norm);
+    DS4_INCLUDE_TENSOR(l->indexer_attn_k);
     DS4_INCLUDE_TENSOR(l->indexer_attn_q_b);
+    DS4_INCLUDE_TENSOR(l->indexer_k_norm);
+    DS4_INCLUDE_TENSOR(l->indexer_k_norm_b);
     DS4_INCLUDE_TENSOR(l->indexer_proj);
     DS4_INCLUDE_TENSOR(l->indexer_compressor_ape);
     DS4_INCLUDE_TENSOR(l->indexer_compressor_kv);

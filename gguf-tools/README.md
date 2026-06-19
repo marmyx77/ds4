@@ -228,9 +228,12 @@ changes tensor-name mapping, reads BF16/F16/F32 safetensors directly for routed
 experts, packs per-expert HF tensors into GGUF `*_exps` tensors, and splits HF
 `self_attn.kv_b_proj.weight` into GGUF `attn_k_b.weight` and
 `attn_v_b.weight`.  This writer output is sufficient for the GLM
-`--first-token-test` CPU diagnostic when tensor payloads are present.  Complete
-generation still needs the multi-token MLA/DSA KV cache, indexer attention,
-session integration, MTP policy, and release-backend routed execution.
+`--first-token-test` CPU diagnostic when tensor payloads are present.  The
+runtime binder validates the explicit GLM indexer tensor layers as part of the
+ds4-native layout; shared-indexer layers intentionally do not carry their own
+indexer tensors.  Complete generation still needs the multi-token MLA/DSA KV
+cache, indexer attention, session integration, MTP policy, and release-backend
+routed execution.
 
 The first full `ds4-native-64g` GLM-5.2 artifact was generated from the public
 HF safetensors with that command shape and a header-only runtime template.  The
