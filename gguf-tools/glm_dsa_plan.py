@@ -85,7 +85,14 @@ GGUF_TENSOR_TYPES = {
     30: ("bf16", 1, 2),
 }
 
+DS4_STREAM_ROUTED_TYPES = {
+    10,  # q2_k
+    12,  # q4_k
+    16,  # iq2_xxs
+}
+
 HF_LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.")
+GGUF_LAYER_RE = re.compile(r"^blk\.(\d+)\.")
 
 FETCH_RETRIES = 8
 FETCH_TIMEOUT = 30
@@ -129,6 +136,7 @@ class GGUFMetadata:
     kv_count: int
     values: dict[str, Any]
     tensors: tuple[GGUFTensor, ...]
+    data_start: int
 
 
 @dataclass(frozen=True)
@@ -281,6 +289,10 @@ def fmt_params(n: float | int) -> str:
     return f"{float(n) / 1e9:.3f}B"
 
 
+def fmt_mib(n: float | int) -> str:
+    return f"{float(n) / (1024**2):.2f} MiB"
+
+
 def tensor_type_name(type_id: int) -> str:
     info = GGUF_TENSOR_TYPES.get(type_id)
     return info[0] if info else f"unknown:{type_id}"
@@ -295,8 +307,19 @@ def tensor_nbytes(type_id: int, elements: int) -> int:
     return blocks * block_bytes
 
 
+def align_up(value: int, align: int) -> int:
+    if align <= 0:
+        return value
+    return ((value + align - 1) // align) * align
+
+
 def layer_id_from_hf_name(name: str) -> int | None:
     m = HF_LAYER_RE.match(name)
+    return int(m.group(1)) if m else None
+
+
+def layer_id_from_gguf_name(name: str) -> int | None:
+    m = GGUF_LAYER_RE.match(name)
     return int(m.group(1)) if m else None
 
 
@@ -492,6 +515,8 @@ def parse_gguf_metadata(path: Path) -> GGUFMetadata:
                     bytes=tensor_nbytes(type_id, elements),
                 )
             )
+        alignment = int(values.get("general.alignment", 32))
+        data_start = align_up(src.tell(), alignment)
     return GGUFMetadata(
         path=path,
         version=version,
@@ -499,6 +524,7 @@ def parse_gguf_metadata(path: Path) -> GGUFMetadata:
         kv_count=kv_count,
         values=values,
         tensors=tuple(tensors),
+        data_start=data_start,
     )
 
 
@@ -649,6 +675,43 @@ def classify_hf_tensor(name: str, shape: GLMShape) -> str:
     if prefix == "mtp_":
         return "mtp_other"
     return "other"
+
+
+def classify_gguf_tensor(name: str, shape: GLMShape) -> str:
+    layer_id = layer_id_from_gguf_name(name)
+    if name.startswith("token_embd.") or name.startswith("output."):
+        return "embed_or_lm_head"
+    if name.startswith("output_norm."):
+        return "final_norm"
+    if layer_id is None:
+        return "other"
+
+    prefix = "mtp_" if layer_id >= shape.num_hidden_layers else "base_"
+    if "_exps." in name:
+        return prefix + "routed_expert"
+    if "_shexp." in name:
+        return prefix + "shared_expert"
+    if "ffn_gate_inp." in name or "exp_probs_b." in name:
+        return prefix + "router"
+    if ".ffn_down." in name or ".ffn_gate." in name or ".ffn_up." in name:
+        return prefix + "dense_mlp"
+    if ".indexer." in name:
+        return prefix + "indexer"
+    if ".attn_norm." in name or ".ffn_norm." in name:
+        return prefix + "norm"
+    if ".attn_" in name:
+        return prefix + "attention"
+    return "mtp_other" if prefix == "mtp_" else "other"
+
+
+def gguf_routed_part(name: str) -> str | None:
+    if "ffn_gate_exps." in name:
+        return "gate"
+    if "ffn_up_exps." in name:
+        return "up"
+    if "ffn_down_exps." in name:
+        return "down"
+    return None
 
 
 def hf_tensor_inventory(index: dict[str, Any] | None, shape: GLMShape) -> HFTensorInventory | None:
@@ -988,6 +1051,99 @@ def emit_gguf_tensor_inventory(gguf: GGUFMetadata | None) -> None:
         print(f"  {tensor_type_name(type_id):10s} {count:6d} tensors, {fmt_bytes(bytes_total)}")
 
 
+def emit_gguf_streaming_geometry(
+    gguf: GGUFMetadata | None,
+    shape: GLMShape,
+    expert_cache_bytes: int,
+) -> None:
+    if not gguf or not gguf.tensors:
+        return
+
+    routed = [
+        tensor for tensor in gguf.tensors
+        if classify_gguf_tensor(tensor.name, shape).endswith("routed_expert")
+    ]
+    if not routed:
+        return
+
+    print("\nGGUF routed expert streaming geometry")
+    type_counts: dict[int, int] = {}
+    by_layer: dict[int, dict[str, GGUFTensor]] = {}
+    bad_expert_dim: list[str] = []
+    for tensor in routed:
+        type_counts[tensor.type_id] = type_counts.get(tensor.type_id, 0) + 1
+        layer = layer_id_from_gguf_name(tensor.name)
+        part = gguf_routed_part(tensor.name)
+        if layer is None or part is None:
+            continue
+        by_layer.setdefault(layer, {})[part] = tensor
+        if len(tensor.dims) < 3 or tensor.dims[2] != shape.routed_experts:
+            bad_expert_dim.append(tensor.name)
+
+    print(f"routed expert tensors in shard: {len(routed)}")
+    print("routed quant types:")
+    for type_id in sorted(type_counts):
+        support = "ds4-stream-ok" if type_id in DS4_STREAM_ROUTED_TYPES else "unsupported-by-ds4-stream"
+        print(f"  {tensor_type_name(type_id):10s} {type_counts[type_id]:6d} tensors, {support}")
+
+    unsupported = sorted(
+        tensor_type_name(type_id)
+        for type_id in type_counts
+        if type_id not in DS4_STREAM_ROUTED_TYPES
+    )
+    if unsupported:
+        print("unsupported routed quant types for current ds4 streaming kernels: " + ", ".join(unsupported))
+
+    complete_layers: list[int] = []
+    partial_layers: list[int] = []
+    size_classes: dict[int, int] = {}
+    for layer in sorted(by_layer):
+        parts = by_layer[layer]
+        if set(parts) != {"gate", "up", "down"}:
+            partial_layers.append(layer)
+            continue
+        complete_layers.append(layer)
+        per_expert = 0
+        for tensor in parts.values():
+            n_expert = tensor.dims[2] if len(tensor.dims) >= 3 else 0
+            if n_expert == 0:
+                continue
+            per_expert += tensor.bytes // n_expert
+        size_classes[per_expert] = size_classes.get(per_expert, 0) + 1
+
+    print(f"complete routed layers in shard: {fmt_id_span(tuple(complete_layers))}")
+    if partial_layers:
+        print(f"partial routed layers in shard: {fmt_id_span(tuple(partial_layers))}")
+    if bad_expert_dim:
+        print(f"routed tensors with unexpected expert dimension: {len(bad_expert_dim)}")
+    if size_classes:
+        print("per-expert cache size classes:")
+        for per_expert in sorted(size_classes):
+            cache_entries = expert_cache_bytes // per_expert if per_expert else 0
+            print(
+                f"  {fmt_mib(per_expert):>10s}: "
+                f"{size_classes[per_expert]} layer(s), "
+                f"{cache_entries} entries in {fmt_bytes(expert_cache_bytes)}"
+            )
+
+
+def dump_gguf_tensor_tsv(path: Path, gguf: GGUFMetadata, shape: GLMShape) -> None:
+    with path.open("w") as fp:
+        fp.write("name\tfamily\ttype\tdims\telements\tbytes\trel_offset\tabs_offset\n")
+        for tensor in gguf.tensors:
+            dims = "x".join(str(x) for x in tensor.dims)
+            fp.write(
+                f"{tensor.name}\t"
+                f"{classify_gguf_tensor(tensor.name, shape)}\t"
+                f"{tensor_type_name(tensor.type_id)}\t"
+                f"{dims}\t"
+                f"{tensor.elements}\t"
+                f"{tensor.bytes}\t"
+                f"{tensor.rel_offset}\t"
+                f"{gguf.data_start + tensor.rel_offset}\n"
+            )
+
+
 def emit_report(
     shape: GLMShape,
     params: ParamPlan,
@@ -1061,6 +1217,7 @@ def emit_report(
     emit_hf_tensor_inventory(index, shape)
     emit_hf_tensor_size_inventory(tensor_sizes, params, args, non_routed_budget)
     emit_gguf_tensor_inventory(gguf)
+    emit_gguf_streaming_geometry(gguf, shape, expert_cache)
 
     print("\nFlat bpw model size estimates")
     for rb in (1.5, 1.75, 2.0, 2.5, 4.0):
@@ -1134,6 +1291,7 @@ def main() -> int:
     parser.add_argument("--config", required=True, help="GLM HF config.json path or URL")
     parser.add_argument("--index", help="HF model.safetensors.index.json path or URL")
     parser.add_argument("--gguf-meta", type=Path, help="GGUF metadata shard or full GGUF")
+    parser.add_argument("--dump-gguf-tensors", type=Path, help="write parsed GGUF tensor directory as TSV")
     parser.add_argument("--ram", default="64GiB", help="target machine memory budget")
     parser.add_argument("--ctx", default=32768, type=int, help="target context tokens")
     parser.add_argument("--expert-cache", default="24GiB", help="resident routed expert cache budget")
@@ -1155,6 +1313,8 @@ def main() -> int:
     index = load_json(args.index) if args.index else None
     if args.tensor_sizes and not args.index:
         die("--tensor-sizes requires --index")
+    if args.dump_gguf_tensors and not args.gguf_meta:
+        die("--dump-gguf-tensors requires --gguf-meta")
     if (args.quant_policy != "none" or args.family_bpw) and not args.tensor_sizes:
         die("--quant-policy and --family-bpw require --tensor-sizes")
     gguf = parse_gguf_metadata(args.gguf_meta) if args.gguf_meta else None
@@ -1162,6 +1322,10 @@ def main() -> int:
     params = plan_params(shape, index)
     tensor_sizes = load_hf_tensor_sizes(args.index, index, shape) if args.tensor_sizes else None
     emit_report(shape, params, args, index, tensor_sizes, gguf)
+    if args.dump_gguf_tensors:
+        assert gguf is not None
+        dump_gguf_tensor_tsv(args.dump_gguf_tensors, gguf, shape)
+        print(f"\nwrote GGUF tensor TSV: {args.dump_gguf_tensors}")
     return 0
 
 

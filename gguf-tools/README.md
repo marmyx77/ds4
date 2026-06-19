@@ -84,6 +84,9 @@ When `--gguf-meta` points at a GGUF shard, the tool cross-checks `glm-dsa.*`
 metadata against the Hugging Face config.  Some split GGUF shards may contain
 metadata but no local tensor descriptors; in that case the tool reports the
 `split.tensors.count` value and continues without reading tensor payloads.
+For tensor-bearing shards it also prints the local GGUF tensor type mix and
+routed-expert streaming geometry, including the per-expert cache size classes
+found in that shard.
 
 The main `ds4` binary can also read GLM-DSA metadata in inspection mode:
 
@@ -127,6 +130,27 @@ recipe.  It leaves routers and norms at 16 bpw, uses the global `--routed-bpw`
 for routed experts, and accounts the other resident families at 8 bpw.  Use
 repeatable `--family-bpw family=bpw` overrides to try variants without changing
 the tool.
+
+Use `--dump-gguf-tensors` to write the parsed GGUF tensor directory as TSV:
+
+```sh
+python3 gguf-tools/glm_dsa_plan.py \
+  --config https://huggingface.co/zai-org/GLM-5.2/raw/main/config.json \
+  --index https://huggingface.co/zai-org/GLM-5.2/raw/main/model.safetensors.index.json \
+  --gguf-meta /tmp/GLM-5.2-UD-IQ2_M-00002-of-00006.gguf \
+  --dump-gguf-tensors /tmp/glm52-ud-iq2-m-00002.tsv
+```
+
+The TSV contains tensor name, classified family, quant type, dimensions, logical
+elements, described bytes, relative GGUF tensor offset, and absolute file offset.
+This is enough to audit routed-expert slicing without loading tensor payloads.
+
+The public Unsloth GLM-5.2 split GGUFs are useful for this audit, but they are
+not automatically ds4-runtime-ready.  Current ds4 routed-expert streaming kernels
+handle `iq2_xxs`, `q2_k`, and `q4_k`; inspected public 2-bit GLM shards also use
+types such as `iq3_xxs`, `iq2_s`, `iq2_xs`, and `iq4_xs`.  Treat those files as
+staging inputs until either the missing quant kernels exist or a ds4-compatible
+quant is generated.
 
 ## Generate An Imatrix
 
