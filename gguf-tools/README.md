@@ -111,6 +111,7 @@ python3 gguf-tools/glm_dsa_plan.py \
   --config https://huggingface.co/zai-org/GLM-5.2/raw/main/config.json \
   --index https://huggingface.co/zai-org/GLM-5.2/raw/main/model.safetensors.index.json \
   --tensor-sizes \
+  --quant-policy 64g-capacity \
   --non-routed-bpw 8 \
   --routed-bpw 2
 ```
@@ -120,6 +121,12 @@ HTTP byte ranges and aborts if the server does not honor ranged reads, so it
 does not download tensor payloads.  It is slower than the default planner
 because GLM-5.2 is split across many shards, but it prints exact source bytes
 and a configured-size estimate for each classified tensor family.
+
+`--quant-policy 64g-capacity` is a dry-run accounting preset, not a quality
+recipe.  It leaves routers and norms at 16 bpw, uses the global `--routed-bpw`
+for routed experts, and accounts the other resident families at 8 bpw.  Use
+repeatable `--family-bpw family=bpw` overrides to try variants without changing
+the tool.
 
 ## Generate An Imatrix
 

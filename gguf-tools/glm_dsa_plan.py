@@ -90,6 +90,26 @@ HF_LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.")
 FETCH_RETRIES = 8
 FETCH_TIMEOUT = 30
 
+FAMILY_BPW_PRESETS = {
+    "none": {},
+    "64g-capacity": {
+        "base_attention": 8.0,
+        "base_dense_mlp": 8.0,
+        "base_indexer": 8.0,
+        "base_router": 16.0,
+        "base_shared_expert": 8.0,
+        "embed_or_lm_head": 8.0,
+        "final_norm": 16.0,
+        "mtp_attention": 8.0,
+        "mtp_indexer": 8.0,
+        "mtp_norm": 16.0,
+        "mtp_other": 8.0,
+        "mtp_router": 16.0,
+        "mtp_shared_expert": 8.0,
+        "base_norm": 16.0,
+    },
+}
+
 
 @dataclass(frozen=True)
 class GGUFTensor:
@@ -193,6 +213,15 @@ class HFFamilySize:
     bytes: int = 0
 
 
+@dataclass(frozen=True)
+class QuantPolicySummary:
+    full_bytes: float
+    routed_bytes: float
+    non_routed_bytes: float
+    base_non_routed_bytes: float
+    mtp_non_routed_bytes: float
+
+
 def die(msg: str) -> None:
     raise SystemExit(f"error: {msg}")
 
@@ -226,6 +255,22 @@ def parse_number_list(text: str, cast: type = float) -> list[Any]:
     if not out:
         die("empty numeric list")
     return out
+
+
+def parse_family_bpw(raw: str) -> tuple[str, float]:
+    if "=" not in raw:
+        die(f"bad family bpw override {raw!r}; expected family=bpw")
+    family, value = raw.split("=", 1)
+    family = family.strip()
+    if not family:
+        die(f"bad family bpw override {raw!r}; empty family")
+    try:
+        bpw = float(value)
+    except ValueError:
+        die(f"bad family bpw override {raw!r}; bpw is not numeric")
+    if bpw <= 0.0:
+        die(f"bad family bpw override {raw!r}; bpw must be positive")
+    return family, bpw
 
 
 def fmt_bytes(n: float | int) -> str:
@@ -781,7 +826,21 @@ def emit_hf_tensor_inventory(index: dict[str, Any] | None, shape: GLMShape) -> N
         print(f"  {family:22s} {inv.family_counts[family]}")
 
 
-def configured_family_bpw(family: str, args: argparse.Namespace) -> float:
+def family_bpw_policy(args: argparse.Namespace) -> dict[str, float]:
+    policy = dict(FAMILY_BPW_PRESETS[args.quant_policy])
+    for raw in args.family_bpw:
+        family, bpw = parse_family_bpw(raw)
+        policy[family] = bpw
+    return policy
+
+
+def configured_family_bpw(
+    family: str,
+    args: argparse.Namespace,
+    family_policy: dict[str, float],
+) -> float:
+    if family in family_policy:
+        return family_policy[family]
     if "routed_expert" in family:
         return float(args.routed_bpw)
     if "router" in family or "norm" in family:
@@ -789,10 +848,63 @@ def configured_family_bpw(family: str, args: argparse.Namespace) -> float:
     return float(args.non_routed_bpw)
 
 
+def emit_quant_policy_notes(
+    family_sizes: dict[str, HFFamilySize],
+    seen_families: set[str],
+    family_policy: dict[str, float],
+) -> None:
+    if not family_policy:
+        return
+    unknown = sorted(set(family_policy) - seen_families)
+    if unknown:
+        print("policy override families not present in this index:")
+        for family in unknown:
+            print(f"  {family}")
+
+    missing = sorted(seen_families - set(family_policy))
+    if missing:
+        print("families using global fallback knobs:")
+        for family in missing:
+            size = family_sizes[family]
+            print(f"  {family}: {size.tensors} tensors")
+
+
+def summarize_quant_policy(
+    family_sizes: dict[str, HFFamilySize],
+    args: argparse.Namespace,
+    family_policy: dict[str, float],
+) -> QuantPolicySummary:
+    full_bytes = 0.0
+    routed_bytes = 0.0
+    non_routed_bytes = 0.0
+    base_non_routed_bytes = 0.0
+    mtp_non_routed_bytes = 0.0
+    for family, size in family_sizes.items():
+        bpw = configured_family_bpw(family, args, family_policy)
+        bytes_at_policy = size.elements * bpw / 8.0
+        full_bytes += bytes_at_policy
+        if "routed_expert" in family:
+            routed_bytes += bytes_at_policy
+        else:
+            non_routed_bytes += bytes_at_policy
+            if family.startswith("mtp_"):
+                mtp_non_routed_bytes += bytes_at_policy
+            else:
+                base_non_routed_bytes += bytes_at_policy
+    return QuantPolicySummary(
+        full_bytes=full_bytes,
+        routed_bytes=routed_bytes,
+        non_routed_bytes=non_routed_bytes,
+        base_non_routed_bytes=base_non_routed_bytes,
+        mtp_non_routed_bytes=mtp_non_routed_bytes,
+    )
+
+
 def emit_hf_tensor_size_inventory(
     tensors: tuple[HFTensorSize, ...] | None,
     params: ParamPlan,
     args: argparse.Namespace,
+    non_routed_budget: float,
 ) -> None:
     if not tensors:
         return
@@ -823,18 +935,33 @@ def emit_hf_tensor_size_inventory(
     for dtype in sorted(dtype_counts):
         print(f"  {dtype:8s} {dtype_counts[dtype]}")
 
+    family_policy = family_bpw_policy(args)
+    seen_families = set(family_sizes)
+
     print("\nQuant family manifest")
     print("family\ttensors\tparams\tsource_bytes\tconfigured_bpw\tconfigured_size")
     for family, size in sorted(
         family_sizes.items(),
         key=lambda item: (-item[1].elements, item[0]),
     ):
-        bpw = configured_family_bpw(family, args)
+        bpw = configured_family_bpw(family, args, family_policy)
         configured_bytes = size.elements * bpw / 8.0
         print(
             f"{family}\t{size.tensors}\t{fmt_params(size.elements)}\t"
             f"{fmt_bytes(size.bytes)}\t{bpw:.2f}\t{fmt_bytes(configured_bytes)}"
         )
+
+    print("\nQuant policy summary")
+    print(f"policy: {args.quant_policy}")
+    summary = summarize_quant_policy(family_sizes, args, family_policy)
+    print(f"full configured tensor bytes:   {fmt_bytes(summary.full_bytes)}")
+    print(f"streamed routed expert bytes:   {fmt_bytes(summary.routed_bytes)}")
+    print(f"resident non-routed bytes:      {fmt_bytes(summary.non_routed_bytes)}")
+    print(f"base non-routed resident bytes: {fmt_bytes(summary.base_non_routed_bytes)}")
+    print(f"MTP non-routed resident bytes:  {fmt_bytes(summary.mtp_non_routed_bytes)}")
+    print(f"current non-routed budget:      {fmt_bytes(non_routed_budget)}")
+    print(f"resident margin:                {fmt_bytes(non_routed_budget - summary.non_routed_bytes)}")
+    emit_quant_policy_notes(family_sizes, seen_families, family_policy)
 
 
 def emit_gguf_tensor_inventory(gguf: GGUFMetadata | None) -> None:
@@ -932,10 +1059,10 @@ def emit_report(
     print(f"embed + lm_head:            {fmt_params(params.embed_params + params.lm_head_params)}")
 
     emit_hf_tensor_inventory(index, shape)
-    emit_hf_tensor_size_inventory(tensor_sizes, params, args)
+    emit_hf_tensor_size_inventory(tensor_sizes, params, args, non_routed_budget)
     emit_gguf_tensor_inventory(gguf)
 
-    print("\nQuantized model size estimates")
+    print("\nFlat bpw model size estimates")
     for rb in (1.5, 1.75, 2.0, 2.5, 4.0):
         total = params.non_routed_params * non_routed_bpw / 8.0 + params.routed_params * rb / 8.0
         print(f"non-routed {non_routed_bpw:.2f} bpw + routed {rb:.2f} bpw -> {fmt_bytes(total)}")
@@ -945,11 +1072,11 @@ def emit_report(
     print(f"context={ctx_tokens} kv-bpw={kv_bpw:.2f} mla-kv-floor={fmt_bytes(kv_bytes)}")
     print(f"expert-cache={fmt_bytes(expert_cache)} leaves non-routed budget={fmt_bytes(non_routed_budget)}")
     if params.total_params_from_index is None:
-        print(f"non-routed lower-bound requested={non_routed_bpw:.2f} bpw -> resident={fmt_bytes(params.non_routed_params * non_routed_bpw / 8.0)}")
+        print(f"flat non-routed requested={non_routed_bpw:.2f} bpw -> resident={fmt_bytes(params.non_routed_params * non_routed_bpw / 8.0)}")
         print(f"required non-routed bpw for this lower-bound budget: {req_non_routed_bpw:.2f}")
         print("pass --index before making a real residency claim")
     else:
-        print(f"non-routed requested={non_routed_bpw:.2f} bpw -> resident={fmt_bytes(params.non_routed_params * non_routed_bpw / 8.0)}")
+        print(f"flat non-routed requested={non_routed_bpw:.2f} bpw -> resident={fmt_bytes(params.non_routed_params * non_routed_bpw / 8.0)}")
         print(f"required non-routed bpw for this budget: {req_non_routed_bpw:.2f}")
     print(f"expert entry at routed {routed_bpw:.2f} bpw: {expert_entry_bytes / (1024**2):.2f} MiB")
     print(f"cache entries: {cache_entries} / {base_expert_entries} base layer-expert entries ({base_cache_pct:.1f}%)")
@@ -1017,6 +1144,8 @@ def main() -> int:
     parser.add_argument("--routed-bpw", default=2.0, type=float, help="routed expert bits per weight for cache-entry math")
     parser.add_argument("--non-routed-bpw", default=16.0, type=float, help="assumed resident non-routed bits per weight")
     parser.add_argument("--tensor-sizes", action="store_true", help="read safetensors shard headers and print exact family sizes")
+    parser.add_argument("--quant-policy", default="none", choices=sorted(FAMILY_BPW_PRESETS), help="named dry-run family bpw policy")
+    parser.add_argument("--family-bpw", action="append", default=[], help="override one tensor family as family=bpw; repeatable")
     parser.add_argument("--matrix", action="store_true", help="print a context/non-routed-bpw budget matrix")
     parser.add_argument("--matrix-contexts", default="8192,16384,32768,65536", help="comma-separated contexts for --matrix")
     parser.add_argument("--matrix-non-routed-bpw", default="4,5,6,8", help="comma-separated non-routed bpw values for --matrix")
@@ -1026,6 +1155,8 @@ def main() -> int:
     index = load_json(args.index) if args.index else None
     if args.tensor_sizes and not args.index:
         die("--tensor-sizes requires --index")
+    if (args.quant_policy != "none" or args.family_bpw) and not args.tensor_sizes:
+        die("--quant-policy and --family-bpw require --tensor-sizes")
     gguf = parse_gguf_metadata(args.gguf_meta) if args.gguf_meta else None
     shape = shape_from_config(cfg)
     params = plan_params(shape, index)
