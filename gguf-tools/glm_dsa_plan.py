@@ -97,6 +97,28 @@ DS4_STREAM_ROUTED_DOWN_TYPES = {
     12,  # q4_k
 }
 
+DS4_RESIDENT_RUNTIME_TYPES = {
+    0,  # f32
+    1,  # f16
+    8,  # q8_0
+}
+
+DS4_QUANTIZER_OUTPUT_TYPES = {
+    0,   # f32
+    1,   # f16
+    8,   # q8_0
+    10,  # q2_k
+    12,  # q4_k
+    16,  # iq2_xxs
+    30,  # bf16
+}
+
+RUNTIME_RECIPES = {
+    "none",
+    "ds4-native-64g",
+    "ds4-native-64g-q4down",
+}
+
 HF_LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.")
 GGUF_LAYER_RE = re.compile(r"^blk\.(\d+)\.")
 
@@ -214,7 +236,9 @@ class HFTensorInventory:
 
 @dataclass(frozen=True)
 class HFTensorSize:
+    name: str
     dtype: str
+    shape: tuple[int, ...]
     elements: int
     bytes: int
     family: str
@@ -234,6 +258,21 @@ class QuantPolicySummary:
     non_routed_bytes: float
     base_non_routed_bytes: float
     mtp_non_routed_bytes: float
+
+
+@dataclass(frozen=True)
+class RuntimeRecipeTensor:
+    name: str
+    family: str
+    source_dtype: str
+    shape: tuple[int, ...]
+    elements: int
+    source_bytes: int
+    type_id: int
+    target_bytes: int
+    runtime_ok: bool
+    quantizer_ok: bool
+    block_ok: bool
 
 
 def die(msg: str) -> None:
@@ -311,6 +350,14 @@ def tensor_nbytes(type_id: int, elements: int) -> int:
     _, block_elems, block_bytes = info
     blocks = (elements + block_elems - 1) // block_elems
     return blocks * block_bytes
+
+
+def tensor_type_bpw(type_id: int) -> float:
+    info = GGUF_TENSOR_TYPES.get(type_id)
+    if not info:
+        return 0.0
+    _, block_elems, block_bytes = info
+    return block_bytes * 8.0 / block_elems
 
 
 def align_up(value: int, align: int) -> int:
@@ -720,12 +767,94 @@ def gguf_routed_part(name: str) -> str | None:
     return None
 
 
+def hf_routed_part(name: str) -> str | None:
+    if ".mlp.experts." not in name:
+        return None
+    if ".gate_proj." in name or ".w1." in name:
+        return "gate"
+    if ".up_proj." in name or ".w3." in name:
+        return "up"
+    if ".down_proj." in name or ".w2." in name:
+        return "down"
+    return None
+
+
 def ds4_streams_routed_part(type_id: int, part: str) -> bool:
     if part in ("gate", "up"):
         return type_id in DS4_STREAM_ROUTED_GATE_UP_TYPES
     if part == "down":
         return type_id in DS4_STREAM_ROUTED_DOWN_TYPES
     return False
+
+
+def recipe_type_for_hf_tensor(tensor: HFTensorSize, recipe: str) -> int:
+    family = tensor.family
+    rank = len(tensor.shape)
+
+    if family.endswith("routed_expert"):
+        part = hf_routed_part(tensor.name)
+        if recipe == "ds4-native-64g-q4down" and part == "down":
+            return 12  # q4_k
+        return 10  # q2_k
+
+    if tensor.name.startswith("model.embed_tokens"):
+        return 1  # f16; current ds4 embedding load path is f16-oriented.
+    if tensor.name.startswith("lm_head"):
+        return 8  # q8_0; output matvec has a generic q8_0 path.
+    if rank <= 1 or "norm" in family:
+        return 0  # f32; tiny and supported by scalar/norm paths.
+    if "router" in family:
+        return 1  # f16; router matvec supports f16 and the family is small.
+    if (
+        "attention" in family
+        or "indexer" in family
+        or "dense_mlp" in family
+        or "shared_expert" in family
+    ):
+        return 8  # q8_0; resident 2D matvec/shared-expert paths support q8_0.
+    return 1
+
+
+def recipe_tensor_runtime_ok(tensor: HFTensorSize, type_id: int) -> bool:
+    part = hf_routed_part(tensor.name)
+    if tensor.family.endswith("routed_expert"):
+        return part is not None and ds4_streams_routed_part(type_id, part)
+    return type_id in DS4_RESIDENT_RUNTIME_TYPES
+
+
+def recipe_tensor_block_ok(tensor: HFTensorSize, type_id: int) -> bool:
+    info = GGUF_TENSOR_TYPES.get(type_id)
+    if not info:
+        return False
+    _, block_elems, _ = info
+    if block_elems <= 1 or len(tensor.shape) < 2:
+        return True
+    return tensor.shape[-1] % block_elems == 0
+
+
+def build_runtime_recipe(
+    tensors: tuple[HFTensorSize, ...],
+    recipe: str,
+) -> tuple[RuntimeRecipeTensor, ...]:
+    rows: list[RuntimeRecipeTensor] = []
+    for tensor in tensors:
+        type_id = recipe_type_for_hf_tensor(tensor, recipe)
+        rows.append(
+            RuntimeRecipeTensor(
+                name=tensor.name,
+                family=tensor.family,
+                source_dtype=tensor.dtype,
+                shape=tensor.shape,
+                elements=tensor.elements,
+                source_bytes=tensor.bytes,
+                type_id=type_id,
+                target_bytes=tensor_nbytes(type_id, tensor.elements),
+                runtime_ok=recipe_tensor_runtime_ok(tensor, type_id),
+                quantizer_ok=type_id in DS4_QUANTIZER_OUTPUT_TYPES,
+                block_ok=recipe_tensor_block_ok(tensor, type_id),
+            )
+        )
+    return tuple(rows)
 
 
 def gguf_routed_expert_count(gguf: GGUFMetadata, shape: GLMShape) -> int:
@@ -821,7 +950,9 @@ def load_hf_tensor_sizes(
             elements = math.prod(tensor_shape)
             out.append(
                 HFTensorSize(
+                    name=name,
                     dtype=dtype,
+                    shape=tensor_shape,
                     elements=elements,
                     bytes=elements * safetensors_dtype_size(dtype),
                     family=classify_hf_tensor(name, shape),
@@ -985,6 +1116,115 @@ def summarize_quant_policy(
         base_non_routed_bytes=base_non_routed_bytes,
         mtp_non_routed_bytes=mtp_non_routed_bytes,
     )
+
+
+def write_runtime_recipe_tsv(path: Path, rows: tuple[RuntimeRecipeTensor, ...]) -> None:
+    with path.open("w") as fp:
+        fp.write(
+            "name\tfamily\tsource_dtype\tshape\telements\tsource_bytes\t"
+            "target_type\ttarget_bpw\ttarget_bytes\truntime_ok\tquantizer_ok\tblock_ok\n"
+        )
+        for row in rows:
+            shape = "x".join(str(x) for x in row.shape)
+            fp.write(
+                f"{row.name}\t"
+                f"{row.family}\t"
+                f"{row.source_dtype}\t"
+                f"{shape}\t"
+                f"{row.elements}\t"
+                f"{row.source_bytes}\t"
+                f"{tensor_type_name(row.type_id)}\t"
+                f"{tensor_type_bpw(row.type_id):.4f}\t"
+                f"{row.target_bytes}\t"
+                f"{int(row.runtime_ok)}\t"
+                f"{int(row.quantizer_ok)}\t"
+                f"{int(row.block_ok)}\n"
+            )
+
+
+def emit_runtime_recipe(
+    tensors: tuple[HFTensorSize, ...] | None,
+    args: argparse.Namespace,
+    non_routed_budget: float,
+    shape: GLMShape,
+    expert_cache_bytes: int,
+) -> None:
+    if args.runtime_recipe == "none":
+        return
+    if not tensors:
+        return
+
+    rows = build_runtime_recipe(tensors, args.runtime_recipe)
+    if args.dump_runtime_recipe:
+        write_runtime_recipe_tsv(args.dump_runtime_recipe, rows)
+
+    by_family_type: dict[tuple[str, int], HFFamilySize] = {}
+    source_bytes = 0
+    target_bytes = 0
+    routed_bytes = 0
+    resident_bytes = 0
+    base_routed_bytes = 0
+    base_routed_tensors = 0
+    runtime_bad = 0
+    quantizer_bad = 0
+    block_bad = 0
+    for row in rows:
+        key = (row.family, row.type_id)
+        size = by_family_type.setdefault(key, HFFamilySize())
+        size.tensors += 1
+        size.elements += row.elements
+        size.bytes += row.target_bytes
+        source_bytes += row.source_bytes
+        target_bytes += row.target_bytes
+        if "routed_expert" in row.family:
+            routed_bytes += row.target_bytes
+        else:
+            resident_bytes += row.target_bytes
+        if row.family == "base_routed_expert":
+            base_routed_bytes += row.target_bytes
+            base_routed_tensors += 1
+        runtime_bad += 0 if row.runtime_ok else 1
+        quantizer_bad += 0 if row.quantizer_ok else 1
+        block_bad += 0 if row.block_ok else 1
+
+    print("\nGLM PTQ runtime recipe")
+    print(f"recipe: {args.runtime_recipe}")
+    print("family\ttarget_type\ttensors\tparams\ttarget_bpw\ttarget_size")
+    for (family, type_id), size in sorted(
+        by_family_type.items(),
+        key=lambda item: (-item[1].elements, item[0][0], item[0][1]),
+    ):
+        print(
+            f"{family}\t{tensor_type_name(type_id)}\t{size.tensors}\t"
+            f"{fmt_params(size.elements)}\t{tensor_type_bpw(type_id):.4f}\t"
+            f"{fmt_bytes(size.bytes)}"
+        )
+    print(f"source tensor bytes: {fmt_bytes(source_bytes)}")
+    print(f"target tensor bytes: {fmt_bytes(target_bytes)}")
+    print(f"streamed routed expert bytes: {fmt_bytes(routed_bytes)}")
+    print(f"resident non-routed bytes: {fmt_bytes(resident_bytes)}")
+    print(f"resident margin vs current budget: {fmt_bytes(non_routed_budget - resident_bytes)}")
+    if base_routed_tensors:
+        base_entries = base_routed_tensors // 3
+        if base_entries:
+            entry_bytes = base_routed_bytes / base_entries
+            cache_entries = int(expert_cache_bytes // entry_bytes) if entry_bytes else 0
+            total_entries = (
+                max(0, shape.num_hidden_layers - shape.first_dense_layers)
+                * shape.routed_experts
+            )
+            cache_pct = cache_entries * 100.0 / total_entries if total_entries else 0.0
+            print(f"base routed cache entry size: {fmt_mib(entry_bytes)}")
+            print(
+                "base routed cache entries at recipe size: "
+                f"{cache_entries} / {total_entries} ({cache_pct:.1f}%)"
+            )
+    print(f"current ds4 kernel type blockers: {runtime_bad}")
+    print(f"current quantizer target blockers: {quantizer_bad}")
+    print(f"quant block alignment blockers: {block_bad}")
+    if runtime_bad == 0 and quantizer_bad == 0 and block_bad == 0:
+        print("recipe type support: compatible with current ds4 quantizer targets and known kernel type categories")
+    print("note: this is a PTQ tensor-type recipe only; GLM binding, graph, top-8 routing, and validation are separate runtime work")
 
 
 def emit_hf_tensor_size_inventory(
@@ -1266,6 +1506,7 @@ def emit_report(
 
     emit_hf_tensor_inventory(index, shape)
     emit_hf_tensor_size_inventory(tensor_sizes, params, args, non_routed_budget)
+    emit_runtime_recipe(tensor_sizes, args, non_routed_budget, shape, expert_cache)
     emit_gguf_tensor_inventory(gguf)
     emit_gguf_streaming_geometry(gguf, shape, expert_cache)
 
@@ -1354,6 +1595,8 @@ def main() -> int:
     parser.add_argument("--tensor-sizes", action="store_true", help="read safetensors shard headers and print exact family sizes")
     parser.add_argument("--quant-policy", default="none", choices=sorted(FAMILY_BPW_PRESETS), help="named dry-run family bpw policy")
     parser.add_argument("--family-bpw", action="append", default=[], help="override one tensor family as family=bpw; repeatable")
+    parser.add_argument("--runtime-recipe", default="none", choices=sorted(RUNTIME_RECIPES), help="print a concrete ds4 runtime-oriented PTQ type recipe")
+    parser.add_argument("--dump-runtime-recipe", type=Path, help="write the concrete PTQ type recipe as per-tensor TSV")
     parser.add_argument("--matrix", action="store_true", help="print a context/non-routed-bpw budget matrix")
     parser.add_argument("--matrix-contexts", default="8192,16384,32768,65536", help="comma-separated contexts for --matrix")
     parser.add_argument("--matrix-non-routed-bpw", default="4,5,6,8", help="comma-separated non-routed bpw values for --matrix")
@@ -1363,6 +1606,10 @@ def main() -> int:
     index = load_json(args.index) if args.index else None
     if args.tensor_sizes and not args.index:
         die("--tensor-sizes requires --index")
+    if (args.runtime_recipe != "none" or args.dump_runtime_recipe) and not args.tensor_sizes:
+        die("--runtime-recipe and --dump-runtime-recipe require --tensor-sizes")
+    if args.dump_runtime_recipe and args.runtime_recipe == "none":
+        die("--dump-runtime-recipe requires --runtime-recipe")
     if args.dump_gguf_tensors and not args.gguf_meta:
         die("--dump-gguf-tensors requires --gguf-meta")
     if (args.quant_policy != "none" or args.family_bpw) and not args.tensor_sizes:

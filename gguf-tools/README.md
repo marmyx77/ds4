@@ -156,6 +156,26 @@ for routed experts, and accounts the other resident families at 8 bpw.  Use
 repeatable `--family-bpw family=bpw` overrides to try variants without changing
 the tool.
 
+Use `--runtime-recipe` with `--tensor-sizes` when a concrete PTQ target-type
+plan is needed:
+
+```sh
+python3 gguf-tools/glm_dsa_plan.py \
+  --config https://huggingface.co/zai-org/GLM-5.2/raw/main/config.json \
+  --index https://huggingface.co/zai-org/GLM-5.2/raw/main/model.safetensors.index.json \
+  --tensor-sizes \
+  --runtime-recipe ds4-native-64g \
+  --dump-runtime-recipe /tmp/glm52-ds4-native-64g.tsv
+```
+
+This is still read-only.  It chooses ds4-native GGUF types for each HF tensor
+family and reports whether the selected types match current ds4 kernel
+categories, current quantizer output targets, and GGUF block alignment.  The
+first `ds4-native-64g` recipe keeps resident 2D tensors in runtime-supported
+types (`q8_0`, `f16`, or `f32`) and uses `q2_k` for routed experts.  Its byte
+accounting uses the real GGUF block sizes, so `q2_k` is reported as 2.625 bpw
+rather than an idealized 2.0 bpw.
+
 Use `--dump-gguf-tensors` to write the parsed GGUF tensor directory as TSV:
 
 ```sh
