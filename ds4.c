@@ -103,31 +103,32 @@ static bool ds4_backend_supports_streaming_auto_cache(ds4_backend backend) {
  * =========================================================================
  *
  * The weight binder and metadata validator select one of the known model
- * profiles below.  Arrays reserve the maximum Pro dimensions; hot loops read
- * the active profile after GGUF validation.
+ * profiles below.  Arrays reserve the largest dimensions needed by supported
+ * DeepSeek V4 layouts plus the inspect-only GLM-DSA shape report; hot loops
+ * read the active profile after GGUF validation.
  */
 
 enum {
-    DS4_MAX_LAYER            = 61,
+    DS4_MAX_LAYER            = 79,
     DS4_MAX_EMBD             = 7168,
-    DS4_MAX_VOCAB            = 129280,
+    DS4_MAX_VOCAB            = 154880,
     DS4_MAX_HEAD             = 128,
     DS4_MAX_HEAD_KV          = 1,
-    DS4_MAX_HEAD_DIM         = 512,
+    DS4_MAX_HEAD_DIM         = 576,
     DS4_MAX_VALUE_DIM        = 512,
     DS4_MAX_ROT              = 64,
     DS4_MAX_OUT_GROUP        = 16,
-    DS4_MAX_LORA_Q           = 1536,
+    DS4_MAX_LORA_Q           = 2048,
     DS4_MAX_LORA_O           = 1024,
     DS4_MAX_EXPERT           = 384,
-    DS4_MAX_EXPERT_USED      = 6,
+    DS4_MAX_EXPERT_USED      = 8,
     DS4_MAX_EXPERT_SHARED    = 1,
     DS4_MAX_FF_EXP           = 3072,
     DS4_MAX_HASH_LAYER       = 3,
     DS4_MAX_SWA              = 128,
     DS4_MAX_INDEXER_HEAD     = 64,
     DS4_MAX_INDEXER_HEAD_DIM = 128,
-    DS4_MAX_INDEXER_TOP_K    = 1024,
+    DS4_MAX_INDEXER_TOP_K    = 2048,
     DS4_MAX_HC               = 4,
     DS4_MAX_HC_SINKHORN_ITER = 20,
 };

@@ -113,8 +113,7 @@ def main():
         inspect = run([str(ds4), "--inspect", "-m", str(model)], 0)
         require(inspect, "arch:  glm-dsa")
         require(inspect, "runtime compatibility:")
-        require(inspect, "block_count=79 exceeds DS4_MAX_LAYER=61")
-        require(inspect, "expert_used_count=8 exceeds DS4_MAX_EXPERT_USED=6")
+        require(inspect, "    none in inspected metadata")
         require(inspect, "next-token prediction layers: 1 require GLM-specific binding")
 
         reject = run([str(ds4), "-m", str(model), "-p", "test", "-n", "1", "--cpu"], 1)
