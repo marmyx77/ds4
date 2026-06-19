@@ -24,6 +24,75 @@ The quantizer is plain C and does not link GGML.  GGUF metadata handling,
 safetensors loading, FP4/FP8 dequantization, and the quantizers used by our Q2
 and Q4 recipes live in this directory.
 
+## GLM-DSA Feasibility Planning
+
+`glm_dsa_plan.py` is a read-only inspector for GLM-DSA experiments.  It does not
+load model tensors or run inference; it reads a Hugging Face `config.json`, an
+optional `model.safetensors.index.json`, and an optional GGUF metadata shard, then
+prints the memory and shape constraints that a ds4 port would need to satisfy.
+
+Example using local files:
+
+```sh
+python3 gguf-tools/glm_dsa_plan.py \
+  --config /tmp/glm52_config.json \
+  --index /tmp/glm52_model.safetensors.index.json \
+  --gguf-meta /tmp/GLM-5.2-UD-IQ1_S-00001-of-00006.gguf \
+  --ram 64GiB \
+  --ctx 32768 \
+  --expert-cache 24GiB \
+  --matrix
+```
+
+The config and index arguments can also be URLs:
+
+```sh
+python3 gguf-tools/glm_dsa_plan.py \
+  --config https://huggingface.co/zai-org/GLM-5.2/raw/main/config.json \
+  --index https://huggingface.co/zai-org/GLM-5.2/raw/main/model.safetensors.index.json \
+  --ram 64GiB \
+  --ctx 32768 \
+  --expert-cache 24GiB \
+  --matrix
+```
+
+For GLM-5.2 on a 64 GiB target, the important default-plan result is that
+routed experts dominate total size.  The Hugging Face safetensors index currently
+contains 76 routed expert layers: 75 base MoE layers plus 1 MTP routed layer.
+That is about 734.4B routed parameters.  Subtracting those routed experts from
+the BF16 safetensors total leaves about 18.9B non-routed parameters, or about
+35.2 GiB at BF16.
+
+With 24 GiB reserved for the routed expert cache, a 32k context, and conservative
+OS/runtime reserves, the non-routed resident budget is about 19.3 GiB.  That
+implies roughly 8.8 bpw or less for non-routed weights before a 64 GiB run
+becomes plausible.  This is still only a memory feasibility condition, not
+evidence that the quantized model is good enough.
+
+The same run highlights shape work that is separate from memory: GLM-5.2 needs
+79 blocks including MTP, a 154880-token vocabulary, top-8 routed experts, and an
+indexer top-k of 2048.  Those exceed the current DeepSeek-specific ds4 caps and
+Metal assumptions.
+
+The inspector also prints a metadata-only tensor inventory from the Hugging Face
+index.  For the current GLM-5.2 index this shows 59585 tensors, layer ids `0..78`,
+routed expert layer ids `3..78`, no missing base routed layers, and MTP routed
+layer `78`.  This is the check that prevents accidentally counting the MTP
+experts as non-routed resident weights.
+
+When `--gguf-meta` points at a GGUF shard, the tool cross-checks `glm-dsa.*`
+metadata against the Hugging Face config.  Some split GGUF shards may contain
+metadata but no local tensor descriptors; in that case the tool reports the
+`split.tensors.count` value and continues without reading tensor payloads.
+
+Use `--matrix` to print a context/non-routed-bpw table.  This estimates the
+maximum routed expert cache left after OS, runtime, KV, and non-routed resident
+weights are subtracted.  For example, at 32k context, non-routed 8 bpw leaves
+roughly 25.7 GiB for routed experts at the default reserves, enough for about
+15% of base layer-expert entries at routed 2 bpw.  A 64 GiB run therefore depends
+on route locality and profile-guided hot expert seeding, not just on having an
+SSD-backed cache.
+
 ## Generate An Imatrix
 
 First regenerate or inspect the calibration dataset:

@@ -1,0 +1,839 @@
+#!/usr/bin/env python3
+"""Inspect GLM-DSA metadata and estimate DS4-style streaming budgets.
+
+This is intentionally an analysis tool, not a runtime.  GLM-5.x is large enough
+that a useful port needs byte accounting before kernel work starts.  The tool
+reads a Hugging Face config, an optional safetensors index, and an optional GGUF
+metadata shard, then reports whether a given RAM/cache budget is plausible.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import struct
+import sys
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, BinaryIO
+
+
+GIB = 1024**3
+
+GGUF_VALUE_UINT8 = 0
+GGUF_VALUE_INT8 = 1
+GGUF_VALUE_UINT16 = 2
+GGUF_VALUE_INT16 = 3
+GGUF_VALUE_UINT32 = 4
+GGUF_VALUE_INT32 = 5
+GGUF_VALUE_FLOAT32 = 6
+GGUF_VALUE_BOOL = 7
+GGUF_VALUE_STRING = 8
+GGUF_VALUE_ARRAY = 9
+GGUF_VALUE_UINT64 = 10
+GGUF_VALUE_INT64 = 11
+GGUF_VALUE_FLOAT64 = 12
+
+GGUF_SCALAR_SIZES = {
+    GGUF_VALUE_UINT8: 1,
+    GGUF_VALUE_INT8: 1,
+    GGUF_VALUE_UINT16: 2,
+    GGUF_VALUE_INT16: 2,
+    GGUF_VALUE_UINT32: 4,
+    GGUF_VALUE_INT32: 4,
+    GGUF_VALUE_FLOAT32: 4,
+    GGUF_VALUE_BOOL: 1,
+    GGUF_VALUE_UINT64: 8,
+    GGUF_VALUE_INT64: 8,
+    GGUF_VALUE_FLOAT64: 8,
+}
+
+GGUF_TENSOR_TYPES = {
+    0: ("f32", 1, 4),
+    1: ("f16", 1, 2),
+    2: ("q4_0", 32, 18),
+    3: ("q4_1", 32, 20),
+    6: ("q5_0", 32, 22),
+    7: ("q5_1", 32, 24),
+    8: ("q8_0", 32, 34),
+    9: ("q8_1", 32, 40),
+    10: ("q2_k", 256, 84),
+    11: ("q3_k", 256, 110),
+    12: ("q4_k", 256, 144),
+    13: ("q5_k", 256, 176),
+    14: ("q6_k", 256, 210),
+    15: ("q8_k", 256, 292),
+    16: ("iq2_xxs", 256, 66),
+    17: ("iq2_xs", 256, 74),
+    18: ("iq3_xxs", 256, 98),
+    19: ("iq1_s", 256, 110),
+    20: ("iq4_nl", 256, 50),
+    21: ("iq3_s", 256, 110),
+    22: ("iq2_s", 256, 82),
+    23: ("iq4_xs", 256, 136),
+    24: ("i8", 1, 1),
+    25: ("i16", 1, 2),
+    26: ("i32", 1, 4),
+    27: ("i64", 1, 8),
+    28: ("f64", 1, 8),
+    29: ("iq1_m", 256, 56),
+    30: ("bf16", 1, 2),
+}
+
+HF_LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.")
+
+
+@dataclass(frozen=True)
+class GGUFTensor:
+    name: str
+    dims: tuple[int, ...]
+    type_id: int
+    rel_offset: int
+    elements: int
+    bytes: int
+
+
+@dataclass(frozen=True)
+class GGUFMetadata:
+    path: Path
+    version: int
+    tensor_count: int
+    kv_count: int
+    values: dict[str, Any]
+    tensors: tuple[GGUFTensor, ...]
+
+
+@dataclass(frozen=True)
+class GLMShape:
+    hidden_size: int
+    vocab_size: int
+    num_hidden_layers: int
+    nextn_layers: int
+    attention_heads: int
+    first_dense_layers: int
+    intermediate_size: int
+    moe_intermediate_size: int
+    routed_experts: int
+    active_experts: int
+    shared_experts: int
+    index_heads: int
+    index_head_dim: int
+    index_topk: int
+    index_topk_freq: int
+    index_skip_topk_offset: int
+    max_position_embeddings: int
+    q_lora_rank: int
+    kv_lora_rank: int
+    qk_head_dim: int
+    qk_nope_head_dim: int
+    qk_rope_head_dim: int
+    v_head_dim: int
+    rope_theta: int
+
+    @property
+    def moe_layers(self) -> int:
+        return max(0, self.num_hidden_layers - self.first_dense_layers)
+
+    @property
+    def block_count_with_mtp(self) -> int:
+        return self.num_hidden_layers + self.nextn_layers
+
+
+@dataclass(frozen=True)
+class ParamPlan:
+    base_routed_layers: int
+    routed_layers_from_index: int | None
+    routed_layers_accounted: int
+    mtp_routed_layers: int
+    base_routed_params: int
+    mtp_routed_params: int
+    routed_params: int
+    active_routed_params_per_base_token: int
+    dense_mlp_params: int
+    embed_params: int
+    lm_head_params: int
+    total_params_from_index: int | None
+    non_routed_params: int
+
+
+@dataclass(frozen=True)
+class HFTensorInventory:
+    total_tensors: int
+    family_counts: dict[str, int]
+    layer_ids: tuple[int, ...]
+    routed_layer_ids: tuple[int, ...]
+    shared_layer_ids: tuple[int, ...]
+    routed_tensor_count: int
+    routed_tensor_remainder: int
+    routed_layers_exact: int | None
+    missing_base_routed_layers: tuple[int, ...]
+    mtp_routed_layers: tuple[int, ...]
+
+
+def die(msg: str) -> None:
+    raise SystemExit(f"error: {msg}")
+
+
+def parse_bytes(text: str) -> int:
+    s = text.strip().lower()
+    units = {
+        "b": 1,
+        "kb": 1000,
+        "mb": 1000**2,
+        "gb": 1000**3,
+        "tb": 1000**4,
+        "kib": 1024,
+        "mib": 1024**2,
+        "gib": 1024**3,
+        "tib": 1024**4,
+    }
+    for unit in sorted(units, key=len, reverse=True):
+        if s.endswith(unit):
+            return int(float(s[: -len(unit)].strip()) * units[unit])
+    return int(float(s))
+
+
+def parse_number_list(text: str, cast: type = float) -> list[Any]:
+    out = []
+    for item in text.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        out.append(cast(item))
+    if not out:
+        die("empty numeric list")
+    return out
+
+
+def fmt_bytes(n: float | int) -> str:
+    return f"{float(n) / GIB:.2f} GiB"
+
+
+def fmt_params(n: float | int) -> str:
+    return f"{float(n) / 1e9:.3f}B"
+
+
+def tensor_type_name(type_id: int) -> str:
+    info = GGUF_TENSOR_TYPES.get(type_id)
+    return info[0] if info else f"unknown:{type_id}"
+
+
+def tensor_nbytes(type_id: int, elements: int) -> int:
+    info = GGUF_TENSOR_TYPES.get(type_id)
+    if not info:
+        return 0
+    _, block_elems, block_bytes = info
+    blocks = (elements + block_elems - 1) // block_elems
+    return blocks * block_bytes
+
+
+def layer_id_from_hf_name(name: str) -> int | None:
+    m = HF_LAYER_RE.match(name)
+    return int(m.group(1)) if m else None
+
+
+def is_url(path: str) -> bool:
+    return path.startswith("http://") or path.startswith("https://")
+
+
+def read_text(path_or_url: str) -> str:
+    if is_url(path_or_url):
+        req = urllib.request.Request(
+            path_or_url,
+            headers={"User-Agent": "ds4-glm-dsa-plan/1"},
+        )
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    return resp.read().decode("utf-8")
+            except Exception as exc:
+                last_error = exc
+                if attempt == 2:
+                    break
+                time.sleep(0.5 * (attempt + 1))
+        die(f"failed to fetch {path_or_url}: {last_error}")
+    return Path(path_or_url).read_text()
+
+
+def load_json(path_or_url: str) -> dict[str, Any]:
+    return json.loads(read_text(path_or_url))
+
+
+def read_exact(src: BinaryIO, n_bytes: int) -> bytes:
+    data = src.read(n_bytes)
+    if len(data) != n_bytes:
+        raise EOFError("short read while parsing GGUF")
+    return data
+
+
+def read_u32(src: BinaryIO) -> int:
+    return struct.unpack("<I", read_exact(src, 4))[0]
+
+
+def read_u64(src: BinaryIO) -> int:
+    return struct.unpack("<Q", read_exact(src, 8))[0]
+
+
+def read_string(src: BinaryIO) -> str:
+    n = read_u64(src)
+    return read_exact(src, n).decode("utf-8", "replace")
+
+
+def skip_value(src: BinaryIO, value_type: int) -> Any:
+    if value_type == GGUF_VALUE_UINT8:
+        return struct.unpack("<B", read_exact(src, 1))[0]
+    if value_type == GGUF_VALUE_INT8:
+        return struct.unpack("<b", read_exact(src, 1))[0]
+    if value_type == GGUF_VALUE_UINT16:
+        return struct.unpack("<H", read_exact(src, 2))[0]
+    if value_type == GGUF_VALUE_INT16:
+        return struct.unpack("<h", read_exact(src, 2))[0]
+    if value_type == GGUF_VALUE_UINT32:
+        return read_u32(src)
+    if value_type == GGUF_VALUE_INT32:
+        return struct.unpack("<i", read_exact(src, 4))[0]
+    if value_type == GGUF_VALUE_FLOAT32:
+        return struct.unpack("<f", read_exact(src, 4))[0]
+    if value_type == GGUF_VALUE_BOOL:
+        return bool(struct.unpack("<B", read_exact(src, 1))[0])
+    if value_type == GGUF_VALUE_STRING:
+        return read_string(src)
+    if value_type == GGUF_VALUE_UINT64:
+        return read_u64(src)
+    if value_type == GGUF_VALUE_INT64:
+        return struct.unpack("<q", read_exact(src, 8))[0]
+    if value_type == GGUF_VALUE_FLOAT64:
+        return struct.unpack("<d", read_exact(src, 8))[0]
+    if value_type == GGUF_VALUE_ARRAY:
+        elem_type = read_u32(src)
+        n_items = read_u64(src)
+        if elem_type in GGUF_SCALAR_SIZES and n_items > 16:
+            sample = [skip_value(src, elem_type) for _ in range(8)]
+            src.seek((n_items - 8) * GGUF_SCALAR_SIZES[elem_type], 1)
+            return {"array_type": elem_type, "len": n_items, "sample": sample}
+        if elem_type == GGUF_VALUE_STRING and n_items > 16:
+            sample = [read_string(src) for _ in range(8)]
+            for _ in range(n_items - 8):
+                read_string(src)
+            return {"array_type": elem_type, "len": n_items, "sample": sample}
+        return [skip_value(src, elem_type) for _ in range(n_items)]
+    die(f"unsupported GGUF value type {value_type}")
+
+
+def parse_gguf_metadata(path: Path) -> GGUFMetadata:
+    with path.open("rb") as src:
+        if read_exact(src, 4) != b"GGUF":
+            die(f"{path} is not a GGUF file")
+        version = read_u32(src)
+        tensor_count = read_u64(src)
+        kv_count = read_u64(src)
+        values: dict[str, Any] = {}
+        for _ in range(kv_count):
+            key = read_string(src)
+            value_type = read_u32(src)
+            values[key] = skip_value(src, value_type)
+        tensors: list[GGUFTensor] = []
+        for _ in range(tensor_count):
+            name = read_string(src)
+            ndim = read_u32(src)
+            if ndim == 0 or ndim > 4:
+                die(f"{path} has tensor {name!r} with unsupported ndim={ndim}")
+            dims = tuple(read_u64(src) for _ in range(ndim))
+            type_id = read_u32(src)
+            rel_offset = read_u64(src)
+            elements = math.prod(dims)
+            tensors.append(
+                GGUFTensor(
+                    name=name,
+                    dims=dims,
+                    type_id=type_id,
+                    rel_offset=rel_offset,
+                    elements=elements,
+                    bytes=tensor_nbytes(type_id, elements),
+                )
+            )
+    return GGUFMetadata(
+        path=path,
+        version=version,
+        tensor_count=tensor_count,
+        kv_count=kv_count,
+        values=values,
+        tensors=tuple(tensors),
+    )
+
+
+def cfg_int(cfg: dict[str, Any], name: str, default: int | None = None) -> int:
+    if name in cfg and cfg[name] is not None:
+        return int(cfg[name])
+    if default is not None:
+        return default
+    die(f"config is missing {name}")
+
+
+def shape_from_config(cfg: dict[str, Any]) -> GLMShape:
+    return GLMShape(
+        hidden_size=cfg_int(cfg, "hidden_size"),
+        vocab_size=cfg_int(cfg, "vocab_size"),
+        num_hidden_layers=cfg_int(cfg, "num_hidden_layers"),
+        nextn_layers=cfg_int(cfg, "num_nextn_predict_layers", 0),
+        attention_heads=cfg_int(cfg, "num_attention_heads", 0),
+        first_dense_layers=cfg_int(cfg, "first_k_dense_replace", 0),
+        intermediate_size=cfg_int(cfg, "intermediate_size"),
+        moe_intermediate_size=cfg_int(cfg, "moe_intermediate_size"),
+        routed_experts=cfg_int(cfg, "n_routed_experts"),
+        active_experts=cfg_int(cfg, "num_experts_per_tok"),
+        shared_experts=cfg_int(cfg, "n_shared_experts", 0),
+        index_heads=cfg_int(cfg, "index_n_heads", 0),
+        index_head_dim=cfg_int(cfg, "index_head_dim", 0),
+        index_topk=cfg_int(cfg, "index_topk", 0),
+        index_topk_freq=cfg_int(cfg, "index_topk_freq", 1),
+        index_skip_topk_offset=cfg_int(cfg, "index_skip_topk_offset", 0),
+        max_position_embeddings=cfg_int(cfg, "max_position_embeddings", 0),
+        q_lora_rank=cfg_int(cfg, "q_lora_rank", 0),
+        kv_lora_rank=cfg_int(cfg, "kv_lora_rank", 0),
+        qk_head_dim=cfg_int(cfg, "qk_head_dim", 0),
+        qk_nope_head_dim=cfg_int(cfg, "qk_nope_head_dim", 0),
+        qk_rope_head_dim=cfg_int(cfg, "qk_rope_head_dim", 0),
+        v_head_dim=cfg_int(cfg, "v_head_dim", 0),
+        rope_theta=int(cfg.get("rope_parameters", {}).get("rope_theta", 0)),
+    )
+
+
+def infer_routed_layers_from_index(shape: GLMShape, index: dict[str, Any] | None) -> int | None:
+    if not index:
+        return None
+    routed_tensors = sum(
+        1
+        for name in index.get("weight_map", {})
+        if ".mlp.experts." in name
+    )
+    denom = shape.routed_experts * 3
+    if denom == 0 or routed_tensors == 0:
+        return None
+    if routed_tensors % denom != 0:
+        return math.ceil(routed_tensors / denom)
+    return routed_tensors // denom
+
+
+def plan_params(shape: GLMShape, index: dict[str, Any] | None) -> ParamPlan:
+    embed_params = shape.vocab_size * shape.hidden_size
+    lm_head_params = embed_params
+    dense_mlp_params = (
+        shape.first_dense_layers
+        * 3
+        * shape.hidden_size
+        * shape.intermediate_size
+    )
+    base_routed_layers = shape.moe_layers
+    routed_layers_from_index = infer_routed_layers_from_index(shape, index)
+    routed_layers_accounted = (
+        routed_layers_from_index
+        if routed_layers_from_index is not None
+        else shape.moe_layers + shape.nextn_layers
+    )
+    mtp_routed_layers = max(0, routed_layers_accounted - base_routed_layers)
+    params_per_routed_layer = (
+        shape.routed_experts
+        * 3
+        * shape.hidden_size
+        * shape.moe_intermediate_size
+    )
+    base_routed_params = base_routed_layers * params_per_routed_layer
+    mtp_routed_params = mtp_routed_layers * params_per_routed_layer
+    routed_params = routed_layers_accounted * params_per_routed_layer
+    active_routed_params_per_base_token = (
+        base_routed_layers
+        * shape.active_experts
+        * 3
+        * shape.hidden_size
+        * shape.moe_intermediate_size
+    )
+    total_params_from_index = None
+    if index:
+        total_size = index.get("metadata", {}).get("total_size")
+        if total_size:
+            total_params_from_index = int(total_size) // 2
+    if total_params_from_index is None:
+        non_routed_params = dense_mlp_params + embed_params + lm_head_params
+    else:
+        non_routed_params = max(0, total_params_from_index - routed_params)
+    return ParamPlan(
+        base_routed_layers=base_routed_layers,
+        routed_layers_from_index=routed_layers_from_index,
+        routed_layers_accounted=routed_layers_accounted,
+        mtp_routed_layers=mtp_routed_layers,
+        base_routed_params=base_routed_params,
+        mtp_routed_params=mtp_routed_params,
+        routed_params=routed_params,
+        active_routed_params_per_base_token=active_routed_params_per_base_token,
+        dense_mlp_params=dense_mlp_params,
+        embed_params=embed_params,
+        lm_head_params=lm_head_params,
+        total_params_from_index=total_params_from_index,
+        non_routed_params=non_routed_params,
+    )
+
+
+def estimate_mla_kv_bytes(shape: GLMShape, ctx_tokens: int, bpw: float) -> float:
+    # Lower-bound cache: latent KV plus the RoPE slice per layer.  DSA index/cache
+    # structures are workload/runtime dependent, so callers should keep a reserve.
+    values_per_token_layer = shape.kv_lora_rank + shape.qk_rope_head_dim
+    return shape.num_hidden_layers * ctx_tokens * values_per_token_layer * bpw / 8.0
+
+
+def classify_hf_tensor(name: str, shape: GLMShape) -> str:
+    layer_id = layer_id_from_hf_name(name)
+    if name.startswith("model.embed_tokens") or name.startswith("lm_head"):
+        return "embed_or_lm_head"
+    if name == "model.norm.weight":
+        return "final_norm"
+    if layer_id is None:
+        return "other"
+
+    prefix = "mtp_" if layer_id >= shape.num_hidden_layers else "base_"
+    if ".mlp.experts." in name:
+        return prefix + "routed_expert"
+    if ".mlp.shared_experts." in name:
+        return prefix + "shared_expert"
+    if ".mlp.gate." in name:
+        return prefix + "router"
+    if ".mlp.gate_proj." in name or ".mlp.up_proj." in name or ".mlp.down_proj." in name:
+        return prefix + "dense_mlp"
+    if ".self_attn.indexer." in name:
+        return prefix + "indexer"
+    if ".self_attn." in name:
+        return prefix + "attention"
+    lower = name.lower()
+    if "layernorm" in lower or name.endswith(".norm.weight"):
+        return prefix + "norm"
+    if prefix == "mtp_":
+        return "mtp_other"
+    return "other"
+
+
+def hf_tensor_inventory(index: dict[str, Any] | None, shape: GLMShape) -> HFTensorInventory | None:
+    if not index:
+        return None
+    names = sorted(index.get("weight_map", {}))
+    family_counts: dict[str, int] = {}
+    layer_ids: set[int] = set()
+    routed_layer_ids: set[int] = set()
+    shared_layer_ids: set[int] = set()
+    routed_tensor_count = 0
+    for name in names:
+        family = classify_hf_tensor(name, shape)
+        family_counts[family] = family_counts.get(family, 0) + 1
+        layer_id = layer_id_from_hf_name(name)
+        if layer_id is not None:
+            layer_ids.add(layer_id)
+        if ".mlp.experts." in name:
+            routed_tensor_count += 1
+            if layer_id is not None:
+                routed_layer_ids.add(layer_id)
+        if ".mlp.shared_experts." in name and layer_id is not None:
+            shared_layer_ids.add(layer_id)
+
+    routed_denom = shape.routed_experts * 3
+    routed_tensor_remainder = routed_tensor_count % routed_denom if routed_denom else routed_tensor_count
+    routed_layers_exact = (
+        routed_tensor_count // routed_denom
+        if routed_denom and routed_tensor_remainder == 0
+        else None
+    )
+    expected_base_routed = set(range(shape.first_dense_layers, shape.num_hidden_layers))
+    missing_base_routed_layers = tuple(sorted(expected_base_routed - routed_layer_ids))
+    mtp_routed_layers = tuple(sorted(layer for layer in routed_layer_ids if layer >= shape.num_hidden_layers))
+    return HFTensorInventory(
+        total_tensors=len(names),
+        family_counts=family_counts,
+        layer_ids=tuple(sorted(layer_ids)),
+        routed_layer_ids=tuple(sorted(routed_layer_ids)),
+        shared_layer_ids=tuple(sorted(shared_layer_ids)),
+        routed_tensor_count=routed_tensor_count,
+        routed_tensor_remainder=routed_tensor_remainder,
+        routed_layers_exact=routed_layers_exact,
+        missing_base_routed_layers=missing_base_routed_layers,
+        mtp_routed_layers=mtp_routed_layers,
+    )
+
+
+def compatibility_warnings(shape: GLMShape, gguf: GGUFMetadata | None) -> list[str]:
+    warnings: list[str] = []
+    if shape.block_count_with_mtp > 61:
+        warnings.append("ds4 current DeepSeek profile caps DS4_MAX_LAYER at 61; GLM needs 79 blocks including MTP.")
+    if shape.vocab_size > 129280:
+        warnings.append("ds4 current DeepSeek profile caps DS4_MAX_VOCAB at 129280; GLM vocab is larger.")
+    if shape.active_experts > 6:
+        warnings.append("ds4 Metal routed-MoE and streaming paths currently assume at most 6 selected experts; GLM uses top-8.")
+    if shape.index_topk > 1024:
+        warnings.append("ds4 current indexer top-k cap is 1024; GLM metadata uses top-2048.")
+    if gguf:
+        arch = gguf.values.get("general.architecture")
+        if arch != "glm-dsa":
+            warnings.append(f"GGUF architecture is {arch!r}, not 'glm-dsa'.")
+        for key, expected in gguf_config_expectations(shape).items():
+            if key in gguf.values and int(float(gguf.values[key])) != expected:
+                warnings.append(f"GGUF {key}={gguf.values[key]} does not match config-derived {expected}.")
+    return warnings
+
+
+def gguf_config_expectations(shape: GLMShape) -> dict[str, int]:
+    return {
+        "glm-dsa.block_count": shape.block_count_with_mtp,
+        "glm-dsa.embedding_length": shape.hidden_size,
+        "glm-dsa.vocab_size": shape.vocab_size,
+        "glm-dsa.context_length": shape.max_position_embeddings,
+        "glm-dsa.attention.head_count": shape.attention_heads,
+        "glm-dsa.attention.indexer.head_count": shape.index_heads,
+        "glm-dsa.attention.indexer.key_length": shape.index_head_dim,
+        "glm-dsa.attention.indexer.top_k": shape.index_topk,
+        "glm-dsa.attention.kv_lora_rank": shape.kv_lora_rank,
+        "glm-dsa.attention.q_lora_rank": shape.q_lora_rank,
+        "glm-dsa.attention.value_length_mla": shape.v_head_dim,
+        "glm-dsa.expert_count": shape.routed_experts,
+        "glm-dsa.expert_used_count": shape.active_experts,
+        "glm-dsa.expert_shared_count": shape.shared_experts,
+        "glm-dsa.expert_feed_forward_length": shape.moe_intermediate_size,
+        "glm-dsa.feed_forward_length": shape.intermediate_size,
+        "glm-dsa.leading_dense_block_count": shape.first_dense_layers,
+        "glm-dsa.nextn_predict_layers": shape.nextn_layers,
+        "glm-dsa.rope.dimension_count": shape.qk_rope_head_dim,
+        "glm-dsa.rope.freq_base": shape.rope_theta,
+    }
+
+
+def fmt_id_span(ids: tuple[int, ...]) -> str:
+    if not ids:
+        return "none"
+    if len(ids) == 1:
+        return str(ids[0])
+    contiguous = ids == tuple(range(ids[0], ids[-1] + 1))
+    if contiguous:
+        return f"{ids[0]}..{ids[-1]} ({len(ids)})"
+    if len(ids) <= 12:
+        return ",".join(str(x) for x in ids)
+    return f"{ids[0]}..{ids[-1]} ({len(ids)}, non-contiguous)"
+
+
+def emit_hf_tensor_inventory(index: dict[str, Any] | None, shape: GLMShape) -> None:
+    inv = hf_tensor_inventory(index, shape)
+    if not inv:
+        return
+    print("\nHF tensor inventory")
+    print(f"total tensors in index: {inv.total_tensors}")
+    print(f"layer ids: {fmt_id_span(inv.layer_ids)}")
+    print(f"routed expert layer ids: {fmt_id_span(inv.routed_layer_ids)}")
+    print(f"shared expert layer ids: {fmt_id_span(inv.shared_layer_ids)}")
+    if inv.routed_layers_exact is None:
+        print(
+            "routed tensors: "
+            f"{inv.routed_tensor_count}, not divisible by experts*3; "
+            f"remainder={inv.routed_tensor_remainder}"
+        )
+    else:
+        print(f"routed tensors: {inv.routed_tensor_count} -> {inv.routed_layers_exact} routed layers")
+    print(f"missing base routed layers: {fmt_id_span(inv.missing_base_routed_layers)}")
+    print(f"MTP routed layers: {fmt_id_span(inv.mtp_routed_layers)}")
+    print("families:")
+    for family in sorted(inv.family_counts):
+        print(f"  {family:22s} {inv.family_counts[family]}")
+
+
+def emit_gguf_tensor_inventory(gguf: GGUFMetadata | None) -> None:
+    if not gguf:
+        return
+    print("\nGGUF tensor directory")
+    if not gguf.tensors:
+        split_total = gguf.values.get("split.tensors.count")
+        if split_total is not None:
+            print(f"this shard has no local tensor descriptors; split.tensors.count={split_total}")
+        else:
+            print("this file has no tensor descriptors")
+        return
+
+    type_counts: dict[int, tuple[int, int]] = {}
+    total_bytes = 0
+    for tensor in gguf.tensors:
+        count, bytes_total = type_counts.get(tensor.type_id, (0, 0))
+        type_counts[tensor.type_id] = (count + 1, bytes_total + tensor.bytes)
+        total_bytes += tensor.bytes
+    print(f"local tensors: {len(gguf.tensors)}, described bytes: {fmt_bytes(total_bytes)}")
+    for type_id in sorted(type_counts):
+        count, bytes_total = type_counts[type_id]
+        print(f"  {tensor_type_name(type_id):10s} {count:6d} tensors, {fmt_bytes(bytes_total)}")
+
+
+def emit_report(
+    shape: GLMShape,
+    params: ParamPlan,
+    args: argparse.Namespace,
+    index: dict[str, Any] | None,
+    gguf: GGUFMetadata | None,
+) -> None:
+    ram = parse_bytes(args.ram)
+    os_reserve = parse_bytes(args.os_reserve)
+    scratch_reserve = parse_bytes(args.scratch_reserve)
+    expert_cache = parse_bytes(args.expert_cache)
+    ctx_tokens = int(args.ctx)
+    kv_bpw = float(args.kv_bpw)
+    routed_bpw = float(args.routed_bpw)
+    non_routed_bpw = float(args.non_routed_bpw)
+    kv_bytes = estimate_mla_kv_bytes(shape, ctx_tokens, kv_bpw)
+    dsa_reserve = parse_bytes(args.dsa_reserve)
+    non_routed_budget = ram - os_reserve - scratch_reserve - expert_cache - kv_bytes - dsa_reserve
+    req_non_routed_bpw = (
+        non_routed_budget * 8.0 / params.non_routed_params
+        if params.non_routed_params > 0
+        else 0.0
+    )
+    expert_entry_bytes = 3 * shape.hidden_size * shape.moe_intermediate_size * routed_bpw / 8.0
+    base_expert_entries = params.base_routed_layers * shape.routed_experts
+    full_expert_entries = params.routed_layers_accounted * shape.routed_experts
+    cache_entries = int(expert_cache // expert_entry_bytes) if expert_entry_bytes > 0 else 0
+    base_cache_pct = cache_entries * 100.0 / base_expert_entries if base_expert_entries else 0.0
+    full_cache_pct = cache_entries * 100.0 / full_expert_entries if full_expert_entries else 0.0
+
+    print("GLM-DSA streaming feasibility plan")
+    print("==================================")
+    print(f"layers: {shape.num_hidden_layers} + {shape.nextn_layers} MTP")
+    print(f"base MoE layers: {params.base_routed_layers}, MTP routed layers accounted: {params.mtp_routed_layers}")
+    if params.routed_layers_from_index is not None:
+        print(f"routed layers inferred from safetensors index: {params.routed_layers_from_index}")
+    print(f"experts/layer: {shape.routed_experts}, active/token: {shape.active_experts}")
+    print(f"hidden: {shape.hidden_size}, vocab: {shape.vocab_size}, ctx max: {shape.max_position_embeddings}")
+    print(f"indexer: heads={shape.index_heads} dim={shape.index_head_dim} top_k={shape.index_topk} freq={shape.index_topk_freq} offset={shape.index_skip_topk_offset}")
+    if gguf:
+        print(f"gguf: {gguf.path} v{gguf.version}, tensors={gguf.tensor_count}, kv={gguf.kv_count}")
+        for key in ("general.architecture", "general.file_type", "split.count", "split.no", "split.tensors.count"):
+            if key in gguf.values:
+                print(f"  {key}: {gguf.values[key]}")
+        matched = 0
+        for key, expected in gguf_config_expectations(shape).items():
+            if key not in gguf.values:
+                continue
+            value = gguf.values[key]
+            status = "ok" if int(float(value)) == expected else f"expected {expected}"
+            print(f"  {key}: {value} ({status})")
+            matched += 1
+        if matched == 0:
+            print("  no glm-dsa metadata fields matched the config cross-check set")
+
+    print("\nParameter accounting")
+    print(f"total from safetensors index: {fmt_params(params.total_params_from_index) if params.total_params_from_index else 'unknown'}")
+    print(f"base routed experts:        {fmt_params(params.base_routed_params)} ({fmt_bytes(params.base_routed_params * 2)} BF16)")
+    print(f"MTP routed experts:         {fmt_params(params.mtp_routed_params)} ({fmt_bytes(params.mtp_routed_params * 2)} BF16)")
+    print(f"all routed experts:         {fmt_params(params.routed_params)} ({fmt_bytes(params.routed_params * 2)} BF16)")
+    print(f"active routed/base token:   {fmt_params(params.active_routed_params_per_base_token)} ({fmt_bytes(params.active_routed_params_per_base_token * 2)} BF16 read-equivalent)")
+    if params.total_params_from_index is None:
+        print(f"non-routed lower bound:     {fmt_params(params.non_routed_params)} ({fmt_bytes(params.non_routed_params * 2)} BF16)")
+        print("pass --index for full non-routed subtraction")
+    else:
+        print(f"non-routed by subtraction:  {fmt_params(params.non_routed_params)} ({fmt_bytes(params.non_routed_params * 2)} BF16)")
+    print(f"dense first MLPs:           {fmt_params(params.dense_mlp_params)}")
+    print(f"embed + lm_head:            {fmt_params(params.embed_params + params.lm_head_params)}")
+
+    emit_hf_tensor_inventory(index, shape)
+    emit_gguf_tensor_inventory(gguf)
+
+    print("\nQuantized model size estimates")
+    for rb in (1.5, 1.75, 2.0, 2.5, 4.0):
+        total = params.non_routed_params * non_routed_bpw / 8.0 + params.routed_params * rb / 8.0
+        print(f"non-routed {non_routed_bpw:.2f} bpw + routed {rb:.2f} bpw -> {fmt_bytes(total)}")
+
+    print("\n64GB-style residency budget")
+    print(f"ram={fmt_bytes(ram)} os={fmt_bytes(os_reserve)} scratch={fmt_bytes(scratch_reserve)} dsa-reserve={fmt_bytes(dsa_reserve)}")
+    print(f"context={ctx_tokens} kv-bpw={kv_bpw:.2f} mla-kv-floor={fmt_bytes(kv_bytes)}")
+    print(f"expert-cache={fmt_bytes(expert_cache)} leaves non-routed budget={fmt_bytes(non_routed_budget)}")
+    if params.total_params_from_index is None:
+        print(f"non-routed lower-bound requested={non_routed_bpw:.2f} bpw -> resident={fmt_bytes(params.non_routed_params * non_routed_bpw / 8.0)}")
+        print(f"required non-routed bpw for this lower-bound budget: {req_non_routed_bpw:.2f}")
+        print("pass --index before making a real residency claim")
+    else:
+        print(f"non-routed requested={non_routed_bpw:.2f} bpw -> resident={fmt_bytes(params.non_routed_params * non_routed_bpw / 8.0)}")
+        print(f"required non-routed bpw for this budget: {req_non_routed_bpw:.2f}")
+    print(f"expert entry at routed {routed_bpw:.2f} bpw: {expert_entry_bytes / (1024**2):.2f} MiB")
+    print(f"cache entries: {cache_entries} / {base_expert_entries} base layer-expert entries ({base_cache_pct:.1f}%)")
+    print(f"cache entries including MTP: {cache_entries} / {full_expert_entries} entries ({full_cache_pct:.1f}%)")
+
+    print("\nPorting blockers for current ds4")
+    for warning in compatibility_warnings(shape, gguf):
+        print(f"- {warning}")
+
+    print("\nConclusion")
+    if params.total_params_from_index is None:
+        print("- Non-routed residency is only a lower bound because --index was not provided.")
+    elif req_non_routed_bpw < 16.0:
+        print("- BF16 non-routed residency is not viable for this budget; GLM needs non-routed quantization and/or broader streaming.")
+    if base_cache_pct < 25.0:
+        print("- The expert cache covers a small fraction of layer-expert entries; hotlist/profile-guided seeding is mandatory.")
+    print("- Treat this as an inspector/planner result, not proof of inference correctness.")
+
+    if args.matrix:
+        print_budget_matrix(shape, params, args)
+
+
+def print_budget_matrix(shape: GLMShape, params: ParamPlan, args: argparse.Namespace) -> None:
+    ram = parse_bytes(args.ram)
+    os_reserve = parse_bytes(args.os_reserve)
+    scratch_reserve = parse_bytes(args.scratch_reserve)
+    dsa_reserve = parse_bytes(args.dsa_reserve)
+    routed_bpw = float(args.routed_bpw)
+    kv_bpw = float(args.kv_bpw)
+    contexts = parse_number_list(args.matrix_contexts, int)
+    bpws = parse_number_list(args.matrix_non_routed_bpw, float)
+    expert_entry_bytes = 3 * shape.hidden_size * shape.moe_intermediate_size * routed_bpw / 8.0
+    base_expert_entries = params.base_routed_layers * shape.routed_experts
+
+    print("\nBudget matrix")
+    if params.total_params_from_index is None:
+        print("warning: matrix uses a non-routed lower bound because --index was not provided")
+    print("ctx\tnon_routed_bpw\tnon_routed\tkv_floor\tmax_expert_cache\tcache_entries\tbase_cache_pct")
+    for ctx in contexts:
+        kv_bytes = estimate_mla_kv_bytes(shape, ctx, kv_bpw)
+        for bpw in bpws:
+            non_routed_bytes = params.non_routed_params * bpw / 8.0
+            max_cache = ram - os_reserve - scratch_reserve - dsa_reserve - kv_bytes - non_routed_bytes
+            cache_entries = max(0, int(max_cache // expert_entry_bytes)) if expert_entry_bytes > 0 else 0
+            cache_pct = cache_entries * 100.0 / base_expert_entries if base_expert_entries else 0.0
+            print(
+                f"{ctx}\t{bpw:.2f}\t{fmt_bytes(non_routed_bytes)}\t"
+                f"{fmt_bytes(kv_bytes)}\t{fmt_bytes(max_cache)}\t"
+                f"{cache_entries}\t{cache_pct:.1f}%"
+            )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Plan GLM-DSA memory and streaming budgets for ds4 experiments.")
+    parser.add_argument("--config", required=True, help="GLM HF config.json path or URL")
+    parser.add_argument("--index", help="HF model.safetensors.index.json path or URL")
+    parser.add_argument("--gguf-meta", type=Path, help="GGUF metadata shard or full GGUF")
+    parser.add_argument("--ram", default="64GiB", help="target machine memory budget")
+    parser.add_argument("--ctx", default=32768, type=int, help="target context tokens")
+    parser.add_argument("--expert-cache", default="24GiB", help="resident routed expert cache budget")
+    parser.add_argument("--os-reserve", default="8GiB", help="memory reserved for OS and other processes")
+    parser.add_argument("--scratch-reserve", default="6GiB", help="runtime scratch/Metal reserve")
+    parser.add_argument("--dsa-reserve", default="4GiB", help="extra sparse-index/runtime reserve")
+    parser.add_argument("--kv-bpw", default=16.0, type=float, help="KV cache bits per stored value")
+    parser.add_argument("--routed-bpw", default=2.0, type=float, help="routed expert bits per weight for cache-entry math")
+    parser.add_argument("--non-routed-bpw", default=16.0, type=float, help="assumed resident non-routed bits per weight")
+    parser.add_argument("--matrix", action="store_true", help="print a context/non-routed-bpw budget matrix")
+    parser.add_argument("--matrix-contexts", default="8192,16384,32768,65536", help="comma-separated contexts for --matrix")
+    parser.add_argument("--matrix-non-routed-bpw", default="4,5,6,8", help="comma-separated non-routed bpw values for --matrix")
+    args = parser.parse_args()
+
+    cfg = load_json(args.config)
+    index = load_json(args.index) if args.index else None
+    gguf = parse_gguf_metadata(args.gguf_meta) if args.gguf_meta else None
+    shape = shape_from_config(cfg)
+    params = plan_params(shape, index)
+    emit_report(shape, params, args, index, gguf)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
