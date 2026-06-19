@@ -98,9 +98,11 @@ This is intentionally read-only.  It prints the GLM-DSA architecture, layer
 count, leading dense / MTP layout, MLA dimensions, indexer shape, and routed
 expert counts.  When the inspected shard includes a tensor directory, it also
 prints the local quant type mix and a routed-expert summary showing which
-routed quant types currently have ds4 streaming kernels.  Header slices that
-contain the GGUF tensor directory but not the tensor payloads are accepted in
-`--inspect` mode and report `tensor payloads outside this file`.
+routed quant types currently have ds4 streaming kernels.  The routed summary
+also breaks each quant type down by tensor role (`gate`, `up`, or `down`), so
+the next missing kernel family is visible from the GGUF directory alone.  Header
+slices that contain the GGUF tensor directory but not the tensor payloads are
+accepted in `--inspect` mode and report `tensor payloads outside this file`.
 
 Normal inference still uses the DeepSeek-specific validation and tensor binding
 paths.  Inspecting a GLM-DSA shard does not make it executable by ds4.
@@ -161,8 +163,8 @@ quant is generated.
 A pruned public candidate such as
 `pipenetwork/GLM-5.2-REAP50-Q2_K-GGUF` can also be inspected from a ranged
 header slice.  Its first shard uses routed `q2_k` tensors, which ds4 can stream,
-and routed `q3_k` tensors, which ds4 does not currently stream.  This makes it a
-useful adaptation target, but not a plug-and-play runtime input.
+and routed `q3_k` down-projection tensors, which ds4 does not currently stream.
+This makes it a useful adaptation target, but not a plug-and-play runtime input.
 
 ## Generate An Imatrix
 

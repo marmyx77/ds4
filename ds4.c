@@ -2043,6 +2043,7 @@ typedef enum {
     DS4_INSPECT_ROUTED_GATE,
     DS4_INSPECT_ROUTED_UP,
     DS4_INSPECT_ROUTED_DOWN,
+    DS4_INSPECT_ROUTED_PARTS,
 } ds4_inspect_routed_part;
 
 typedef struct {
@@ -2090,6 +2091,35 @@ static ds4_inspect_routed_part inspect_routed_part(ds4_str name) {
     return DS4_INSPECT_ROUTED_NONE;
 }
 
+static const char *inspect_routed_part_name(ds4_inspect_routed_part part) {
+    switch (part) {
+    case DS4_INSPECT_ROUTED_GATE: return "gate";
+    case DS4_INSPECT_ROUTED_UP:   return "up";
+    case DS4_INSPECT_ROUTED_DOWN: return "down";
+    default:                      return "unknown";
+    }
+}
+
+static void inspect_print_routed_type_roles(
+        const uint64_t counts[DS4_INSPECT_ROUTED_PARTS],
+        const uint64_t bytes[DS4_INSPECT_ROUTED_PARTS]) {
+    bool printed = false;
+    printf("      roles:");
+    for (uint32_t part = DS4_INSPECT_ROUTED_GATE;
+         part < DS4_INSPECT_ROUTED_PARTS;
+         part++)
+    {
+        if (counts[part] == 0) continue;
+        printf("%s %s %" PRIu64 " / ",
+               printed ? "," : "",
+               inspect_routed_part_name((ds4_inspect_routed_part)part),
+               counts[part]);
+        print_size(bytes[part]);
+        printed = true;
+    }
+    printf("\n");
+}
+
 static void inspect_print_layer_span(const char *label,
                                      const bool *present,
                                      uint32_t n_present,
@@ -2129,6 +2159,8 @@ static void model_summary_routed_experts(const ds4_model *m,
     const uint32_t n_types = sizeof(gguf_types) / sizeof(gguf_types[0]);
     uint64_t type_counts[sizeof(gguf_types) / sizeof(gguf_types[0])] = {0};
     uint64_t type_bytes[sizeof(gguf_types) / sizeof(gguf_types[0])] = {0};
+    uint64_t type_part_counts[sizeof(gguf_types) / sizeof(gguf_types[0])][DS4_INSPECT_ROUTED_PARTS] = {{0}};
+    uint64_t type_part_bytes[sizeof(gguf_types) / sizeof(gguf_types[0])][DS4_INSPECT_ROUTED_PARTS] = {{0}};
     uint64_t routed_tensors = 0;
     uint64_t routed_bytes = 0;
     uint32_t max_seen_layer = 0;
@@ -2155,6 +2187,8 @@ static void model_summary_routed_experts(const ds4_model *m,
             }
             type_counts[t->type]++;
             type_bytes[t->type] += t->bytes;
+            type_part_counts[t->type][part]++;
+            type_part_bytes[t->type][part] += t->bytes;
         }
         if (t->ndim < 3 || (n_expert != 0 && t->dim[2] != n_expert)) {
             bad_expert_dim++;
@@ -2184,6 +2218,8 @@ static void model_summary_routed_experts(const ds4_model *m,
         printf(", %s\n",
                tensor_type_has_routed_streaming_kernel(type) ?
                "ds4-stream-ok" : "unsupported-by-ds4-stream");
+        inspect_print_routed_type_roles(type_part_counts[type],
+                                        type_part_bytes[type]);
     }
     if (bad_expert_dim) {
         printf("  tensors with unexpected expert dimension: %u\n", bad_expert_dim);
