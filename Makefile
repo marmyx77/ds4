@@ -40,7 +40,7 @@ DS4_LINK_LIBS ?= $(CUDA_LDLIBS)
 METAL_LDLIBS := $(LDLIBS)
 endif
 
-.PHONY: all help clean test cpu cuda cuda-spark cuda-generic cuda-regression strix-halo rocm
+.PHONY: all help clean test cpu cuda cuda-spark cuda-generic cuda-regression strix-halo rocm glm-dsa-inspect-test
 
 ifeq ($(UNAME_S),Darwin)
 all: ds4 ds4-server ds4-bench ds4-eval ds4-agent
@@ -50,6 +50,7 @@ help:
 	@echo "  make              Build Metal ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
 	@echo "  make cpu          Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
 	@echo "  make test         Build and run tests"
+	@echo "  make glm-dsa-inspect-test  Run the small GLM-DSA inspect/reject regression"
 	@echo "  make clean        Remove build outputs"
 
 ds4: ds4_cli.o ds4_help.o linenoise.o $(CORE_OBJS)
@@ -88,6 +89,7 @@ help:
 	@echo "  make rocm                Alias for make strix-halo"
 	@echo "  make cpu                 Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
 	@echo "  make test                Build and run tests"
+	@echo "  make glm-dsa-inspect-test  Run the small GLM-DSA inspect/reject regression"
 	@echo "  make clean               Remove build outputs"
 
 cuda-spark:
@@ -243,6 +245,9 @@ q4k-dot-test: tests/test_q4k_dot.c
 q3k-dot-test: tests/test_q3k_dot.c
 	$(CC) -O2 -Wall -Wextra -std=c99 -o tests/test_q3k_dot tests/test_q3k_dot.c -lm -pthread
 	./tests/test_q3k_dot
+
+glm-dsa-inspect-test: ds4 tests/test_glm_dsa_inspect.py
+	python3 tests/test_glm_dsa_inspect.py
 
 clean:
 	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test tests/test_q4k_dot tests/test_q3k_dot *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o
