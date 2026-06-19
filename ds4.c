@@ -2995,9 +2995,9 @@ static void model_summary_glm_runtime_compatibility(
 
     printf("runtime compatibility:\n");
     if (first_token_shape) {
-        printf("  status: GLM-DSA --first-token-test CPU diagnostic is implemented; normal generation is still disabled\n");
+        printf("  status: GLM-DSA CPU diagnostics are implemented; normal generation is still disabled\n");
     } else {
-        printf("  status: GLM-DSA --first-token-test currently targets the full GLM-5.2 ds4-native shape; normal generation is still disabled\n");
+        printf("  status: GLM-DSA CPU diagnostics currently target the full GLM-5.2 ds4-native shape; normal generation is still disabled\n");
     }
     printf("  cap blockers:\n");
     blockers += model_summary_print_cap_blocker(
@@ -3028,13 +3028,13 @@ static void model_summary_glm_runtime_compatibility(
         printf("    none in inspected metadata\n");
     }
     if (n_nextn) {
-        printf("  next-token prediction layers: %u are outside the first-token diagnostic path\n", n_nextn);
+        printf("  next-token prediction layers: %u are outside the diagnostic paths\n", n_nextn);
     }
     if (n_expert_used) {
-        printf("  remaining work: multi-token MLA/DSA KV cache, indexer graph, generation session, and top-%u routed execution on the release backends\n",
+        printf("  remaining work: long-context DSA indexer graph, KV cache, generation session, and top-%u routed execution on the release backends\n",
                n_expert_used);
     } else {
-        printf("  remaining work: multi-token MLA/DSA KV cache, indexer graph, generation session, and routed execution on the release backends\n");
+        printf("  remaining work: long-context DSA indexer graph, KV cache, generation session, and routed execution on the release backends\n");
     }
 }
 
@@ -5134,7 +5134,7 @@ static void config_reject_inspect_only_architecture(const ds4_model *m) {
 
     fprintf(stderr,
             "ds4: GLM-DSA GGUFs are currently supported only by --inspect "
-            "or --first-token-test\n");
+            "or GLM diagnostic tests\n");
     fprintf(stderr,
             "ds4: normal generation still needs multi-token MLA/DSA KV cache, "
             "indexer graph, session integration, and release-backend routed execution\n");
@@ -12090,6 +12090,49 @@ static void glm_matvec_q8_0_3d_heads(
     free(xq);
 }
 
+static void glm_matvec_q8_0_3d_heads_transposed(
+        float            *out,
+        const ds4_model  *m,
+        const ds4_tensor *w,
+        const float      *x) {
+    if (w->type != DS4_TENSOR_Q8_0 || w->ndim != 3) ds4_die("expected a 3D Q8_0 GLM tensor");
+
+    const uint64_t out_dim = w->dim[0];
+    const uint64_t in_dim = w->dim[1];
+    const uint64_t n_head = w->dim[2];
+    memset(out, 0, (size_t)(n_head * out_dim) * sizeof(out[0]));
+
+    for (uint64_t h = 0; h < n_head; h++) {
+        uint64_t head_out_dim = 0;
+        uint64_t head_in_dim = 0;
+        uint64_t row_bytes = 0;
+        const uint8_t *base = tensor_expert_bytes(m, w, (uint32_t)h,
+                                                  &head_out_dim,
+                                                  &head_in_dim,
+                                                  &row_bytes);
+        if (head_out_dim != out_dim || head_in_dim != in_dim) {
+            ds4_die("GLM transposed 3D Q8_0 heads do not share a layout");
+        }
+        float *oh = out + h * out_dim;
+        const uint64_t blocks = (out_dim + 31) / 32;
+        for (uint64_t row = 0; row < in_dim; row++) {
+            const uint8_t *wr = base + row * row_bytes;
+            const float xr = x[row];
+            for (uint64_t b = 0; b < blocks; b++) {
+                uint16_t scale_bits;
+                memcpy(&scale_bits, wr + b * 34, sizeof(scale_bits));
+                const float scale = f16_to_f32(scale_bits) * xr;
+                const int8_t *q = (const int8_t *)(wr + b * 34 + 2);
+                const uint64_t i0 = b * 32;
+                const uint64_t n = out_dim - i0 < 32 ? out_dim - i0 : 32;
+                for (uint64_t i = 0; i < n; i++) {
+                    oh[i0 + i] += scale * (float)q[i];
+                }
+            }
+        }
+    }
+}
+
 static void glm_dense_ffn_one(
         float                   *out,
         const ds4_model         *model,
@@ -12256,6 +12299,10 @@ static void glm_sparse_ffn_one(
     free(shared);
 }
 
+/* Short GLM prompts are exact without materializing the DSA indexer: top_k is
+ * 2048, so every causal prompt token remains visible below this cap. */
+#define DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS 64u
+
 static void glm_attention_single_one(
         float                   *out,
         const ds4_model         *model,
@@ -12284,6 +12331,108 @@ static void glm_attention_single_one(
     free(kv_norm);
     free(kv);
     free(norm);
+}
+
+static void glm_attention_prompt_batch(
+        float                   *out,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const float             *x,
+        uint32_t                 n_tok,
+        uint32_t                 il) {
+    const uint32_t k_nope_dim = DS4_N_HEAD_DIM - DS4_N_ROT;
+    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t k_nope_all_dim = (uint64_t)DS4_N_HEAD * k_nope_dim;
+    const uint64_t v_dim = (uint64_t)DS4_N_HEAD * DS4_N_VALUE_DIM;
+    const uint64_t kv_lora_rank = layer->attn_kv_a_norm->dim[0];
+    const float attn_scale = 1.0f / sqrtf((float)DS4_N_HEAD_DIM);
+
+    float *q_all = xmalloc((size_t)n_tok * q_dim * sizeof(q_all[0]));
+    float *k_nope_all = xmalloc((size_t)n_tok * k_nope_all_dim * sizeof(k_nope_all[0]));
+    float *k_rot_all = xmalloc((size_t)n_tok * DS4_N_ROT * sizeof(k_rot_all[0]));
+    float *v_all = xmalloc((size_t)n_tok * v_dim * sizeof(v_all[0]));
+    float *norm = xmalloc((size_t)DS4_N_EMBD * sizeof(norm[0]));
+    float *q_resid = xmalloc((size_t)DS4_N_LORA_Q * sizeof(q_resid[0]));
+    float *q_resid_norm = xmalloc((size_t)DS4_N_LORA_Q * sizeof(q_resid_norm[0]));
+    float *kv = xmalloc((size_t)(kv_lora_rank + DS4_N_ROT) * sizeof(kv[0]));
+    float *kv_norm = xmalloc((size_t)kv_lora_rank * sizeof(kv_norm[0]));
+    float *heads = xmalloc((size_t)v_dim * sizeof(heads[0]));
+    float *scores = xmalloc((size_t)n_tok * sizeof(scores[0]));
+
+    for (uint32_t t = 0; t < n_tok; t++) {
+        const float *xt = x + (uint64_t)t * DS4_N_EMBD;
+        float *qt = q_all + (uint64_t)t * q_dim;
+        float *knt = k_nope_all + (uint64_t)t * k_nope_all_dim;
+        float *krt = k_rot_all + (uint64_t)t * DS4_N_ROT;
+        float *vt = v_all + (uint64_t)t * v_dim;
+
+        rms_norm_weight(norm, xt, tensor_data(model, layer->attn_norm),
+                        DS4_N_EMBD, DS4_RMS_EPS);
+        matvec_q8_0(q_resid, model, layer->attn_q_a, norm);
+        rms_norm_weight(q_resid_norm, q_resid,
+                        tensor_data(model, layer->attn_q_a_norm),
+                        DS4_N_LORA_Q, DS4_RMS_EPS);
+        matvec_q8_0(qt, model, layer->attn_q_b, q_resid_norm);
+        rope_tail_layer_inplace(qt, DS4_N_HEAD, DS4_N_HEAD_DIM,
+                                DS4_N_ROT, t, il, false);
+
+        matvec_q8_0(kv, model, layer->glm_attn_kv_a_mqa, norm);
+        rms_norm_weight(kv_norm, kv, tensor_data(model, layer->attn_kv_a_norm),
+                        kv_lora_rank, DS4_RMS_EPS);
+        glm_matvec_q8_0_3d_heads_transposed(knt, model, layer->glm_attn_k_b, kv_norm);
+        glm_matvec_q8_0_3d_heads(vt, model, layer->glm_attn_v_b, kv_norm);
+        memcpy(krt, kv + kv_lora_rank, (size_t)DS4_N_ROT * sizeof(krt[0]));
+        rope_tail_layer_inplace(krt, 1, DS4_N_ROT, DS4_N_ROT, t, il, false);
+    }
+
+    for (uint32_t t = 0; t < n_tok; t++) {
+        memset(heads, 0, (size_t)v_dim * sizeof(heads[0]));
+        for (uint32_t h = 0; h < DS4_N_HEAD; h++) {
+            const float *qh = q_all + (uint64_t)t * q_dim +
+                              (uint64_t)h * DS4_N_HEAD_DIM;
+            float max_score = DS4_NEG_INF;
+            for (uint32_t j = 0; j <= t; j++) {
+                const float *kn = k_nope_all + (uint64_t)j * k_nope_all_dim +
+                                  (uint64_t)h * k_nope_dim;
+                const float *kr = k_rot_all + (uint64_t)j * DS4_N_ROT;
+                const float s =
+                    (dot_f32(qh, kn, k_nope_dim) +
+                     dot_f32(qh + k_nope_dim, kr, DS4_N_ROT)) * attn_scale;
+                scores[j] = s;
+                if (s > max_score) max_score = s;
+            }
+
+            float sum = 0.0f;
+            for (uint32_t j = 0; j <= t; j++) {
+                scores[j] = expf(scores[j] - max_score);
+                sum += scores[j];
+            }
+            if (sum < 1.0e-20f) sum = 1.0e-20f;
+
+            float *oh = heads + (uint64_t)h * DS4_N_VALUE_DIM;
+            for (uint32_t j = 0; j <= t; j++) {
+                const float w = scores[j] / sum;
+                const float *vh = v_all + (uint64_t)j * v_dim +
+                                  (uint64_t)h * DS4_N_VALUE_DIM;
+                axpy_f32(oh, vh, w, DS4_N_VALUE_DIM);
+            }
+        }
+
+        matvec_q8_0(out + (uint64_t)t * DS4_N_EMBD,
+                    model, layer->glm_attn_output, heads);
+    }
+
+    free(scores);
+    free(heads);
+    free(kv_norm);
+    free(kv);
+    free(q_resid_norm);
+    free(q_resid);
+    free(norm);
+    free(v_all);
+    free(k_rot_all);
+    free(k_nope_all);
+    free(q_all);
 }
 
 static void glm_layer_forward_single(
@@ -12315,6 +12464,53 @@ static void glm_layer_forward_single(
     free(attn);
 }
 
+static void glm_layer_forward_prompt(
+        float                   *out,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const float             *x,
+        uint32_t                 n_tok,
+        uint32_t                 il) {
+    float *attn = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(attn[0]));
+    float *ffn_norm = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn_norm[0]));
+    float *ffn = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn[0]));
+
+    glm_attention_prompt_batch(attn, model, layer, x, n_tok, il);
+    for (uint32_t t = 0; t < n_tok; t++) {
+        const float *xt = x + (uint64_t)t * DS4_N_EMBD;
+        const float *at = attn + (uint64_t)t * DS4_N_EMBD;
+        float *ot = out + (uint64_t)t * DS4_N_EMBD;
+
+        for (uint32_t i = 0; i < DS4_N_EMBD; i++) ot[i] = xt[i] + at[i];
+        rms_norm_weight(ffn_norm, ot, tensor_data(model, layer->ffn_norm),
+                        DS4_N_EMBD, DS4_RMS_EPS);
+        if (glm_dsa_layer_is_dense_ffn(il)) {
+            glm_dense_ffn_one(ffn, model, layer, ffn_norm);
+        } else {
+            glm_sparse_ffn_one(ffn, model, layer, ffn_norm);
+        }
+        for (uint32_t i = 0; i < DS4_N_EMBD; i++) ot[i] += ffn[i];
+    }
+
+    free(ffn);
+    free(ffn_norm);
+    free(attn);
+}
+
+static void glm_output_logits_one(
+        float             *logits,
+        const ds4_model   *model,
+        const ds4_weights *weights,
+        const float       *x) {
+    float *norm = xmalloc((size_t)DS4_N_EMBD * sizeof(norm[0]));
+
+    rms_norm_weight(norm, x, tensor_data(model, weights->output_norm),
+                    DS4_N_EMBD, DS4_RMS_EPS);
+    matvec_q8_0(logits, model, weights->output, norm);
+
+    free(norm);
+}
+
 static void forward_glm_dsa_first_token_cpu(
         float             *logits,
         const ds4_model   *model,
@@ -12322,7 +12518,6 @@ static void forward_glm_dsa_first_token_cpu(
         int                token) {
     float *cur = xmalloc((size_t)DS4_N_EMBD * sizeof(cur[0]));
     float *next = xmalloc((size_t)DS4_N_EMBD * sizeof(next[0]));
-    float *norm = xmalloc((size_t)DS4_N_EMBD * sizeof(norm[0]));
 
     embed_token_f16(model, weights, token, cur);
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
@@ -12336,11 +12531,39 @@ static void forward_glm_dsa_first_token_cpu(
     }
     fputc('\n', stderr);
 
-    rms_norm_weight(norm, cur, tensor_data(model, weights->output_norm),
-                    DS4_N_EMBD, DS4_RMS_EPS);
-    matvec_q8_0(logits, model, weights->output, norm);
+    glm_output_logits_one(logits, model, weights, cur);
 
-    free(norm);
+    free(next);
+    free(cur);
+}
+
+static void forward_glm_dsa_prompt_cpu(
+        float             *logits,
+        const ds4_model   *model,
+        const ds4_weights *weights,
+        const ds4_tokens  *prompt) {
+    const uint32_t n_tok = (uint32_t)prompt->len;
+    float *cur = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(cur[0]));
+    float *next = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(next[0]));
+
+    for (uint32_t t = 0; t < n_tok; t++) {
+        embed_token_f16(model, weights, prompt->v[t],
+                        cur + (uint64_t)t * DS4_N_EMBD);
+    }
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        glm_layer_forward_prompt(next, model, &weights->layer[il], cur, n_tok, il);
+        float *tmp = cur;
+        cur = next;
+        next = tmp;
+        fprintf(stderr, "ds4: GLM-DSA prompt layer %u/%u\r",
+                il + 1u, DS4_N_LAYER);
+        fflush(stderr);
+    }
+    fputc('\n', stderr);
+
+    glm_output_logits_one(logits, model, weights,
+                          cur + (uint64_t)(n_tok - 1u) * DS4_N_EMBD);
+
     free(next);
     free(cur);
 }
@@ -27577,6 +27800,64 @@ int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *prompt) {
     return 0;
 }
 
+int ds4_engine_glm_dsa_prompt_test(ds4_engine *e, const ds4_tokens *prompt) {
+    if (!e || !e->glm_dsa) {
+        fprintf(stderr, "ds4: --glm-dsa-prompt-test requires a GLM-DSA model\n");
+        return 1;
+    }
+    if (!prompt || prompt->len <= 0) {
+        fprintf(stderr, "ds4: GLM-DSA prompt test requires a non-empty prompt\n");
+        return 1;
+    }
+    if ((uint32_t)prompt->len > DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS) {
+        fprintf(stderr,
+                "ds4: GLM-DSA prompt test is capped at %u tokens, got %d\n",
+                DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS, prompt->len);
+        return 1;
+    }
+    if ((uint32_t)prompt->len > DS4_N_INDEXER_TOP_K) {
+        fprintf(stderr,
+                "ds4: GLM-DSA prompt test requires prompt tokens <= indexer top-k\n");
+        return 1;
+    }
+
+    const ds4_model *model = &e->model;
+    const ds4_vocab *vocab = &e->vocab;
+    const ds4_weights *weights = &e->weights;
+    float *logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(logits[0]));
+
+    fprintf(stderr,
+            "ds4: GLM-DSA short-prompt prefill uses dense causal attention "
+            "because prompt tokens (%d) <= indexer top-k (%u)\n",
+            prompt->len, DS4_N_INDEXER_TOP_K);
+    forward_glm_dsa_prompt_cpu(logits, model, weights, prompt);
+    print_vec_stats("glm-dsa prompt logits", logits, DS4_N_VOCAB);
+
+    int best[8];
+    for (int i = 0; i < 8; i++) best[i] = -1;
+    for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
+        for (int j = 0; j < 8; j++) {
+            if (best[j] < 0 || logits[i] > logits[best[j]]) {
+                for (int k = 7; k > j; k--) best[k] = best[k - 1];
+                best[j] = (int)i;
+                break;
+            }
+        }
+    }
+
+    printf("top logits after GLM-DSA short-prompt CPU prefill:\n");
+    for (int i = 0; i < 8; i++) {
+        printf("  %6d  %9.4f  %.*s\n",
+            best[i],
+            logits[best[i]],
+            (int)vocab->token[best[i]].len,
+            vocab->token[best[i]].ptr);
+    }
+
+    free(logits);
+    return 0;
+}
+
 static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e) {
 #ifdef DS4_NO_GPU
     (void)e;
@@ -27805,7 +28086,10 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     if (graph_backend) ds4_linux_graph_backend_set_oom_score(opt->backend);
     model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only, opt->inspect_only);
     e->glm_dsa = model_arch_is(&e->model, "glm-dsa");
-    if (!opt->inspect_only && e->glm_dsa && !opt->glm_dsa_single_token_test) {
+    if (!opt->inspect_only &&
+        e->glm_dsa &&
+        !opt->glm_dsa_single_token_test &&
+        !opt->glm_dsa_prompt_test) {
         config_reject_inspect_only_architecture(&e->model);
     }
     if (opt->warm_weights) model_warm_weights(&e->model);

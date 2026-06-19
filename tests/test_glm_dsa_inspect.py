@@ -160,12 +160,12 @@ def main():
         inspect = run([str(ds4), "--inspect", "-m", str(model)], 0)
         require(inspect, "arch:  glm-dsa")
         require(inspect, "runtime compatibility:")
-        require(inspect, "GLM-DSA --first-token-test CPU diagnostic is implemented")
+        require(inspect, "GLM-DSA CPU diagnostics are implemented")
         require(inspect, "    none in inspected metadata")
-        require(inspect, "next-token prediction layers: 1 are outside the first-token diagnostic path")
+        require(inspect, "next-token prediction layers: 1 are outside the diagnostic paths")
 
         reject = run([str(ds4), "-m", str(model), "-p", "test", "-n", "1", "--cpu"], 1)
-        require(reject, "GLM-DSA GGUFs are currently supported only by --inspect or --first-token-test")
+        require(reject, "GLM-DSA GGUFs are currently supported only by --inspect or GLM diagnostic tests")
         require(reject, "normal generation still needs multi-token MLA/DSA KV cache")
 
         tokenizer_model = Path(tmp) / "glm-dsa-tokenizer.gguf"
@@ -181,6 +181,15 @@ def main():
         if "glm-dsa.attention.sliding_window" in first_token:
             print(first_token, file=sys.stderr)
             raise AssertionError("GLM first-token path did not default missing sliding_window to 0")
+
+        prompt_test = run(
+            [str(ds4), "--cpu", "--glm-dsa-prompt-test", "-m", str(tokenizer_model), "-p", "test"],
+            1,
+        )
+        require(prompt_test, "required tensor is missing: token_embd.weight")
+        if "GLM-DSA GGUFs are currently supported only" in prompt_test:
+            print(prompt_test, file=sys.stderr)
+            raise AssertionError("GLM prompt test did not pass the GLM diagnostic load gate")
 
         coverage_model = Path(tmp) / "glm-dsa-coverage.gguf"
         write_minimal_glm_dsa(

@@ -118,12 +118,16 @@ separate from the generic resident tensor kernels needed before the complete GLM
 generation path can run.
 
 Normal generation still rejects GLM-DSA GGUFs early instead of falling through to
-DeepSeek tensor binding.  A narrow CPU diagnostic path is available with
-`--first-token-test`: it validates the GLM-5.2 ds4-native metadata profile,
-binds the 78 base layers, runs the single causal token through MLA value
-projection, dense/sparse FFN, top-8 routed MoE, and the output head, then prints
-the final logits.  This path intentionally does not implement multi-token KV
-cache, DSA indexer attention, MTP, sampling, or Metal/CUDA/ROCm execution.
+DeepSeek tensor binding.  Two narrow CPU diagnostic paths are available.
+`--first-token-test` validates the GLM-5.2 ds4-native metadata profile, binds
+the 78 base layers, runs the single causal token through MLA value projection,
+dense/sparse FFN, top-8 routed MoE, and the output head, then prints the final
+logits.  `--glm-dsa-prompt-test` runs a short-prompt causal prefill path capped
+at 64 tokens.  For those prompts, DSA top-k selection is not sparse because
+GLM-5.2 uses `indexer.top_k=2048`, so all causal prompt tokens are visible while
+Q/K RoPE attention is still exercised.  These paths intentionally do not
+implement the long-context indexer graph, KV cache, generation session, MTP,
+sampling, or Metal/CUDA/ROCm execution.
 Run `make glm-dsa-inspect-test` from the repository root for a small generated
 GGUF regression test of the inspect and reject paths.
 
@@ -228,12 +232,11 @@ changes tensor-name mapping, reads BF16/F16/F32 safetensors directly for routed
 experts, packs per-expert HF tensors into GGUF `*_exps` tensors, and splits HF
 `self_attn.kv_b_proj.weight` into GGUF `attn_k_b.weight` and
 `attn_v_b.weight`.  This writer output is sufficient for the GLM
-`--first-token-test` CPU diagnostic when tensor payloads are present.  The
-runtime binder validates the explicit GLM indexer tensor layers as part of the
-ds4-native layout; shared-indexer layers intentionally do not carry their own
-indexer tensors.  Complete generation still needs the multi-token MLA/DSA KV
-cache, indexer attention, session integration, MTP policy, and release-backend
-routed execution.
+CPU diagnostics when tensor payloads are present.  The runtime binder validates
+the explicit GLM indexer tensor layers as part of the ds4-native layout;
+shared-indexer layers intentionally do not carry their own indexer tensors.
+Complete generation still needs the long-context indexer graph, KV cache,
+session integration, MTP policy, and release-backend routed execution.
 
 The first full `ds4-native-64g` GLM-5.2 artifact was generated from the public
 HF safetensors with that command shape and a header-only runtime template.  The
@@ -244,8 +247,13 @@ recognized tensors matching the ds4-native layout.  On a 64 GiB `c7i.8xlarge`
 CPU instance, `./ds4 --cpu --first-token-test` traversed all 78 base GLM layers
 and produced finite logits in 37.15 seconds with a maximum resident set of about
 20.1 GiB and no swap.  That is a first inference diagnostic, not chat
-generation: only the single causal-token path is implemented, so Q/K/indexer
-attention and multi-token KV-cache behavior remain future work.
+generation.  Short-prompt CPU prefill now also exercises Q/K RoPE attention for
+small prompts, but long-context indexer/cache behavior remains future work.  On
+the same 64 GiB instance, `--glm-dsa-prompt-test -p "Hi"` processed the 10-token
+rendered chat prompt in 1:55.04 with 57.43 GiB max RSS and no swap; its top logit
+was `Hello`.  A second 14-token rendered prompt, `"The capital of France is"`,
+completed in 1:08.86 with 60.08 GiB max RSS and no swap; its top logit was
+`Paris`.
 
 Use `--dump-gguf-tensors` to write the parsed GGUF tensor directory as TSV:
 
