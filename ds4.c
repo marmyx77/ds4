@@ -2700,6 +2700,221 @@ static void model_summary_glm_tensor_roles(const ds4_model *m) {
     }
 }
 
+typedef struct {
+    uint32_t checked;
+    uint32_t ok;
+    uint32_t unrecognized;
+    uint32_t bad_type;
+    uint32_t bad_shape;
+    char first_issue[256];
+} ds4_inspect_glm_layout_summary;
+
+static void inspect_glm_layout_first_issue(
+        ds4_inspect_glm_layout_summary *s,
+        const ds4_tensor               *t,
+        const char                     *kind,
+        const char                     *expected) {
+    if (s->first_issue[0] != '\0') return;
+    snprintf(s->first_issue,
+             sizeof(s->first_issue),
+             "%.*s: %s, expected %s",
+             (int)t->name.len,
+             t->name.ptr,
+             kind,
+             expected);
+}
+
+static bool inspect_tensor_dims_match(const ds4_tensor *t,
+                                      uint32_t ndim,
+                                      uint64_t d0,
+                                      uint64_t d1,
+                                      uint64_t d2) {
+    if (t->ndim != ndim) return false;
+    const uint64_t want[3] = { d0, d1, d2 };
+    for (uint32_t i = 0; i < ndim; i++) {
+        if (t->dim[i] != want[i]) return false;
+    }
+    return true;
+}
+
+static void inspect_glm_check_tensor_layout(
+        ds4_inspect_glm_layout_summary *s,
+        const ds4_tensor               *t,
+        uint32_t                        type,
+        uint32_t                        ndim,
+        uint64_t                        d0,
+        uint64_t                        d1,
+        uint64_t                        d2,
+        const char                     *expected) {
+    s->checked++;
+    if (t->type != type) {
+        s->bad_type++;
+        inspect_glm_layout_first_issue(s, t, "type mismatch", expected);
+        return;
+    }
+    if (!inspect_tensor_dims_match(t, ndim, d0, d1, d2)) {
+        s->bad_shape++;
+        inspect_glm_layout_first_issue(s, t, "shape mismatch", expected);
+        return;
+    }
+    s->ok++;
+}
+
+static bool model_summary_glm_check_layer_tensor(
+        ds4_inspect_glm_layout_summary *s,
+        const ds4_tensor               *t,
+        ds4_str                         suffix,
+        uint32_t                        n_embd,
+        uint32_t                        n_head,
+        uint32_t                        n_rot,
+        uint32_t                        key_dim_mla,
+        uint32_t                        value_dim,
+        uint32_t                        value_dim_mla,
+        uint32_t                        q_lora_rank,
+        uint32_t                        kv_lora_rank,
+        uint32_t                        indexer_heads,
+        uint32_t                        indexer_head_dim,
+        uint32_t                        n_expert,
+        uint32_t                        dense_ff,
+        uint32_t                        ff_exp) {
+#define GLM_CHECK(name_, type_, ndim_, d0_, d1_, d2_, expected_) do { \
+        if (ds4_streq(suffix, (name_))) {                              \
+            inspect_glm_check_tensor_layout(s, t, (type_), (ndim_),    \
+                                            (d0_), (d1_), (d2_),       \
+                                            (expected_));              \
+            return true;                                               \
+        }                                                              \
+    } while (0)
+
+    const uint64_t q_dim = (uint64_t)n_head * key_dim_mla;
+    const uint64_t k_nope = key_dim_mla >= n_rot ? key_dim_mla - n_rot : 0;
+    GLM_CHECK("attn_norm.weight",      DS4_TENSOR_F32,  1, n_embd, 0, 0, "f32[embedding]");
+    GLM_CHECK("attn_q_a.weight",       DS4_TENSOR_Q8_0, 2, n_embd, q_lora_rank, 0, "q8_0[embedding,q_lora]");
+    GLM_CHECK("attn_q_a_norm.weight",  DS4_TENSOR_F32,  1, q_lora_rank, 0, 0, "f32[q_lora]");
+    GLM_CHECK("attn_q_b.weight",       DS4_TENSOR_Q8_0, 2, q_lora_rank, q_dim, 0, "q8_0[q_lora,heads*qk_mla]");
+    GLM_CHECK("attn_kv_a_mqa.weight",  DS4_TENSOR_Q8_0, 2, n_embd, kv_lora_rank + n_rot, 0, "q8_0[embedding,kv_lora+rope]");
+    GLM_CHECK("attn_kv_a_norm.weight", DS4_TENSOR_F32,  1, kv_lora_rank, 0, 0, "f32[kv_lora]");
+    GLM_CHECK("attn_k_b.weight",       DS4_TENSOR_Q8_0, 3, k_nope, kv_lora_rank, n_head, "q8_0[qk_nope,kv_lora,heads]");
+    GLM_CHECK("attn_v_b.weight",       DS4_TENSOR_Q8_0, 3, value_dim, value_dim_mla, n_head, "q8_0[value,value_mla,heads]");
+    GLM_CHECK("attn_output.weight",    DS4_TENSOR_Q8_0, 2, (uint64_t)n_head * value_dim_mla, n_embd, 0, "q8_0[heads*value_mla,embedding]");
+
+    GLM_CHECK("indexer.attn_k.weight",     DS4_TENSOR_Q8_0, 2, n_embd, indexer_head_dim, 0, "q8_0[embedding,indexer_dim]");
+    GLM_CHECK("indexer.attn_q_b.weight",   DS4_TENSOR_Q8_0, 2, q_lora_rank, (uint64_t)indexer_heads * indexer_head_dim, 0, "q8_0[q_lora,indexer_heads*dim]");
+    GLM_CHECK("indexer.k_norm.bias",       DS4_TENSOR_F32,  1, indexer_head_dim, 0, 0, "f32[indexer_dim]");
+    GLM_CHECK("indexer.k_norm.weight",     DS4_TENSOR_F32,  1, indexer_head_dim, 0, 0, "f32[indexer_dim]");
+    GLM_CHECK("indexer.proj.weight",       DS4_TENSOR_Q8_0, 2, n_embd, indexer_heads, 0, "q8_0[embedding,indexer_heads]");
+
+    GLM_CHECK("ffn_norm.weight",       DS4_TENSOR_F32,  1, n_embd, 0, 0, "f32[embedding]");
+    GLM_CHECK("ffn_gate.weight",       DS4_TENSOR_Q8_0, 2, n_embd, dense_ff, 0, "q8_0[embedding,dense_ff]");
+    GLM_CHECK("ffn_up.weight",         DS4_TENSOR_Q8_0, 2, n_embd, dense_ff, 0, "q8_0[embedding,dense_ff]");
+    GLM_CHECK("ffn_down.weight",       DS4_TENSOR_Q8_0, 2, dense_ff, n_embd, 0, "q8_0[dense_ff,embedding]");
+
+    GLM_CHECK("ffn_gate_inp.weight",    DS4_TENSOR_F16,  2, n_embd, n_expert, 0, "f16[embedding,experts]");
+    GLM_CHECK("exp_probs_b.bias",       DS4_TENSOR_F32,  1, n_expert, 0, 0, "f32[experts]");
+    GLM_CHECK("ffn_gate_exps.weight",   DS4_TENSOR_Q2_K, 3, n_embd, ff_exp, n_expert, "q2_k[embedding,expert_ff,experts]");
+    GLM_CHECK("ffn_up_exps.weight",     DS4_TENSOR_Q2_K, 3, n_embd, ff_exp, n_expert, "q2_k[embedding,expert_ff,experts]");
+    GLM_CHECK("ffn_down_exps.weight",   DS4_TENSOR_Q2_K, 3, ff_exp, n_embd, n_expert, "q2_k[expert_ff,embedding,experts]");
+    GLM_CHECK("ffn_gate_shexp.weight",  DS4_TENSOR_Q8_0, 2, n_embd, ff_exp, 0, "q8_0[embedding,expert_ff]");
+    GLM_CHECK("ffn_up_shexp.weight",    DS4_TENSOR_Q8_0, 2, n_embd, ff_exp, 0, "q8_0[embedding,expert_ff]");
+    GLM_CHECK("ffn_down_shexp.weight",  DS4_TENSOR_Q8_0, 2, ff_exp, n_embd, 0, "q8_0[expert_ff,embedding]");
+
+    GLM_CHECK("eh_proj.weight",          DS4_TENSOR_F16, 2, 2u * (uint64_t)n_embd, n_embd, 0, "f16[2*embedding,embedding]");
+    GLM_CHECK("enorm.weight",            DS4_TENSOR_F32, 1, n_embd, 0, 0, "f32[embedding]");
+    GLM_CHECK("hnorm.weight",            DS4_TENSOR_F32, 1, n_embd, 0, 0, "f32[embedding]");
+    GLM_CHECK("shared_head.norm.weight", DS4_TENSOR_F32, 1, n_embd, 0, 0, "f32[embedding]");
+
+#undef GLM_CHECK
+    return false;
+}
+
+static void model_summary_glm_ds4_native_layout(
+        const ds4_model *m,
+        uint32_t         layers,
+        uint32_t         n_embd,
+        uint32_t         n_vocab,
+        uint32_t         n_head,
+        uint32_t         n_rot,
+        uint32_t         key_dim_mla,
+        uint32_t         value_dim,
+        uint32_t         value_dim_mla,
+        uint32_t         q_lora_rank,
+        uint32_t         kv_lora_rank,
+        uint32_t         indexer_heads,
+        uint32_t         indexer_head_dim,
+        uint32_t         n_expert,
+        uint32_t         dense_ff,
+        uint32_t         ff_exp) {
+    if (!m || m->n_tensors == 0) return;
+
+    printf("glm-dsa ds4-native tensor layout:\n");
+    if (!layers || !n_embd || !n_vocab || !n_head || !n_rot ||
+        !key_dim_mla || !value_dim || !value_dim_mla ||
+        !q_lora_rank || !kv_lora_rank || !indexer_heads ||
+        !indexer_head_dim || !n_expert || !dense_ff || !ff_exp)
+    {
+        printf("  status: skipped; missing GLM shape metadata\n");
+        return;
+    }
+
+    ds4_inspect_glm_layout_summary s = {0};
+    for (uint64_t i = 0; i < m->n_tensors; i++) {
+        const ds4_tensor *t = &m->tensors[i];
+        if (ds4_streq(t->name, "token_embd.weight")) {
+            inspect_glm_check_tensor_layout(&s, t, DS4_TENSOR_F16, 2,
+                                            n_embd, n_vocab, 0,
+                                            "f16[embedding,vocab]");
+            continue;
+        }
+        if (ds4_streq(t->name, "output_norm.weight")) {
+            inspect_glm_check_tensor_layout(&s, t, DS4_TENSOR_F32, 1,
+                                            n_embd, 0, 0,
+                                            "f32[embedding]");
+            continue;
+        }
+        if (ds4_streq(t->name, "output.weight")) {
+            inspect_glm_check_tensor_layout(&s, t, DS4_TENSOR_Q8_0, 2,
+                                            n_embd, n_vocab, 0,
+                                            "q8_0[embedding,vocab]");
+            continue;
+        }
+
+        ds4_str suffix = {0};
+        if (inspect_parse_blk_layer_suffix(t->name, NULL, &suffix) &&
+            model_summary_glm_check_layer_tensor(&s,
+                                                 t,
+                                                 suffix,
+                                                 n_embd,
+                                                 n_head,
+                                                 n_rot,
+                                                 key_dim_mla,
+                                                 value_dim,
+                                                 value_dim_mla,
+                                                 q_lora_rank,
+                                                 kv_lora_rank,
+                                                 indexer_heads,
+                                                 indexer_head_dim,
+                                                 n_expert,
+                                                 dense_ff,
+                                                 ff_exp))
+        {
+            continue;
+        }
+
+        s.unrecognized++;
+    }
+
+    printf("  checked tensors: %u, ok: %u\n", s.checked, s.ok);
+    if (s.bad_type == 0 && s.bad_shape == 0 && s.unrecognized == 0) {
+        printf("  status: recognized tensors match ds4-native layout\n");
+        return;
+    }
+    printf("  status: incomplete\n");
+    if (s.bad_type) printf("  type mismatches: %u\n", s.bad_type);
+    if (s.bad_shape) printf("  shape mismatches: %u\n", s.bad_shape);
+    if (s.unrecognized) printf("  unrecognized tensors: %u\n", s.unrecognized);
+    if (s.first_issue[0]) printf("  first issue: %s\n", s.first_issue);
+}
+
 static bool model_summary_print_cap_blocker(
         const char *field,
         uint32_t    value,
@@ -2794,6 +3009,8 @@ static void model_summary(const ds4_model *m) {
     uint32_t value_dim = 0;
     uint32_t key_dim_mla = 0;
     uint32_t value_dim_mla = 0;
+    uint32_t n_rot = 0;
+    uint32_t dense_ff = 0;
     uint64_t tensor_bytes = 0;
     uint64_t params = 0;
 
@@ -2823,6 +3040,8 @@ static void model_summary(const ds4_model *m) {
         model_get_prefixed_u32(m, model_prefix, "attention.value_length_mla", &value_dim_mla);
         model_get_prefixed_u32(m, model_prefix, "attention.q_lora_rank", &q_lora_rank);
         model_get_prefixed_u32(m, model_prefix, "attention.kv_lora_rank", &kv_lora_rank);
+        model_get_prefixed_u32(m, model_prefix, "rope.dimension_count", &n_rot);
+        model_get_prefixed_u32(m, model_prefix, "feed_forward_length", &dense_ff);
         model_get_prefixed_u32(m, model_prefix, "expert_shared_count", &n_shared_expert);
         model_get_prefixed_u32(m, model_prefix, "leading_dense_block_count", &n_leading_dense);
         model_get_prefixed_u32(m, model_prefix, "nextn_predict_layers", &n_nextn);
@@ -2866,6 +3085,7 @@ static void model_summary(const ds4_model *m) {
                n_expert, n_expert_used, n_expert_groups, n_group_used);
     }
     if (ff_exp) printf("expert feed-forward length: %u\n", ff_exp);
+    if (is_glm_dsa && dense_ff) printf("dense feed-forward length: %u\n", dense_ff);
     if (is_glm_dsa) {
         model_summary_glm_runtime_compatibility(layers,
                                                 n_embd,
@@ -2911,6 +3131,22 @@ static void model_summary(const ds4_model *m) {
 
     if (is_glm_dsa) {
         model_summary_glm_tensor_roles(m);
+        model_summary_glm_ds4_native_layout(m,
+                                            layers,
+                                            n_embd,
+                                            n_vocab,
+                                            n_head,
+                                            n_rot,
+                                            key_dim_mla,
+                                            value_dim,
+                                            value_dim_mla,
+                                            q_lora_rank,
+                                            kv_lora_rank,
+                                            indexer_heads,
+                                            indexer_head_dim,
+                                            n_expert,
+                                            dense_ff,
+                                            ff_exp);
         model_summary_glm_resident_kernels(m);
     }
     model_summary_routed_experts(m, n_expert);

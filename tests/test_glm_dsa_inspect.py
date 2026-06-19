@@ -10,6 +10,8 @@ GGUF_STRING = 8
 GGUF_UINT32 = 4
 GGUF_UINT64 = 10
 GGML_TYPE_F32 = 0
+GGML_TYPE_F16 = 1
+GGML_TYPE_Q8_0 = 8
 GGML_TYPE_Q2_K = 10
 
 
@@ -30,14 +32,11 @@ def kv_u64(key, value):
     return pack_string(key) + struct.pack("<I", GGUF_UINT64) + struct.pack("<Q", value)
 
 
-def tensor_desc(name, type_id=GGML_TYPE_F32):
-    return (
-        pack_string(name)
-        + struct.pack("<I", 1)
-        + struct.pack("<Q", 1)
-        + struct.pack("<I", type_id)
-        + struct.pack("<Q", 0)
-    )
+def tensor_desc(name, type_id=GGML_TYPE_F32, dims=(1,)):
+    raw = pack_string(name) + struct.pack("<I", len(dims))
+    for dim in dims:
+        raw += struct.pack("<Q", dim)
+    return raw + struct.pack("<I", type_id) + struct.pack("<Q", 0)
 
 
 def write_minimal_glm_dsa(path, tensor_names=()):
@@ -61,12 +60,14 @@ def write_minimal_glm_dsa(path, tensor_names=()):
         kv_u32("glm-dsa.attention.indexer.head_count", 32),
         kv_u32("glm-dsa.attention.indexer.key_length", 128),
         kv_u32("glm-dsa.attention.indexer.top_k", 2048),
+        kv_u32("glm-dsa.rope.dimension_count", 64),
         kv_u32("glm-dsa.expert_count", 256),
         kv_u32("glm-dsa.expert_used_count", 8),
         kv_u32("glm-dsa.expert_group_count", 1),
         kv_u32("glm-dsa.expert_group_used_count", 1),
         kv_u32("glm-dsa.expert_shared_count", 1),
         kv_u32("glm-dsa.expert_feed_forward_length", 2048),
+        kv_u32("glm-dsa.feed_forward_length", 12288),
         kv_u32("glm-dsa.leading_dense_block_count", 3),
         kv_u32("glm-dsa.nextn_predict_layers", 1),
     ]
@@ -77,10 +78,14 @@ def write_minimal_glm_dsa(path, tensor_names=()):
             f.write(entry)
         for desc in tensor_names:
             if isinstance(desc, tuple):
-                name, type_id = desc
+                if len(desc) == 2:
+                    name, type_id = desc
+                    dims = (1,)
+                else:
+                    name, type_id, dims = desc
             else:
-                name, type_id = desc, GGML_TYPE_F32
-            f.write(tensor_desc(name, type_id))
+                name, type_id, dims = desc, GGML_TYPE_F32, (1,)
+            f.write(tensor_desc(name, type_id, dims))
 
 
 def run(cmd, expected_code):
@@ -158,6 +163,50 @@ def main():
         require(coverage, "unsupported resident tensor types: 1 tensors")
         require(coverage, "embed_or_lm_head: q2_k 1 /")
         require(coverage, "current ds4 resident kernel support: incomplete")
+
+        layout_model = Path(tmp) / "glm-dsa-layout.gguf"
+        write_minimal_glm_dsa(
+            layout_model,
+            tensor_names=(
+                ("token_embd.weight", GGML_TYPE_F16, (6144, 154880)),
+                ("output_norm.weight", GGML_TYPE_F32, (6144,)),
+                ("output.weight", GGML_TYPE_Q8_0, (6144, 154880)),
+                ("blk.0.attn_norm.weight", GGML_TYPE_F32, (6144,)),
+                ("blk.0.attn_q_a.weight", GGML_TYPE_Q8_0, (6144, 2048)),
+                ("blk.0.attn_q_a_norm.weight", GGML_TYPE_F32, (2048,)),
+                ("blk.0.attn_q_b.weight", GGML_TYPE_Q8_0, (2048, 16384)),
+                ("blk.0.attn_kv_a_mqa.weight", GGML_TYPE_Q8_0, (6144, 576)),
+                ("blk.0.attn_kv_a_norm.weight", GGML_TYPE_F32, (512,)),
+                ("blk.0.attn_k_b.weight", GGML_TYPE_Q8_0, (192, 512, 64)),
+                ("blk.0.attn_v_b.weight", GGML_TYPE_Q8_0, (512, 256, 64)),
+                ("blk.0.attn_output.weight", GGML_TYPE_Q8_0, (16384, 6144)),
+                ("blk.0.indexer.attn_k.weight", GGML_TYPE_Q8_0, (6144, 128)),
+                ("blk.0.indexer.attn_q_b.weight", GGML_TYPE_Q8_0, (2048, 4096)),
+                ("blk.0.indexer.k_norm.bias", GGML_TYPE_F32, (128,)),
+                ("blk.0.indexer.k_norm.weight", GGML_TYPE_F32, (128,)),
+                ("blk.0.indexer.proj.weight", GGML_TYPE_Q8_0, (6144, 32)),
+                ("blk.0.ffn_norm.weight", GGML_TYPE_F32, (6144,)),
+                ("blk.0.ffn_gate.weight", GGML_TYPE_Q8_0, (6144, 12288)),
+                ("blk.0.ffn_up.weight", GGML_TYPE_Q8_0, (6144, 12288)),
+                ("blk.0.ffn_down.weight", GGML_TYPE_Q8_0, (12288, 6144)),
+                ("blk.3.ffn_norm.weight", GGML_TYPE_F32, (6144,)),
+                ("blk.3.ffn_gate_inp.weight", GGML_TYPE_F16, (6144, 256)),
+                ("blk.3.exp_probs_b.bias", GGML_TYPE_F32, (256,)),
+                ("blk.3.ffn_gate_exps.weight", GGML_TYPE_Q2_K, (6144, 2048, 256)),
+                ("blk.3.ffn_up_exps.weight", GGML_TYPE_Q2_K, (6144, 2048, 256)),
+                ("blk.3.ffn_down_exps.weight", GGML_TYPE_Q2_K, (2048, 6144, 256)),
+                ("blk.3.ffn_gate_shexp.weight", GGML_TYPE_Q8_0, (6144, 2048)),
+                ("blk.3.ffn_up_shexp.weight", GGML_TYPE_Q8_0, (6144, 2048)),
+                ("blk.3.ffn_down_shexp.weight", GGML_TYPE_Q8_0, (2048, 6144)),
+                ("blk.78.eh_proj.weight", GGML_TYPE_F16, (12288, 6144)),
+                ("blk.78.enorm.weight", GGML_TYPE_F32, (6144,)),
+                ("blk.78.hnorm.weight", GGML_TYPE_F32, (6144,)),
+                ("blk.78.shared_head.norm.weight", GGML_TYPE_F32, (6144,)),
+            ),
+        )
+        layout = run([str(ds4), "--inspect", "-m", str(layout_model)], 0)
+        require(layout, "glm-dsa ds4-native tensor layout:")
+        require(layout, "status: recognized tensors match ds4-native layout")
 
     print("GLM-DSA inspect/reject test: PASS")
 
