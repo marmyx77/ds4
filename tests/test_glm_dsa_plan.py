@@ -21,6 +21,35 @@ def require_equal(actual, expected):
         raise AssertionError(f"expected {expected!r}, got {actual!r}")
 
 
+def fake_shape(planner):
+    return planner.GLMShape(
+        hidden_size=256,
+        vocab_size=320,
+        num_hidden_layers=8,
+        nextn_layers=0,
+        attention_heads=2,
+        first_dense_layers=3,
+        intermediate_size=512,
+        moe_intermediate_size=64,
+        routed_experts=2,
+        active_experts=2,
+        shared_experts=1,
+        index_heads=2,
+        index_head_dim=16,
+        index_topk=32,
+        index_topk_freq=4,
+        index_skip_topk_offset=3,
+        max_position_embeddings=1024,
+        q_lora_rank=128,
+        kv_lora_rank=32,
+        qk_head_dim=96,
+        qk_nope_head_dim=64,
+        qk_rope_head_dim=32,
+        v_head_dim=32,
+        rope_theta=8000000,
+    )
+
+
 def main():
     planner = load_planner()
 
@@ -42,6 +71,22 @@ def main():
 
     tensors = (
         planner.HFTensorSize(
+            name="model.layers.3.mlp.experts.0.gate_proj.weight",
+            dtype="BF16",
+            shape=(64, 256),
+            elements=64 * 256,
+            bytes=64 * 256 * 2,
+            family="base_routed_expert",
+        ),
+        planner.HFTensorSize(
+            name="model.layers.3.mlp.experts.1.gate_proj.weight",
+            dtype="BF16",
+            shape=(64, 256),
+            elements=64 * 256,
+            bytes=64 * 256 * 2,
+            family="base_routed_expert",
+        ),
+        planner.HFTensorSize(
             name="model.layers.3.mlp.experts.42.gate_proj.weight",
             dtype="BF16",
             shape=(2048, 6144),
@@ -58,13 +103,56 @@ def main():
             family="base_attention",
         ),
     )
-    rows = planner.build_runtime_recipe(tensors, "ds4-native-64g")
-    require_equal(rows[0].gguf_name, "blk.3.ffn_gate_exps.weight")
-    require_equal(rows[0].gguf_expert, 42)
-    require_equal(rows[0].mapping_ok, True)
-    require_equal(rows[1].gguf_name, "UNMAPPED")
-    require_equal(rows[1].gguf_expert, None)
-    require_equal(rows[1].mapping_ok, False)
+    recipe_rows = planner.build_runtime_recipe(tensors, "ds4-native-64g")
+    expert_42 = next(row for row in recipe_rows if row.name.endswith(".42.gate_proj.weight"))
+    kv_b = next(row for row in recipe_rows if row.name.endswith("kv_b_proj.weight"))
+    require_equal(expert_42.gguf_name, "blk.3.ffn_gate_exps.weight")
+    require_equal(expert_42.gguf_expert, 42)
+    require_equal(expert_42.mapping_ok, True)
+    require_equal(kv_b.gguf_name, "UNMAPPED")
+    require_equal(kv_b.gguf_expert, None)
+    require_equal(kv_b.mapping_ok, False)
+
+    output_tensors = (
+        planner.HFTensorSize(
+            name="model.layers.3.mlp.experts.0.gate_proj.weight",
+            dtype="BF16",
+            shape=(64, 256),
+            elements=64 * 256,
+            bytes=64 * 256 * 2,
+            family="base_routed_expert",
+        ),
+        planner.HFTensorSize(
+            name="model.layers.3.mlp.experts.1.gate_proj.weight",
+            dtype="BF16",
+            shape=(64, 256),
+            elements=64 * 256,
+            bytes=64 * 256 * 2,
+            family="base_routed_expert",
+        ),
+        planner.HFTensorSize(
+            name="model.layers.3.self_attn.kv_b_proj.weight",
+            dtype="BF16",
+            shape=(192, 32),
+            elements=192 * 32,
+            bytes=192 * 32 * 2,
+            family="base_attention",
+        ),
+    )
+    output_rows = planner.build_runtime_gguf_plan(output_tensors, "ds4-native-64g", fake_shape(planner))
+    by_name = {row.name: row for row in output_rows}
+    require_equal(sorted(by_name), [
+        "blk.3.attn_k_b.weight",
+        "blk.3.attn_v_b.weight",
+        "blk.3.ffn_gate_exps.weight",
+    ])
+    require_equal(by_name["blk.3.ffn_gate_exps.weight"].transform, "merge_experts")
+    require_equal(by_name["blk.3.ffn_gate_exps.weight"].source_count, 2)
+    require_equal(by_name["blk.3.ffn_gate_exps.weight"].shape, (256, 64, 2))
+    require_equal(by_name["blk.3.attn_k_b.weight"].transform, "split_kv_b_k")
+    require_equal(by_name["blk.3.attn_k_b.weight"].shape, (64, 32, 2))
+    require_equal(by_name["blk.3.attn_v_b.weight"].transform, "split_kv_b_v")
+    require_equal(by_name["blk.3.attn_v_b.weight"].shape, (32, 32, 2))
 
     print("GLM-DSA planner test: PASS")
 

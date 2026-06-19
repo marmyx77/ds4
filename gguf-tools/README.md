@@ -167,7 +167,8 @@ python3 gguf-tools/glm_dsa_plan.py \
   --tensor-sizes \
   --expert-cache 23GiB \
   --runtime-recipe ds4-native-64g \
-  --dump-runtime-recipe /tmp/glm52-ds4-native-64g.tsv
+  --dump-runtime-recipe /tmp/glm52-ds4-native-64g.tsv \
+  --dump-runtime-gguf-plan /tmp/glm52-ds4-native-64g-gguf-plan.tsv
 ```
 
 This is still read-only.  It chooses ds4-native GGUF types for each HF tensor
@@ -175,10 +176,12 @@ family and reports whether the selected types match current ds4 kernel
 categories, current quantizer output targets, GGUF block alignment, and the
 HF-to-GGUF tensor-name mapping needed by a writer.  The TSV includes the source
 HF name, target GGUF name, optional routed expert id, mapping status, source
-shape, target type, and support flags.  The first `ds4-native-64g` recipe keeps
-resident 2D tensors in runtime-supported types (`q8_0`, `f16`, or `f32`) and
-uses `q2_k` for routed experts.  Its byte accounting uses the real GGUF block
-sizes, so `q2_k` is reported as 2.625 bpw rather than an idealized 2.0 bpw.
+shape, target type, and support flags.  The optional GGUF-plan TSV reports the
+post-transform output tensors after routed expert packing and `kv_b_proj`
+splitting.  The first `ds4-native-64g` recipe keeps resident 2D tensors in
+runtime-supported types (`q8_0`, `f16`, or `f32`) and uses `q2_k` for routed
+experts.  Its byte accounting uses the real GGUF block sizes, so `q2_k` is
+reported as 2.625 bpw rather than an idealized 2.0 bpw.
 
 On the current GLM-5.2 headers, the 23 GiB expert-cache run has no current
 type/kernel, quantizer-target, or block-alignment blockers.  It still reports 79
@@ -187,6 +190,12 @@ block.  Those tensors need an explicit split transform before a ds4-native GLM
 GGUF can be emitted because the HF checkpoint stores the K/V B projection as one
 matrix while the GGUF layout stores separate `attn_k_b.weight` and
 `attn_v_b.weight` tensors.
+
+After applying the planned transforms, the full GLM-5.2 header manifest becomes
+1524 GGUF output tensors: 1138 direct copies, 228 packed routed expert tensors,
+79 split K-B tensors, and 79 split V-B tensors.  That post-transform manifest has
+zero current ds4 type/kernel, quantizer-target, and block-alignment blockers for
+the `ds4-native-64g` recipe, with 244.13 GiB of target tensor bytes.
 
 Use `--dump-gguf-tensors` to write the parsed GGUF tensor directory as TSV:
 

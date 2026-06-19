@@ -282,6 +282,21 @@ class RuntimeRecipeTensor:
     mapping_ok: bool
 
 
+@dataclass(frozen=True)
+class RuntimeGGUFTensor:
+    name: str
+    family: str
+    source_count: int
+    transform: str
+    type_id: int
+    shape: tuple[int, ...]
+    elements: int
+    target_bytes: int
+    runtime_ok: bool
+    quantizer_ok: bool
+    block_ok: bool
+
+
 def die(msg: str) -> None:
     raise SystemExit(f"error: {msg}")
 
@@ -928,6 +943,155 @@ def build_runtime_recipe(
     return tuple(rows)
 
 
+def gguf_shape_from_hf(shape: tuple[int, ...]) -> tuple[int, ...]:
+    return tuple(reversed(shape))
+
+
+def gguf_tensor_block_ok(shape: tuple[int, ...], type_id: int) -> bool:
+    info = GGUF_TENSOR_TYPES.get(type_id)
+    if not info:
+        return False
+    _, block_elems, _ = info
+    if block_elems <= 1 or not shape:
+        return True
+    return shape[0] % block_elems == 0
+
+
+def gguf_tensor_runtime_ok(name: str, family: str, type_id: int) -> bool:
+    if family.endswith("routed_expert"):
+        part = gguf_routed_part(name)
+        return part is not None and ds4_streams_routed_part(type_id, part)
+    return type_id in DS4_RESIDENT_RUNTIME_TYPES
+
+
+def runtime_gguf_tensor(
+    name: str,
+    family: str,
+    source_count: int,
+    transform: str,
+    type_id: int,
+    shape: tuple[int, ...],
+) -> RuntimeGGUFTensor:
+    elements = math.prod(shape)
+    return RuntimeGGUFTensor(
+        name=name,
+        family=family,
+        source_count=source_count,
+        transform=transform,
+        type_id=type_id,
+        shape=shape,
+        elements=elements,
+        target_bytes=tensor_nbytes(type_id, elements),
+        runtime_ok=gguf_tensor_runtime_ok(name, family, type_id),
+        quantizer_ok=type_id in DS4_QUANTIZER_OUTPUT_TYPES,
+        block_ok=gguf_tensor_block_ok(shape, type_id),
+    )
+
+
+def build_runtime_gguf_plan(
+    tensors: tuple[HFTensorSize, ...],
+    recipe: str,
+    shape: GLMShape,
+) -> tuple[RuntimeGGUFTensor, ...]:
+    by_name = {tensor.name: tensor for tensor in tensors}
+    consumed: set[str] = set()
+    rows: list[RuntimeGGUFTensor] = []
+    expert_suffix = {
+        "gate_proj": "ffn_gate_exps.weight",
+        "up_proj": "ffn_up_exps.weight",
+        "down_proj": "ffn_down_exps.weight",
+    }
+
+    for tensor in sorted(tensors, key=lambda t: t.name):
+        if tensor.name in consumed:
+            continue
+
+        expert = HF_EXPERT_TENSOR_RE.match(tensor.name)
+        if expert:
+            layer = int(expert.group(1))
+            part = expert.group(3)
+            source_names = [
+                f"model.layers.{layer}.mlp.experts.{expert_id}.{part}.weight"
+                for expert_id in range(shape.routed_experts)
+            ]
+            sources = [by_name.get(name) for name in source_names]
+            if any(source is None for source in sources):
+                die(f"incomplete routed expert group for layer {layer} {part}")
+            assert all(source is not None for source in sources)
+            source0 = sources[0]
+            assert source0 is not None
+            for source in sources[1:]:
+                assert source is not None
+                if source.shape != source0.shape:
+                    die(f"routed expert shape mismatch for layer {layer} {part}")
+            type_id = recipe_type_for_hf_tensor(source0, recipe)
+            gguf_name = f"blk.{layer}.{expert_suffix[part]}"
+            rows.append(
+                runtime_gguf_tensor(
+                    name=gguf_name,
+                    family=source0.family,
+                    source_count=len(source_names),
+                    transform="merge_experts",
+                    type_id=type_id,
+                    shape=gguf_shape_from_hf(source0.shape) + (shape.routed_experts,),
+                )
+            )
+            consumed.update(source_names)
+            continue
+
+        if tensor.name.endswith(".self_attn.kv_b_proj.weight"):
+            expected_rows = shape.attention_heads * (shape.qk_nope_head_dim + shape.v_head_dim)
+            expected_cols = shape.kv_lora_rank
+            if tensor.shape != (expected_rows, expected_cols):
+                die(f"unexpected kv_b_proj shape for {tensor.name}")
+            layer = layer_id_from_hf_name(tensor.name)
+            if layer is None:
+                die(f"kv_b_proj tensor has no layer id: {tensor.name}")
+            type_id = recipe_type_for_hf_tensor(tensor, recipe)
+            rows.append(
+                runtime_gguf_tensor(
+                    name=f"blk.{layer}.attn_k_b.weight",
+                    family=tensor.family,
+                    source_count=1,
+                    transform="split_kv_b_k",
+                    type_id=type_id,
+                    shape=(shape.qk_nope_head_dim, shape.kv_lora_rank, shape.attention_heads),
+                )
+            )
+            rows.append(
+                runtime_gguf_tensor(
+                    name=f"blk.{layer}.attn_v_b.weight",
+                    family=tensor.family,
+                    source_count=1,
+                    transform="split_kv_b_v",
+                    type_id=type_id,
+                    shape=(shape.kv_lora_rank, shape.v_head_dim, shape.attention_heads),
+                )
+            )
+            consumed.add(tensor.name)
+            continue
+
+        gguf_name, _ = gguf_name_for_hf_tensor(tensor.name)
+        if gguf_name == "UNMAPPED":
+            die(f"cannot map HF tensor to GGUF tensor: {tensor.name}")
+        type_id = recipe_type_for_hf_tensor(tensor, recipe)
+        rows.append(
+            runtime_gguf_tensor(
+                name=gguf_name,
+                family=tensor.family,
+                source_count=1,
+                transform="copy",
+                type_id=type_id,
+                shape=gguf_shape_from_hf(tensor.shape),
+            )
+        )
+        consumed.add(tensor.name)
+
+    if len(consumed) != len(tensors):
+        die("runtime GGUF plan did not account for every HF tensor")
+    return tuple(sorted(rows, key=lambda row: row.name))
+
+
 def gguf_routed_expert_count(gguf: GGUFMetadata, shape: GLMShape) -> int:
     value = gguf.values.get("glm-dsa.expert_count")
     if value is None:
@@ -1218,6 +1382,30 @@ def write_runtime_recipe_tsv(path: Path, rows: tuple[RuntimeRecipeTensor, ...]) 
             )
 
 
+def write_runtime_gguf_plan_tsv(path: Path, rows: tuple[RuntimeGGUFTensor, ...]) -> None:
+    with path.open("w") as fp:
+        fp.write(
+            "name\tfamily\tsource_count\ttransform\tshape\telements\t"
+            "target_type\ttarget_bpw\ttarget_bytes\truntime_ok\tquantizer_ok\tblock_ok\n"
+        )
+        for row in rows:
+            shape = "x".join(str(x) for x in row.shape)
+            fp.write(
+                f"{row.name}\t"
+                f"{row.family}\t"
+                f"{row.source_count}\t"
+                f"{row.transform}\t"
+                f"{shape}\t"
+                f"{row.elements}\t"
+                f"{tensor_type_name(row.type_id)}\t"
+                f"{tensor_type_bpw(row.type_id):.4f}\t"
+                f"{row.target_bytes}\t"
+                f"{int(row.runtime_ok)}\t"
+                f"{int(row.quantizer_ok)}\t"
+                f"{int(row.block_ok)}\n"
+            )
+
+
 def emit_runtime_recipe(
     tensors: tuple[HFTensorSize, ...] | None,
     args: argparse.Namespace,
@@ -1233,6 +1421,9 @@ def emit_runtime_recipe(
     rows = build_runtime_recipe(tensors, args.runtime_recipe)
     if args.dump_runtime_recipe:
         write_runtime_recipe_tsv(args.dump_runtime_recipe, rows)
+    gguf_rows = build_runtime_gguf_plan(tensors, args.runtime_recipe, shape)
+    if args.dump_runtime_gguf_plan:
+        write_runtime_gguf_plan_tsv(args.dump_runtime_gguf_plan, gguf_rows)
 
     by_family_type: dict[tuple[str, int], HFFamilySize] = {}
     source_bytes = 0
@@ -1305,7 +1496,36 @@ def emit_runtime_recipe(
         print("recipe type support: compatible with current ds4 quantizer targets and known kernel type categories")
     elif mapping_bad:
         print("note: unmapped HF tensors require explicit transforms before this recipe can be emitted as GGUF")
+    emit_runtime_gguf_plan(gguf_rows, len(tensors))
     print("note: this is a PTQ tensor-type recipe only; GLM binding, graph, top-8 routing, and validation are separate runtime work")
+
+
+def emit_runtime_gguf_plan(rows: tuple[RuntimeGGUFTensor, ...], hf_tensor_count: int) -> None:
+    transform_counts: dict[str, int] = {}
+    output_bytes = 0
+    source_refs = 0
+    runtime_bad = 0
+    quantizer_bad = 0
+    block_bad = 0
+    for row in rows:
+        transform_counts[row.transform] = transform_counts.get(row.transform, 0) + 1
+        output_bytes += row.target_bytes
+        source_refs += row.source_count
+        runtime_bad += 0 if row.runtime_ok else 1
+        quantizer_bad += 0 if row.quantizer_ok else 1
+        block_bad += 0 if row.block_ok else 1
+
+    print("\nGLM PTQ GGUF output plan")
+    print(f"source HF tensors consumed before transforms: {hf_tensor_count}")
+    print(f"source references in output rows: {source_refs}")
+    print(f"target GGUF tensors: {len(rows)}")
+    print(f"target tensor bytes: {fmt_bytes(output_bytes)}")
+    print("transforms:")
+    for transform in sorted(transform_counts):
+        print(f"  {transform:14s} {transform_counts[transform]}")
+    print(f"output ds4 kernel type blockers: {runtime_bad}")
+    print(f"output quantizer target blockers: {quantizer_bad}")
+    print(f"output quant block alignment blockers: {block_bad}")
 
 
 def emit_hf_tensor_size_inventory(
@@ -1678,6 +1898,7 @@ def main() -> int:
     parser.add_argument("--family-bpw", action="append", default=[], help="override one tensor family as family=bpw; repeatable")
     parser.add_argument("--runtime-recipe", default="none", choices=sorted(RUNTIME_RECIPES), help="print a concrete ds4 runtime-oriented PTQ type recipe")
     parser.add_argument("--dump-runtime-recipe", type=Path, help="write the concrete PTQ type recipe as per-tensor TSV")
+    parser.add_argument("--dump-runtime-gguf-plan", type=Path, help="write the concrete PTQ recipe as post-transform GGUF tensor TSV")
     parser.add_argument("--matrix", action="store_true", help="print a context/non-routed-bpw budget matrix")
     parser.add_argument("--matrix-contexts", default="8192,16384,32768,65536", help="comma-separated contexts for --matrix")
     parser.add_argument("--matrix-non-routed-bpw", default="4,5,6,8", help="comma-separated non-routed bpw values for --matrix")
@@ -1687,10 +1908,10 @@ def main() -> int:
     index = load_json(args.index) if args.index else None
     if args.tensor_sizes and not args.index:
         die("--tensor-sizes requires --index")
-    if (args.runtime_recipe != "none" or args.dump_runtime_recipe) and not args.tensor_sizes:
-        die("--runtime-recipe and --dump-runtime-recipe require --tensor-sizes")
-    if args.dump_runtime_recipe and args.runtime_recipe == "none":
-        die("--dump-runtime-recipe requires --runtime-recipe")
+    if (args.runtime_recipe != "none" or args.dump_runtime_recipe or args.dump_runtime_gguf_plan) and not args.tensor_sizes:
+        die("--runtime-recipe, --dump-runtime-recipe, and --dump-runtime-gguf-plan require --tensor-sizes")
+    if (args.dump_runtime_recipe or args.dump_runtime_gguf_plan) and args.runtime_recipe == "none":
+        die("--dump-runtime-recipe and --dump-runtime-gguf-plan require --runtime-recipe")
     if args.dump_gguf_tensors and not args.gguf_meta:
         die("--dump-gguf-tensors requires --gguf-meta")
     if (args.quant_policy != "none" or args.family_bpw) and not args.tensor_sizes:
