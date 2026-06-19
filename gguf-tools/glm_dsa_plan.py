@@ -16,6 +16,7 @@ import re
 import struct
 import sys
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,6 +86,9 @@ GGUF_TENSOR_TYPES = {
 }
 
 HF_LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.")
+
+FETCH_RETRIES = 8
+FETCH_TIMEOUT = 30
 
 
 @dataclass(frozen=True)
@@ -174,6 +178,21 @@ class HFTensorInventory:
     mtp_routed_layers: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class HFTensorSize:
+    dtype: str
+    elements: int
+    bytes: int
+    family: str
+
+
+@dataclass
+class HFFamilySize:
+    tensors: int = 0
+    elements: int = 0
+    bytes: int = 0
+
+
 def die(msg: str) -> None:
     raise SystemExit(f"error: {msg}")
 
@@ -247,21 +266,92 @@ def read_text(path_or_url: str) -> str:
             headers={"User-Agent": "ds4-glm-dsa-plan/1"},
         )
         last_error: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(FETCH_RETRIES):
             try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
+                with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
                     return resp.read().decode("utf-8")
             except Exception as exc:
                 last_error = exc
-                if attempt == 2:
+                if attempt == FETCH_RETRIES - 1:
                     break
-                time.sleep(0.5 * (attempt + 1))
+                time.sleep(min(10.0, 0.5 * (attempt + 1)))
         die(f"failed to fetch {path_or_url}: {last_error}")
     return Path(path_or_url).read_text()
 
 
 def load_json(path_or_url: str) -> dict[str, Any]:
     return json.loads(read_text(path_or_url))
+
+
+def read_byte_range(path_or_url: str, start: int, n_bytes: int) -> bytes:
+    if n_bytes <= 0:
+        return b""
+    if is_url(path_or_url):
+        req = urllib.request.Request(
+            path_or_url,
+            headers={
+                "Range": f"bytes={start}-{start + n_bytes - 1}",
+                "User-Agent": "ds4-glm-dsa-plan/1",
+            },
+        )
+        last_error: Exception | None = None
+        for attempt in range(FETCH_RETRIES):
+            try:
+                with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
+                    if getattr(resp, "status", None) != 206:
+                        die(f"server did not honor Range while fetching {path_or_url}")
+                    data = resp.read()
+                    if len(data) != n_bytes:
+                        die(f"short ranged read from {path_or_url}")
+                    return data
+            except Exception as exc:
+                last_error = exc
+                if attempt == FETCH_RETRIES - 1:
+                    break
+                time.sleep(min(10.0, 0.5 * (attempt + 1)))
+        die(f"failed to fetch byte range from {path_or_url}: {last_error}")
+
+    with Path(path_or_url).open("rb") as src:
+        src.seek(start)
+        return read_exact(src, n_bytes)
+
+
+def shard_ref_from_index_ref(index_ref: str, shard: str) -> str:
+    if is_url(index_ref):
+        base = index_ref.rsplit("/", 1)[0]
+        base = base.replace("/raw/", "/resolve/", 1)
+        return f"{base}/{urllib.parse.quote(shard)}"
+    return str(Path(index_ref).parent / shard)
+
+
+def safetensors_dtype_size(dtype: str) -> int:
+    sizes = {
+        "BOOL": 1,
+        "U8": 1,
+        "I8": 1,
+        "F8_E4M3": 1,
+        "F8_E5M2": 1,
+        "I16": 2,
+        "U16": 2,
+        "F16": 2,
+        "BF16": 2,
+        "I32": 4,
+        "U32": 4,
+        "F32": 4,
+        "I64": 8,
+        "U64": 8,
+        "F64": 8,
+    }
+    if dtype not in sizes:
+        die(f"unsupported safetensors dtype {dtype}")
+    return sizes[dtype]
+
+
+def read_safetensors_header(path_or_url: str) -> dict[str, Any]:
+    header_len = struct.unpack("<Q", read_byte_range(path_or_url, 0, 8))[0]
+    if header_len > 512 * 1024 * 1024:
+        die(f"safetensors header is unexpectedly large in {path_or_url}")
+    return json.loads(read_byte_range(path_or_url, 8, header_len).decode("utf-8"))
 
 
 def read_exact(src: BinaryIO, n_bytes: int) -> bytes:
@@ -562,6 +652,53 @@ def hf_tensor_inventory(index: dict[str, Any] | None, shape: GLMShape) -> HFTens
     )
 
 
+def load_hf_tensor_sizes(
+    index_ref: str,
+    index: dict[str, Any],
+    shape: GLMShape,
+) -> tuple[HFTensorSize, ...]:
+    weight_map = index.get("weight_map", {})
+    if not isinstance(weight_map, dict) or not weight_map:
+        die("safetensors index has no weight_map")
+
+    by_shard: dict[str, list[str]] = {}
+    for name, shard in weight_map.items():
+        by_shard.setdefault(str(shard), []).append(str(name))
+
+    out: list[HFTensorSize] = []
+    loaded = 0
+    n_shards = len(by_shard)
+    for shard in sorted(by_shard):
+        loaded += 1
+        if loaded == 1 or loaded == n_shards or loaded % 25 == 0:
+            print(
+                f"reading safetensors headers: {loaded}/{n_shards}",
+                file=sys.stderr,
+            )
+        ref = shard_ref_from_index_ref(index_ref, shard)
+        header = read_safetensors_header(ref)
+        for name in by_shard[shard]:
+            meta = header.get(name)
+            if not isinstance(meta, dict):
+                die(f"tensor {name} is missing from safetensors header {shard}")
+            dtype = str(meta.get("dtype", ""))
+            raw_shape = meta.get("shape")
+            if not isinstance(raw_shape, list):
+                die(f"tensor {name} has no shape in safetensors header {shard}")
+            tensor_shape = tuple(int(x) for x in raw_shape)
+            elements = math.prod(tensor_shape)
+            out.append(
+                HFTensorSize(
+                    dtype=dtype,
+                    elements=elements,
+                    bytes=elements * safetensors_dtype_size(dtype),
+                    family=classify_hf_tensor(name, shape),
+                )
+            )
+
+    return tuple(out)
+
+
 def compatibility_warnings(shape: GLMShape, gguf: GGUFMetadata | None) -> list[str]:
     warnings: list[str] = []
     if shape.block_count_with_mtp > 61:
@@ -644,6 +781,62 @@ def emit_hf_tensor_inventory(index: dict[str, Any] | None, shape: GLMShape) -> N
         print(f"  {family:22s} {inv.family_counts[family]}")
 
 
+def configured_family_bpw(family: str, args: argparse.Namespace) -> float:
+    if "routed_expert" in family:
+        return float(args.routed_bpw)
+    if "router" in family or "norm" in family:
+        return 16.0
+    return float(args.non_routed_bpw)
+
+
+def emit_hf_tensor_size_inventory(
+    tensors: tuple[HFTensorSize, ...] | None,
+    params: ParamPlan,
+    args: argparse.Namespace,
+) -> None:
+    if not tensors:
+        return
+
+    family_sizes: dict[str, HFFamilySize] = {}
+    dtype_counts: dict[str, int] = {}
+    total_elements = 0
+    total_bytes = 0
+    for tensor in tensors:
+        family = family_sizes.setdefault(tensor.family, HFFamilySize())
+        family.tensors += 1
+        family.elements += tensor.elements
+        family.bytes += tensor.bytes
+        dtype_counts[tensor.dtype] = dtype_counts.get(tensor.dtype, 0) + 1
+        total_elements += tensor.elements
+        total_bytes += tensor.bytes
+
+    print("\nHF tensor size inventory")
+    print(f"headers loaded tensors: {len(tensors)}")
+    print(f"header elements: {fmt_params(total_elements)}, bytes: {fmt_bytes(total_bytes)}")
+    if params.total_params_from_index is not None and total_elements != params.total_params_from_index:
+        delta = total_elements - params.total_params_from_index
+        print(
+            "note: header element total differs from total_size/2 by "
+            f"{delta}; non-BF16 tensors make total_size/2 a BF16-equivalent count"
+        )
+    print("dtypes:")
+    for dtype in sorted(dtype_counts):
+        print(f"  {dtype:8s} {dtype_counts[dtype]}")
+
+    print("\nQuant family manifest")
+    print("family\ttensors\tparams\tsource_bytes\tconfigured_bpw\tconfigured_size")
+    for family, size in sorted(
+        family_sizes.items(),
+        key=lambda item: (-item[1].elements, item[0]),
+    ):
+        bpw = configured_family_bpw(family, args)
+        configured_bytes = size.elements * bpw / 8.0
+        print(
+            f"{family}\t{size.tensors}\t{fmt_params(size.elements)}\t"
+            f"{fmt_bytes(size.bytes)}\t{bpw:.2f}\t{fmt_bytes(configured_bytes)}"
+        )
+
+
 def emit_gguf_tensor_inventory(gguf: GGUFMetadata | None) -> None:
     if not gguf:
         return
@@ -673,6 +866,7 @@ def emit_report(
     params: ParamPlan,
     args: argparse.Namespace,
     index: dict[str, Any] | None,
+    tensor_sizes: tuple[HFTensorSize, ...] | None,
     gguf: GGUFMetadata | None,
 ) -> None:
     ram = parse_bytes(args.ram)
@@ -738,6 +932,7 @@ def emit_report(
     print(f"embed + lm_head:            {fmt_params(params.embed_params + params.lm_head_params)}")
 
     emit_hf_tensor_inventory(index, shape)
+    emit_hf_tensor_size_inventory(tensor_sizes, params, args)
     emit_gguf_tensor_inventory(gguf)
 
     print("\nQuantized model size estimates")
@@ -821,6 +1016,7 @@ def main() -> int:
     parser.add_argument("--kv-bpw", default=16.0, type=float, help="KV cache bits per stored value")
     parser.add_argument("--routed-bpw", default=2.0, type=float, help="routed expert bits per weight for cache-entry math")
     parser.add_argument("--non-routed-bpw", default=16.0, type=float, help="assumed resident non-routed bits per weight")
+    parser.add_argument("--tensor-sizes", action="store_true", help="read safetensors shard headers and print exact family sizes")
     parser.add_argument("--matrix", action="store_true", help="print a context/non-routed-bpw budget matrix")
     parser.add_argument("--matrix-contexts", default="8192,16384,32768,65536", help="comma-separated contexts for --matrix")
     parser.add_argument("--matrix-non-routed-bpw", default="4,5,6,8", help="comma-separated non-routed bpw values for --matrix")
@@ -828,10 +1024,13 @@ def main() -> int:
 
     cfg = load_json(args.config)
     index = load_json(args.index) if args.index else None
+    if args.tensor_sizes and not args.index:
+        die("--tensor-sizes requires --index")
     gguf = parse_gguf_metadata(args.gguf_meta) if args.gguf_meta else None
     shape = shape_from_config(cfg)
     params = plan_params(shape, index)
-    emit_report(shape, params, args, index, gguf)
+    tensor_sizes = load_hf_tensor_sizes(args.index, index, shape) if args.tensor_sizes else None
+    emit_report(shape, params, args, index, tensor_sizes, gguf)
     return 0
 
 

@@ -104,6 +104,23 @@ roughly 25.7 GiB for routed experts at the default reserves, enough for about
 on route locality and profile-guided hot expert seeding, not just on having an
 SSD-backed cache.
 
+Use `--tensor-sizes` when an exact family-size manifest is needed:
+
+```sh
+python3 gguf-tools/glm_dsa_plan.py \
+  --config https://huggingface.co/zai-org/GLM-5.2/raw/main/config.json \
+  --index https://huggingface.co/zai-org/GLM-5.2/raw/main/model.safetensors.index.json \
+  --tensor-sizes \
+  --non-routed-bpw 8 \
+  --routed-bpw 2
+```
+
+This mode reads safetensors headers only.  For remote Hugging Face URLs it uses
+HTTP byte ranges and aborts if the server does not honor ranged reads, so it
+does not download tensor payloads.  It is slower than the default planner
+because GLM-5.2 is split across many shards, but it prints exact source bytes
+and a configured-size estimate for each classified tensor family.
+
 ## Generate An Imatrix
 
 First regenerate or inspect the calibration dataset:
