@@ -109,7 +109,9 @@ the inspected model, such as layer count, vocabulary size, MLA dimensions,
 selected routed experts, and indexer top-k.
 
 Normal inference still uses the DeepSeek-specific validation and tensor binding
-paths.  Inspecting a GLM-DSA shard does not make it executable by ds4.
+paths.  Inspecting a GLM-DSA shard does not make it executable by ds4; running a
+`glm-dsa` GGUF without `--inspect` fails early with the same unsupported-runtime
+direction instead of falling through to DeepSeek tensor binding.
 
 Use `--matrix` to print a context/non-routed-bpw table.  This estimates the
 maximum routed expert cache left after OS, runtime, KV, and non-routed resident

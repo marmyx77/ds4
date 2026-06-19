@@ -4440,6 +4440,22 @@ static void config_validate_fixed_shape(uint32_t n_layer) {
     config_expect_u32("block_count",                  n_layer,                 DS4_N_LAYER);
 }
 
+static void config_reject_inspect_only_architecture(const ds4_model *m) {
+    ds4_str arch = {0};
+    if (!model_get_string(m, "general.architecture", &arch)) return;
+    if (!ds4_streq(arch, "glm-dsa")) return;
+
+    fprintf(stderr,
+            "ds4: GLM-DSA GGUFs are currently supported only by --inspect\n");
+    fprintf(stderr,
+            "ds4: normal inference still needs GLM-DSA tensor binding, "
+            "attention/indexer graph, and top-8 routed execution\n");
+    fprintf(stderr,
+            "ds4: run `ds4 --inspect -m MODEL` to print the metadata and "
+            "runtime blocker report\n");
+    exit(1);
+}
+
 /* Validate metadata values that affect semantics: attention shape, HC count,
  * expert routing, RoPE scaling, compression ratios, and SwiGLU clamp. */
 static void config_validate_model(const ds4_model *m) {
@@ -26348,6 +26364,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     const bool graph_backend = ds4_backend_uses_graph(opt->backend);
     if (graph_backend) ds4_linux_graph_backend_set_oom_score(opt->backend);
     model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only, opt->inspect_only);
+    if (!opt->inspect_only) config_reject_inspect_only_architecture(&e->model);
     if (opt->warm_weights) model_warm_weights(&e->model);
     if (opt->inspect_only) {
         *out = e;
