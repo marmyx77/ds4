@@ -155,16 +155,19 @@ This is enough to audit routed-expert slicing without loading tensor payloads.
 
 The public Unsloth GLM-5.2 split GGUFs are useful for this audit, but they are
 not automatically ds4-runtime-ready.  Current ds4 routed-expert streaming kernels
-handle `iq2_xxs`, `q2_k`, and `q4_k`; inspected public 2-bit GLM shards also use
-types such as `iq3_xxs`, `iq2_s`, `iq2_xs`, and `iq4_xs`.  Treat those files as
-staging inputs until either the missing quant kernels exist or a ds4-compatible
-quant is generated.
+handle the routed role combinations needed by the existing DS4 recipes plus
+`q3_k` down projections.  Inspected public 2-bit GLM shards also use types such
+as `iq3_xxs`, `iq2_s`, `iq2_xs`, and `iq4_xs`.  Treat those files as staging
+inputs until either the missing quant kernels exist or a ds4-compatible quant is
+generated.
 
 A pruned public candidate such as
 `pipenetwork/GLM-5.2-REAP50-Q2_K-GGUF` can also be inspected from a ranged
 header slice.  Its first shard uses routed `q2_k` tensors, which ds4 can stream,
-and routed `q3_k` down-projection tensors, which ds4 does not currently stream.
-This makes it a useful adaptation target, but not a plug-and-play runtime input.
+and routed `q3_k` down-projection tensors, which now have generic ds4 CPU and
+Metal routed kernels.  This makes it a useful adaptation target, but not a
+plug-and-play runtime input: the GLM-DSA shape, top-8 routing, metadata binding,
+and non-routed residency work are still separate from routed quant support.
 
 ## Generate An Imatrix
 

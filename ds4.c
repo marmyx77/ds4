@@ -337,6 +337,7 @@ static int g_ds4_lock_fd = -1;
  * These layouts and IQ2 tables match the GGUF quantized tensor format,
  * reduced to only the formats ds4.c currently reads:
  *   - Q2_K routed down experts
+ *   - Q3_K routed down experts
  *   - Q4_K routed experts in the high-memory variant
  *   - IQ2_XXS routed gate/up experts
  *   - Q8_K temporary activation blocks for dot products
@@ -349,6 +350,13 @@ typedef struct {
     uint16_t d;
     uint16_t dmin;
 } block_q2_K;
+
+typedef struct {
+    uint8_t  hmask[QK_K / 8];
+    uint8_t  qs[QK_K / 4];
+    uint8_t  scales[12];
+    uint16_t d;
+} block_q3_K;
 
 typedef struct {
     uint16_t d;
@@ -370,6 +378,7 @@ typedef struct {
 
 #define DS4_STATIC_ASSERT(name, cond) typedef char name[(cond) ? 1 : -1]
 DS4_STATIC_ASSERT(ds4_block_q2_k_size, sizeof(block_q2_K) == 84);
+DS4_STATIC_ASSERT(ds4_block_q3_k_size, sizeof(block_q3_K) == 110);
 DS4_STATIC_ASSERT(ds4_block_q4_k_size, sizeof(block_q4_K) == 144);
 DS4_STATIC_ASSERT(ds4_block_q8_k_size, sizeof(block_q8_K) == 292);
 DS4_STATIC_ASSERT(ds4_block_iq2_xxs_size, sizeof(block_iq2_xxs) == 66);
@@ -1591,6 +1600,7 @@ enum {
     DS4_TENSOR_F16      = 1,
     DS4_TENSOR_Q8_0     = 8,
     DS4_TENSOR_Q2_K     = 10,
+    DS4_TENSOR_Q3_K     = 11,
     DS4_TENSOR_Q4_K     = 12,
     DS4_TENSOR_IQ2_XXS  = 16,
     DS4_TENSOR_I32      = 26,
@@ -1703,9 +1713,15 @@ static const char *tensor_type_name(uint32_t type) {
     return info ? info->name : "unknown";
 }
 
-static bool tensor_type_has_routed_streaming_kernel(uint32_t type) {
+static bool tensor_type_has_routed_gate_up_kernel(uint32_t type) {
     return type == DS4_TENSOR_IQ2_XXS ||
            type == DS4_TENSOR_Q2_K ||
+           type == DS4_TENSOR_Q4_K;
+}
+
+static bool tensor_type_has_routed_down_kernel(uint32_t type) {
+    return type == DS4_TENSOR_Q2_K ||
+           type == DS4_TENSOR_Q3_K ||
            type == DS4_TENSOR_Q4_K;
 }
 
@@ -2100,6 +2116,37 @@ static const char *inspect_routed_part_name(ds4_inspect_routed_part part) {
     }
 }
 
+static bool inspect_routed_part_has_streaming_kernel(
+        uint32_t                 type,
+        ds4_inspect_routed_part part) {
+    switch (part) {
+    case DS4_INSPECT_ROUTED_GATE:
+    case DS4_INSPECT_ROUTED_UP:
+        return tensor_type_has_routed_gate_up_kernel(type);
+    case DS4_INSPECT_ROUTED_DOWN:
+        return tensor_type_has_routed_down_kernel(type);
+    default:
+        return false;
+    }
+}
+
+static bool inspect_routed_type_roles_have_streaming_kernels(
+        uint32_t       type,
+        const uint64_t counts[DS4_INSPECT_ROUTED_PARTS]) {
+    for (uint32_t part = DS4_INSPECT_ROUTED_GATE;
+         part < DS4_INSPECT_ROUTED_PARTS;
+         part++)
+    {
+        if (counts[part] != 0 &&
+            !inspect_routed_part_has_streaming_kernel(
+                type, (ds4_inspect_routed_part)part))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void inspect_print_routed_type_roles(
         const uint64_t counts[DS4_INSPECT_ROUTED_PARTS],
         const uint64_t bytes[DS4_INSPECT_ROUTED_PARTS]) {
@@ -2165,7 +2212,7 @@ static void model_summary_routed_experts(const ds4_model *m,
     uint64_t routed_bytes = 0;
     uint32_t max_seen_layer = 0;
     uint32_t layer_overflow = 0;
-    uint32_t unsupported_types = 0;
+    uint32_t unsupported_roles = 0;
     uint32_t bad_expert_dim = 0;
     uint32_t size_class_overflow = 0;
 
@@ -2181,10 +2228,8 @@ static void model_summary_routed_experts(const ds4_model *m,
         routed_tensors++;
         routed_bytes += t->bytes;
         if (t->type < n_types) {
-            if (type_counts[t->type] == 0 &&
-                !tensor_type_has_routed_streaming_kernel(t->type)) {
-                unsupported_types++;
-            }
+            if (!inspect_routed_part_has_streaming_kernel(t->type, part))
+                unsupported_roles++;
             type_counts[t->type]++;
             type_bytes[t->type] += t->bytes;
             type_part_counts[t->type][part]++;
@@ -2212,11 +2257,14 @@ static void model_summary_routed_experts(const ds4_model *m,
     printf("  quant types:\n");
     for (uint32_t type = 0; type < n_types; type++) {
         if (type_counts[type] == 0) continue;
+        const bool supported =
+            inspect_routed_type_roles_have_streaming_kernels(
+                type, type_part_counts[type]);
         printf("    %-8s %5" PRIu64 " tensors, ",
                tensor_type_name(type), type_counts[type]);
         print_size(type_bytes[type]);
         printf(", %s\n",
-               tensor_type_has_routed_streaming_kernel(type) ?
+               supported ?
                "ds4-stream-ok" : "unsupported-by-ds4-stream");
         inspect_print_routed_type_roles(type_part_counts[type],
                                         type_part_bytes[type]);
@@ -2284,10 +2332,10 @@ static void model_summary_routed_experts(const ds4_model *m,
     if (size_class_overflow) {
         printf("  additional per-expert size classes omitted: %u\n", size_class_overflow);
     }
-    if (unsupported_types) {
+    if (unsupported_roles) {
         printf("  current ds4 routed streaming support: incomplete\n");
     } else {
-        printf("  current ds4 routed streaming support: all routed quant types have kernels\n");
+        printf("  current ds4 routed streaming support: all routed tensor roles have kernels\n");
     }
 }
 
@@ -2692,8 +2740,8 @@ static void model_warm_weights(const ds4_model *m) {
  *
  * These functions are the CPU reference math used by the C backend and by
  * Metal diagnostics.  They implement only the tensor formats present in the
- * DeepSeek V4 Flash GGUF: F16, F32, Q8_0, Q2_K, IQ2_XXS, and Q8_K activation
- * blocks used for expert dot products.
+ * supported GGUF expert paths: F16, F32, Q8_0, Q2_K, Q3_K, Q4_K, IQ2_XXS,
+ * and Q8_K activation blocks used for expert dot products.
  */
 
 static inline float f16_to_f32(uint16_t h) {
@@ -3070,6 +3118,62 @@ static void ds4_vec_dot_q2_K_q8_K(int n, float *s, const block_q2_K *x, const bl
     }
     *s = sumf;
 #endif
+}
+
+static inline void q3_k_get_scales(const uint8_t *q, uint8_t *scales) {
+    for (int i = 0; i < 4; i++) {
+        scales[i +  0] = (uint8_t)((q[i + 0] & 0x0f) | ((q[i + 8] & 0x03) << 4));
+        scales[i +  4] = (uint8_t)((q[i + 4] & 0x0f) | ((q[i + 8] & 0x0c) << 2));
+        scales[i +  8] = (uint8_t)((q[i + 0] >> 4)   | ((q[i + 8] & 0x30)     ));
+        scales[i + 12] = (uint8_t)((q[i + 4] >> 4)   | ((q[i + 8] & 0xc0) >> 2));
+    }
+}
+
+static void ds4_vec_dot_q3_K_q8_K(int n, float *s, const block_q3_K *x, const block_q8_K *y) {
+    const int nb = n / QK_K;
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; i++) {
+        const float d = y[i].d * f16_to_f32(x[i].d);
+        const int8_t *q8 = y[i].qs;
+        const uint8_t *q3 = x[i].qs;
+        const uint8_t *hm = x[i].hmask;
+        uint8_t scales[16];
+        uint8_t m = 1;
+        int is = 0;
+
+        q3_k_get_scales(x[i].scales, scales);
+
+        for (int n128 = 0; n128 < QK_K; n128 += 128) {
+            int shift = 0;
+            for (int j = 0; j < 4; j++) {
+                const int sc0 = (int)scales[is++] - 32;
+                int isum0 = 0;
+                for (int l = 0; l < 16; l++) {
+                    int q = (q3[l] >> shift) & 3;
+                    q -= (hm[l] & m) ? 0 : 4;
+                    isum0 += q * (int)q8[l];
+                }
+                sumf += d * (float)(sc0 * isum0);
+
+                const int sc1 = (int)scales[is++] - 32;
+                int isum1 = 0;
+                for (int l = 0; l < 16; l++) {
+                    int q = (q3[l + 16] >> shift) & 3;
+                    q -= (hm[l + 16] & m) ? 0 : 4;
+                    isum1 += q * (int)q8[l + 16];
+                }
+                sumf += d * (float)(sc1 * isum1);
+
+                shift += 2;
+                m <<= 1;
+                q8 += 32;
+            }
+            q3 += 32;
+        }
+    }
+
+    *s = sumf;
 }
 
 static inline void q4_k_get_scale_min(int j, const uint8_t *q, uint8_t *sc, uint8_t *m) {
@@ -3555,14 +3659,11 @@ static void tensor_expect_f16_or_q8_0_layout(
     tensor_expect_layout(t, t->type, ndim, d0, d1, d2);
 }
 
-static bool tensor_is_routed_expert_type(uint32_t type) {
-    return tensor_type_has_routed_streaming_kernel(type);
-}
-
 static DS4_MAYBE_UNUSED uint64_t routed_expert_block_bytes(uint32_t type) {
     switch (type) {
     case DS4_TENSOR_IQ2_XXS: return sizeof(block_iq2_xxs);
     case DS4_TENSOR_Q2_K:    return sizeof(block_q2_K);
+    case DS4_TENSOR_Q3_K:    return sizeof(block_q3_K);
     case DS4_TENSOR_Q4_K:    return sizeof(block_q4_K);
     default:                 ds4_die("unsupported routed expert tensor type");
     }
@@ -3741,20 +3842,23 @@ static uint64_t ds4_streaming_manual_cache_safe_bytes(void) {
 #endif
 }
 
-static void tensor_expect_routed_expert(
+static void tensor_expect_routed_expert_impl(
         const ds4_tensor *t,
+        const char       *role,
+        bool              supported,
         uint32_t          ndim,
         uint64_t          d0,
         uint64_t          d1,
         uint64_t          d2) {
     if (!t) ds4_die("internal error: missing routed expert tensor while validating layout");
-    if (!tensor_is_routed_expert_type(t->type)) {
+    if (!supported) {
         fprintf(stderr,
-                "ds4: tensor %.*s has type %u (%s), expected a routed expert quant type\n",
+                "ds4: tensor %.*s has type %u (%s), expected a routed %s expert quant type\n",
                 (int)t->name.len,
                 t->name.ptr,
                 t->type,
-                tensor_type_name(t->type));
+                tensor_type_name(t->type),
+                role);
         exit(1);
     }
     if (t->ndim != ndim) {
@@ -3779,6 +3883,38 @@ static void tensor_expect_routed_expert(
                 want[i]);
         exit(1);
     }
+}
+
+static void tensor_expect_routed_gate_up_expert(
+        const ds4_tensor *t,
+        uint32_t          ndim,
+        uint64_t          d0,
+        uint64_t          d1,
+        uint64_t          d2) {
+    tensor_expect_routed_expert_impl(
+        t,
+        "gate/up",
+        tensor_type_has_routed_gate_up_kernel(t->type),
+        ndim,
+        d0,
+        d1,
+        d2);
+}
+
+static void tensor_expect_routed_down_expert(
+        const ds4_tensor *t,
+        uint32_t          ndim,
+        uint64_t          d0,
+        uint64_t          d1,
+        uint64_t          d2) {
+    tensor_expect_routed_expert_impl(
+        t,
+        "down",
+        tensor_type_has_routed_down_kernel(t->type),
+        ndim,
+        d0,
+        d1,
+        d2);
 }
 
 static bool weights_have_output_head(const ds4_weights *w) {
@@ -3952,9 +4088,9 @@ static void weights_validate_layout(
         tensor_expect_layout(l->ffn_norm,       DS4_TENSOR_F32,  1, DS4_N_EMBD, 0, 0);
         tensor_expect_layout(l->ffn_gate_inp,   DS4_TENSOR_F16,  2, DS4_N_EMBD, DS4_N_EXPERT, 0);
         tensor_expect_optional(l->ffn_exp_probs_b, DS4_TENSOR_F32, 1, DS4_N_EXPERT, 0, 0);
-        tensor_expect_routed_expert(l->ffn_gate_exps, 3, DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
-        tensor_expect_routed_expert(l->ffn_up_exps,   3, DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
-        tensor_expect_routed_expert(l->ffn_down_exps, 3, DS4_N_FF_EXP, DS4_N_EMBD, DS4_N_EXPERT);
+        tensor_expect_routed_gate_up_expert(l->ffn_gate_exps, 3, DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
+        tensor_expect_routed_gate_up_expert(l->ffn_up_exps,   3, DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
+        tensor_expect_routed_down_expert(l->ffn_down_exps,    3, DS4_N_FF_EXP, DS4_N_EMBD, DS4_N_EXPERT);
         if (l->ffn_gate_exps->type != l->ffn_up_exps->type) {
             fprintf(stderr, "ds4: routed gate/up experts use different quant types in layer %u\n", il);
             exit(1);
@@ -4003,9 +4139,9 @@ static void mtp_weights_validate_layout(const ds4_mtp_weights *w) {
     tensor_expect_layout(l->ffn_norm,       DS4_TENSOR_F32,  1, DS4_N_EMBD, 0, 0);
     tensor_expect_plain_layout(l->ffn_gate_inp, 2, DS4_N_EMBD, DS4_N_EXPERT, 0);
     tensor_expect_layout(l->ffn_exp_probs_b, DS4_TENSOR_F32, 1, DS4_N_EXPERT, 0, 0);
-    tensor_expect_routed_expert(l->ffn_gate_exps, 3, DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
-    tensor_expect_routed_expert(l->ffn_up_exps,   3, DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
-    tensor_expect_routed_expert(l->ffn_down_exps, 3, DS4_N_FF_EXP, DS4_N_EMBD, DS4_N_EXPERT);
+    tensor_expect_routed_gate_up_expert(l->ffn_gate_exps, 3, DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
+    tensor_expect_routed_gate_up_expert(l->ffn_up_exps,   3, DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
+    tensor_expect_routed_down_expert(l->ffn_down_exps,    3, DS4_N_FF_EXP, DS4_N_EMBD, DS4_N_EXPERT);
     if (l->ffn_gate_exps->type != l->ffn_up_exps->type) {
         ds4_die("MTP routed gate/up experts use different quant types");
     }
@@ -6278,6 +6414,163 @@ static void matvec_q2_k_batch_accum_rows_worker(void *vctx, uint64_t row0, uint6
 }
 
 /* =========================================================================
+ * Q3_K routed expert down-projection matrix-vector products.
+ * ========================================================================= */
+
+typedef struct {
+    float *out;
+    const uint8_t *base;
+    const block_q8_K *xq;
+    uint64_t in_dim;
+    uint64_t row_bytes;
+} matvec_q3_k_ctx;
+
+static void matvec_q3_k_worker(void *vctx, uint64_t row0, uint64_t row1) {
+    matvec_q3_k_ctx *ctx = vctx;
+    for (uint64_t row = row0; row < row1; row++) {
+        const block_q3_K *br = (const block_q3_K *)(ctx->base + row * ctx->row_bytes);
+        ds4_vec_dot_q3_K_q8_K((int)ctx->in_dim, &ctx->out[row], br, ctx->xq);
+    }
+}
+
+/* Single expert Q3_K down projection, kept mostly for tracing and diagnostics. */
+static void matvec_q3_k_expert(
+        float            *out,
+        const ds4_model  *m,
+        const ds4_tensor *w,
+        const float      *x,
+        uint32_t          expert) {
+    if (w->type != DS4_TENSOR_Q3_K) ds4_die("expected a Q3_K expert tensor");
+
+    uint64_t in_dim, out_dim, row_bytes;
+    const uint8_t *base = tensor_expert_bytes(m, w, expert, &in_dim, &out_dim, &row_bytes);
+    if (in_dim % QK_K != 0) ds4_die("Q3_K expert row is not QK_K aligned");
+
+    block_q8_K *xq = xmalloc((size_t)(in_dim / QK_K) * sizeof(xq[0]));
+    ds4_quantize_row_q8_K(x, xq, (int64_t)in_dim);
+
+    matvec_q3_k_ctx ctx = {
+        .out = out,
+        .base = base,
+        .xq = xq,
+        .in_dim = in_dim,
+        .row_bytes = row_bytes,
+    };
+    ds4_parallel_for(out_dim, matvec_q3_k_worker, &ctx);
+
+    free(xq);
+}
+
+typedef struct {
+    float *out;
+    const uint8_t *base[DS4_MAX_EXPERT_USED];
+    const block_q8_K *xq[DS4_MAX_EXPERT_USED];
+    uint64_t in_dim;
+    uint64_t row_bytes[DS4_MAX_EXPERT_USED];
+    int n_expert;
+} matvec_q3_k_accum_ctx;
+
+static void matvec_q3_k_accum_worker(void *vctx, uint64_t row0, uint64_t row1) {
+    matvec_q3_k_accum_ctx *ctx = vctx;
+
+    for (uint64_t row = row0; row < row1; row++) {
+        float acc = 0.0f;
+        for (int i = 0; i < ctx->n_expert; i++) {
+            float v = 0.0f;
+            const block_q3_K *br = (const block_q3_K *)(ctx->base[i] + row * ctx->row_bytes[i]);
+            ds4_vec_dot_q3_K_q8_K((int)ctx->in_dim, &v, br, ctx->xq[i]);
+            acc += v;
+        }
+        ctx->out[row] = acc;
+    }
+}
+
+static void matvec_q3_k_experts_accum_prequant(
+        float            *out,
+        const ds4_model  *m,
+        const ds4_tensor *w,
+        const block_q8_K *xq,
+        const int        *selected,
+        int               n_expert) {
+    if (w->type != DS4_TENSOR_Q3_K) ds4_die("expected a Q3_K expert tensor");
+    if (n_expert < 1 || (uint32_t)n_expert > DS4_N_EXPERT_USED) ds4_die("unexpected routed expert count");
+
+    uint64_t in_dim0 = 0;
+    uint64_t out_dim0 = 0;
+    const uint8_t *base[DS4_MAX_EXPERT_USED];
+    uint64_t row_bytes[DS4_MAX_EXPERT_USED];
+
+    for (int i = 0; i < n_expert; i++) {
+        uint64_t in_dim, out_dim;
+        base[i] = tensor_expert_bytes(m, w, (uint32_t)selected[i], &in_dim, &out_dim, &row_bytes[i]);
+        if (i == 0) {
+            in_dim0 = in_dim;
+            out_dim0 = out_dim;
+        } else if (in_dim != in_dim0 || out_dim != out_dim0) {
+            ds4_die("Q3_K expert tensors do not share a layout");
+        }
+    }
+    if (in_dim0 % QK_K != 0) ds4_die("Q3_K expert row is not QK_K aligned");
+
+    const uint64_t n_blocks = in_dim0 / QK_K;
+    matvec_q3_k_accum_ctx ctx = {
+        .out = out,
+        .in_dim = in_dim0,
+        .n_expert = n_expert,
+    };
+    for (int i = 0; i < n_expert; i++) {
+        ctx.base[i] = base[i];
+        ctx.row_bytes[i] = row_bytes[i];
+        ctx.xq[i] = xq + (uint64_t)i * n_blocks;
+    }
+
+    ds4_parallel_for(out_dim0, matvec_q3_k_accum_worker, &ctx);
+}
+
+typedef struct {
+    float *moe;
+    const uint8_t *base[DS4_MAX_EXPERT];
+    const block_q8_K *midq;
+    const ds4_expert_pair *pairs;
+    const uint32_t *pair_ids;
+    const uint32_t *expert_offset;
+    const uint32_t *active_expert;
+    uint32_t n_active;
+    uint32_t n_tok;
+    uint64_t in_dim;
+    uint64_t out_dim;
+    uint64_t row_bytes[DS4_MAX_EXPERT];
+    uint64_t midq_blocks;
+} matvec_q3_k_batch_accum_rows_ctx;
+
+static void matvec_q3_k_batch_accum_rows_worker(void *vctx, uint64_t row0, uint64_t row1) {
+    matvec_q3_k_batch_accum_rows_ctx *ctx = vctx;
+
+    for (uint64_t row = row0; row < row1; row++) {
+        for (uint32_t t = 0; t < ctx->n_tok; t++) {
+            ctx->moe[(uint64_t)t * ctx->out_dim + row] = 0.0f;
+        }
+
+        for (uint32_t ai = 0; ai < ctx->n_active; ai++) {
+            const uint32_t expert = ctx->active_expert[ai];
+            const uint32_t begin = ctx->expert_offset[expert];
+            const uint32_t end = ctx->expert_offset[expert + 1];
+            const block_q3_K *br = (const block_q3_K *)(ctx->base[expert] + row * ctx->row_bytes[expert]);
+
+            for (uint32_t i = begin; i < end; i++) {
+                const uint32_t pair_id = ctx->pair_ids[i];
+                const ds4_expert_pair pair = ctx->pairs[pair_id];
+                const block_q8_K *xq = ctx->midq + (uint64_t)pair_id * ctx->midq_blocks;
+                float v = 0.0f;
+
+                ds4_vec_dot_q3_K_q8_K((int)ctx->in_dim, &v, br, xq);
+                ctx->moe[(uint64_t)pair.token * ctx->out_dim + row] += v;
+            }
+        }
+    }
+}
+
+/* =========================================================================
  * Q4_K routed expert matrix-vector products.
  * ========================================================================= */
 
@@ -6562,6 +6855,8 @@ static void matvec_experts_down_accum_prequant(
         int               n_expert) {
     if (w->type == DS4_TENSOR_Q2_K) {
         matvec_q2_k_experts_accum_prequant(out, m, w, xq, selected, n_expert);
+    } else if (w->type == DS4_TENSOR_Q3_K) {
+        matvec_q3_k_experts_accum_prequant(out, m, w, xq, selected, n_expert);
     } else if (w->type == DS4_TENSOR_Q4_K) {
         matvec_q4_k_experts_accum_prequant(out, m, w, xq, selected, n_expert);
     } else {
@@ -6607,6 +6902,8 @@ static void matvec_expert_down(
         uint32_t          expert) {
     if (w->type == DS4_TENSOR_Q2_K) {
         matvec_q2_k_expert(out, m, w, x, expert);
+    } else if (w->type == DS4_TENSOR_Q3_K) {
+        matvec_q3_k_expert(out, m, w, x, expert);
     } else if (w->type == DS4_TENSOR_Q4_K) {
         uint64_t in_dim, out_dim, row_bytes;
         const uint8_t *base = tensor_expert_bytes(m, w, expert, &in_dim, &out_dim, &row_bytes);
@@ -8087,6 +8384,32 @@ static void layer_routed_moe_batch(
         }
 
         ds4_parallel_for(down_out_dim, matvec_q2_k_batch_accum_rows_worker, &down_ctx);
+    } else if (down_type == DS4_TENSOR_Q3_K) {
+        matvec_q3_k_batch_accum_rows_ctx down_ctx = {
+            .moe = moe,
+            .midq = midq,
+            .pairs = pairs,
+            .pair_ids = pair_ids,
+            .expert_offset = counts,
+            .active_expert = active_expert,
+            .n_active = n_active,
+            .n_tok = n_tok,
+            .in_dim = down_in_dim,
+            .out_dim = down_out_dim,
+            .midq_blocks = midq_blocks,
+        };
+
+        for (uint32_t ai = 0; ai < n_active; ai++) {
+            const uint32_t e = active_expert[ai];
+            uint64_t in_dim, out_dim;
+            down_ctx.base[e] = tensor_expert_bytes(model, layer->ffn_down_exps, e,
+                                                   &in_dim, &out_dim, &down_ctx.row_bytes[e]);
+            if (in_dim != down_in_dim || out_dim != down_out_dim) {
+                ds4_die("batch expert tensor layout mismatch");
+            }
+        }
+
+        ds4_parallel_for(down_out_dim, matvec_q3_k_batch_accum_rows_worker, &down_ctx);
     } else if (down_type == DS4_TENSOR_Q4_K) {
         matvec_q4_k_batch_accum_rows_ctx down_ctx = {
             .moe = moe,
