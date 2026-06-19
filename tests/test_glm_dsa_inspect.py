@@ -118,12 +118,13 @@ def main():
         inspect = run([str(ds4), "--inspect", "-m", str(model)], 0)
         require(inspect, "arch:  glm-dsa")
         require(inspect, "runtime compatibility:")
+        require(inspect, "GLM-DSA --first-token-test CPU diagnostic is implemented")
         require(inspect, "    none in inspected metadata")
-        require(inspect, "next-token prediction layers: 1 require GLM-specific binding")
+        require(inspect, "next-token prediction layers: 1 are outside the first-token diagnostic path")
 
         reject = run([str(ds4), "-m", str(model), "-p", "test", "-n", "1", "--cpu"], 1)
-        require(reject, "GLM-DSA GGUFs are currently supported only by --inspect")
-        require(reject, "normal inference still needs GLM-DSA tensor binding")
+        require(reject, "GLM-DSA GGUFs are currently supported only by --inspect or --first-token-test")
+        require(reject, "normal generation still needs multi-token MLA/DSA KV cache")
 
         coverage_model = Path(tmp) / "glm-dsa-coverage.gguf"
         write_minimal_glm_dsa(

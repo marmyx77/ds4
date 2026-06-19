@@ -106,21 +106,24 @@ also breaks each quant type down by tensor role (`gate`, `up`, or `down`), so
 the next missing kernel family is visible from the GGUF directory alone.  Header
 slices that contain the GGUF tensor directory but not the tensor payloads are
 accepted in `--inspect` mode and report `tensor payloads outside this file`.
-For `glm-dsa` metadata, the same report also prints an inspect-only runtime
-compatibility block.  That block lists ds4 compile-time shape caps exceeded by
-the inspected model, such as layer count, vocabulary size, MLA dimensions,
-selected routed experts, and indexer top-k.  Tensor-bearing GLM shards also
-print layer-role coverage for the GLM-specific tensor names used by attention,
-indexer, dense FFN, and MoE blocks.  They also print a resident kernel support
-summary for non-routed tensor families such as embeddings, attention, indexer,
-dense FFN, routers, norms, and shared experts.  This keeps routed expert
-streaming support separate from the generic resident tensor kernels needed
-before a GLM shard can run.
+For `glm-dsa` metadata, the same report also prints a runtime compatibility
+block.  That block lists ds4 compile-time shape caps exceeded by the inspected
+model, such as layer count, vocabulary size, MLA dimensions, selected routed
+experts, and indexer top-k.  Tensor-bearing GLM shards also print layer-role
+coverage for the GLM-specific tensor names used by attention, indexer, dense
+FFN, and MoE blocks.  They also print a resident kernel support summary for
+non-routed tensor families such as embeddings, attention, indexer, dense FFN,
+routers, norms, and shared experts.  This keeps routed expert streaming support
+separate from the generic resident tensor kernels needed before the complete GLM
+generation path can run.
 
-Normal inference still uses the DeepSeek-specific validation and tensor binding
-paths.  Inspecting a GLM-DSA shard does not make it executable by ds4; running a
-`glm-dsa` GGUF without `--inspect` fails early with the same unsupported-runtime
-direction instead of falling through to DeepSeek tensor binding.
+Normal generation still rejects GLM-DSA GGUFs early instead of falling through to
+DeepSeek tensor binding.  A narrow CPU diagnostic path is available with
+`--first-token-test`: it validates the GLM-5.2 ds4-native metadata profile,
+binds the 78 base layers, runs the single causal token through MLA value
+projection, dense/sparse FFN, top-8 routed MoE, and the output head, then prints
+the final logits.  This path intentionally does not implement multi-token KV
+cache, DSA indexer attention, MTP, sampling, or Metal/CUDA/ROCm execution.
 Run `make glm-dsa-inspect-test` from the repository root for a small generated
 GGUF regression test of the inspect and reject paths.
 
@@ -224,9 +227,10 @@ The GLM profile uses the same template-driven writer as the DeepSeek path but
 changes tensor-name mapping, reads BF16/F16/F32 safetensors directly for routed
 experts, packs per-expert HF tensors into GGUF `*_exps` tensors, and splits HF
 `self_attn.kv_b_proj.weight` into GGUF `attn_k_b.weight` and
-`attn_v_b.weight`.  This is a writer path only; a generated GGUF still needs the
-GLM runtime graph, larger ds4 caps, and top-8 routed execution before inference
-can work.
+`attn_v_b.weight`.  This writer output is sufficient for the GLM
+`--first-token-test` CPU diagnostic when tensor payloads are present.  Complete
+generation still needs the multi-token MLA/DSA KV cache, indexer attention,
+session integration, MTP policy, and release-backend routed execution.
 
 Use `--dump-gguf-tensors` to write the parsed GGUF tensor directory as TSV:
 
@@ -255,9 +259,9 @@ A pruned public candidate such as
 header slice.  Its first shard uses routed `q2_k` tensors, which ds4 can stream,
 and routed `q3_k` down-projection tensors, which now have generic ds4 CPU and
 Metal routed kernels.  This makes it a useful adaptation target, but not a
-plug-and-play runtime input: the GLM-DSA shape, top-8 routing, metadata binding,
-and non-routed residency work are still separate from routed quant support.  On
-the inspected first shard, the resident kernel summary still reports unsupported
+plug-and-play runtime input: its pruned geometry and resident tensor quant types
+do not match the full GLM-5.2 ds4-native first-token diagnostic profile.  On the
+inspected first shard, the resident kernel summary still reports unsupported
 resident `q2_k`, `q3_k`, `q4_0`, and `q6_k` tensors in embedding/output,
 attention, indexer, dense FFN, and shared-expert families.
 

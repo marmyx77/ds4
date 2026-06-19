@@ -113,6 +113,7 @@ typedef struct {
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool inspect_only;
+    bool glm_dsa_single_token_test;
     bool load_slice;
     uint32_t load_layer_start;
     uint32_t load_layer_end;
