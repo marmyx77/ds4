@@ -11,6 +11,10 @@
  * - local Q8_0, Q4_K, Q2_K, and IQ2_XXS quantization;
  * - GGUF metadata/tensor-order reuse from an existing template GGUF.
  *
+ * The default source profile remains DeepSeek V4.  The optional --arch glm-dsa
+ * profile reuses the same narrow writer for GLM-DSA BF16 checkpoints and the
+ * ds4-native runtime templates produced by glm_dsa_plan.py.
+ *
  * The optional imatrix is the legacy llama.cpp binary .dat format emitted by
  * ds4's collector.  DS4 stores one packed vector per routed tensor, laid out as
  * n_experts consecutive per-expert importance vectors.  When no external
@@ -910,7 +914,12 @@ typedef struct {
     const char *hf;
 } name_map;
 
-static const name_map top_map[] = {
+typedef enum {
+    PROFILE_DEEPSEEK4,
+    PROFILE_GLM_DSA,
+} model_profile;
+
+static const name_map deepseek_top_map[] = {
     { "token_embd.weight",      "embed.weight" },
     { "output_norm.weight",     "norm.weight" },
     { "output.weight",          "head.weight" },
@@ -919,7 +928,7 @@ static const name_map top_map[] = {
     { "output_hc_scale.weight", "hc_head_scale" },
 };
 
-static const name_map layer_map[] = {
+static const name_map deepseek_layer_map[] = {
     { "hc_attn_base.weight",              "hc_attn_base" },
     { "hc_attn_fn.weight",                "hc_attn_fn" },
     { "hc_attn_scale.weight",             "hc_attn_scale" },
@@ -954,9 +963,47 @@ static const name_map layer_map[] = {
     { "ffn_gate_tid2eid.weight",          "ffn.gate.tid2eid" },
 };
 
-static char *hf_name_for_regular(const char *gguf_name) {
-    for (size_t i = 0; i < sizeof(top_map) / sizeof(top_map[0]); i++) {
-        if (strcmp(gguf_name, top_map[i].gguf) == 0) return xstrdup(top_map[i].hf);
+static const name_map glm_top_map[] = {
+    { "token_embd.weight",  "model.embed_tokens.weight" },
+    { "output_norm.weight", "model.norm.weight" },
+    { "output.weight",      "lm_head.weight" },
+};
+
+static const name_map glm_layer_map[] = {
+    { "attn_norm.weight",                  "input_layernorm.weight" },
+    { "ffn_norm.weight",                   "post_attention_layernorm.weight" },
+    { "attn_q_a.weight",                   "self_attn.q_a_proj.weight" },
+    { "attn_q_a_norm.weight",              "self_attn.q_a_layernorm.weight" },
+    { "attn_q_b.weight",                   "self_attn.q_b_proj.weight" },
+    { "attn_kv_a_mqa.weight",              "self_attn.kv_a_proj_with_mqa.weight" },
+    { "attn_kv_a_norm.weight",             "self_attn.kv_a_layernorm.weight" },
+    { "attn_output.weight",                "self_attn.o_proj.weight" },
+    { "indexer.attn_k.weight",             "self_attn.indexer.wk.weight" },
+    { "indexer.attn_q_b.weight",           "self_attn.indexer.wq_b.weight" },
+    { "indexer.k_norm.bias",               "self_attn.indexer.k_norm.bias" },
+    { "indexer.k_norm.weight",             "self_attn.indexer.k_norm.weight" },
+    { "indexer.proj.weight",               "self_attn.indexer.weights_proj.weight" },
+    { "ffn_gate.weight",                   "mlp.gate_proj.weight" },
+    { "ffn_up.weight",                     "mlp.up_proj.weight" },
+    { "ffn_down.weight",                   "mlp.down_proj.weight" },
+    { "ffn_gate_inp.weight",               "mlp.gate.weight" },
+    { "exp_probs_b.bias",                  "mlp.gate.e_score_correction_bias" },
+    { "ffn_gate_shexp.weight",             "mlp.shared_experts.gate_proj.weight" },
+    { "ffn_up_shexp.weight",               "mlp.shared_experts.up_proj.weight" },
+    { "ffn_down_shexp.weight",             "mlp.shared_experts.down_proj.weight" },
+    { "eh_proj.weight",                    "eh_proj.weight" },
+    { "enorm.weight",                      "enorm.weight" },
+    { "hnorm.weight",                      "hnorm.weight" },
+    { "shared_head.norm.weight",           "shared_head.norm.weight" },
+};
+
+static char *hf_name_for_regular(model_profile profile, const char *gguf_name) {
+    const name_map *top = profile == PROFILE_GLM_DSA ? glm_top_map : deepseek_top_map;
+    size_t n_top = profile == PROFILE_GLM_DSA
+        ? sizeof(glm_top_map) / sizeof(glm_top_map[0])
+        : sizeof(deepseek_top_map) / sizeof(deepseek_top_map[0]);
+    for (size_t i = 0; i < n_top; i++) {
+        if (strcmp(gguf_name, top[i].gguf) == 0) return xstrdup(top[i].hf);
     }
     int layer = -1;
     const char *p = gguf_name;
@@ -967,10 +1014,18 @@ static char *hf_name_for_regular(const char *gguf_name) {
     const char *rest = strchr(p + 4, '.');
     if (!rest) die("bad layer tensor name");
     rest++;
-    for (size_t i = 0; i < sizeof(layer_map) / sizeof(layer_map[0]); i++) {
+    const name_map *layer_map = profile == PROFILE_GLM_DSA ? glm_layer_map : deepseek_layer_map;
+    size_t n_layer = profile == PROFILE_GLM_DSA
+        ? sizeof(glm_layer_map) / sizeof(glm_layer_map[0])
+        : sizeof(deepseek_layer_map) / sizeof(deepseek_layer_map[0]);
+    for (size_t i = 0; i < n_layer; i++) {
         if (strcmp(rest, layer_map[i].gguf) == 0) {
             char buf[512];
-            snprintf(buf, sizeof(buf), "layers.%d.%s", layer, layer_map[i].hf);
+            if (profile == PROFILE_GLM_DSA) {
+                snprintf(buf, sizeof(buf), "model.layers.%d.%s", layer, layer_map[i].hf);
+            } else {
+                snprintf(buf, sizeof(buf), "layers.%d.%s", layer, layer_map[i].hf);
+            }
             return xstrdup(buf);
         }
     }
@@ -1164,9 +1219,82 @@ static void check_reversed_shape(const char *gguf_name, const st_info *info, con
     }
 }
 
-static byte_buf generate_regular(st_db *db, const char *gguf_name, const tensor_meta *tmpl,
+static bool is_glm_kv_b_tensor(const char *name) {
+    return strstr(name, ".attn_k_b.weight") || strstr(name, ".attn_v_b.weight");
+}
+
+static int layer_from_blk_name(const char *name) {
+    int layer = -1;
+    if (sscanf(name, "blk.%d.", &layer) != 1) die("bad blk tensor name");
+    return layer;
+}
+
+static byte_buf generate_glm_kv_b(st_db *db, const char *gguf_name, const tensor_meta *tmpl,
+                                  ds4q_type target, const imatrix_store *imatrix) {
+    if (tmpl->n_dims != 3) die("GLM kv_b split tensor must be 3D");
+    const int layer = layer_from_blk_name(gguf_name);
+    char hf_name[256];
+    snprintf(hf_name, sizeof(hf_name), "model.layers.%d.self_attn.kv_b_proj.weight", layer);
+    st_value w = db_read(db, hf_name);
+    if (w.n_dims != 2) die("GLM kv_b_proj source must be 2D");
+    const int64_t n_head = tmpl->ne[2];
+    const int64_t kv_lora = strstr(gguf_name, ".attn_k_b.weight") ? tmpl->ne[1] : tmpl->ne[0];
+    if (w.shape[1] != kv_lora) die("GLM kv_b_proj kv_lora shape mismatch");
+    if (n_head <= 0 || w.shape[0] % n_head != 0) die("GLM kv_b_proj head shape mismatch");
+    const int64_t per_head = w.shape[0] / n_head;
+    int64_t qk_nope = 0;
+    int64_t v_dim = 0;
+    if (strstr(gguf_name, ".attn_k_b.weight")) {
+        qk_nope = tmpl->ne[0];
+        v_dim = per_head - qk_nope;
+        if (tmpl->ne[1] != kv_lora) die("GLM k_b template shape mismatch");
+    } else {
+        v_dim = tmpl->ne[1];
+        qk_nope = per_head - v_dim;
+        if (tmpl->ne[0] != kv_lora) die("GLM v_b template shape mismatch");
+    }
+    if (qk_nope <= 0 || v_dim <= 0) die("GLM kv_b split dimensions are invalid");
+
+    int64_t n = 0;
+    float *src = tensor_to_f32(&w, &n);
+    if (n != w.shape[0] * w.shape[1]) die("GLM kv_b source element mismatch");
+    const int64_t out_n = tmpl->ne[0] * tmpl->ne[1] * tmpl->ne[2];
+    float *out = xmalloc((size_t)out_n * sizeof(float));
+
+    if (strstr(gguf_name, ".attn_k_b.weight")) {
+        for (int64_t h = 0; h < n_head; h++) {
+            for (int64_t c = 0; c < kv_lora; c++) {
+                for (int64_t q = 0; q < qk_nope; q++) {
+                    size_t dst = ((size_t)h * (size_t)kv_lora + (size_t)c) * (size_t)qk_nope + (size_t)q;
+                    size_t src_i = ((size_t)h * (size_t)per_head + (size_t)q) * (size_t)kv_lora + (size_t)c;
+                    out[dst] = src[src_i];
+                }
+            }
+        }
+    } else {
+        for (int64_t h = 0; h < n_head; h++) {
+            for (int64_t v = 0; v < v_dim; v++) {
+                for (int64_t c = 0; c < kv_lora; c++) {
+                    size_t dst = ((size_t)h * (size_t)v_dim + (size_t)v) * (size_t)kv_lora + (size_t)c;
+                    size_t src_i = ((size_t)h * (size_t)per_head + (size_t)qk_nope + (size_t)v) * (size_t)kv_lora + (size_t)c;
+                    out[dst] = src[src_i];
+                }
+            }
+        }
+    }
+
+    const char *names[2] = { gguf_name, hf_name };
+    const float *imat = imatrix_find(imatrix, names, 2, tmpl->ne[0], -1, 0);
+    byte_buf b = f32_to_type(out, out_n, target, tmpl->ne[0], imat);
+    free(out);
+    free(src);
+    st_value_free(&w);
+    return b;
+}
+
+static byte_buf generate_regular(st_db *db, model_profile profile, const char *gguf_name, const tensor_meta *tmpl,
                                  ds4q_type target, const imatrix_store *imatrix) {
-    char *hf_name = hf_name_for_regular(gguf_name);
+    char *hf_name = hf_name_for_regular(profile, gguf_name);
     tensor_entry *te = db_tensor(db, hf_name, NULL);
     check_reversed_shape(gguf_name, &te->info, tmpl);
     if (target == DS4Q_TYPE_I32) {
@@ -1205,6 +1333,7 @@ static byte_buf generate_regular(st_db *db, const char *gguf_name, const tensor_
 
 typedef struct {
     st_db *db;
+    model_profile profile;
     const char *gguf_name;
     const tensor_meta *tmpl;
     ds4q_type target;
@@ -1222,17 +1351,34 @@ typedef struct {
 } expert_job;
 
 static void generate_one_expert(expert_job *j, int xid) {
-    char prefix[256];
-    snprintf(prefix, sizeof(prefix), "layers.%d.ffn.experts.%d.%s", j->expert.layer, xid, j->wid);
     char weight_name[320];
-    char scale_name[320];
-    snprintf(weight_name, sizeof(weight_name), "%s.weight", prefix);
-    snprintf(scale_name, sizeof(scale_name), "%s.scale", prefix);
-    st_value w = db_read(j->db, weight_name);
-    st_value s = db_read(j->db, scale_name);
-    if (w.n_dims != 2 || w.shape[0] != j->nrows || w.shape[1] * 2 != j->ncols) die("expert shape mismatch");
     int64_t n = 0;
-    float *f32 = dequant_fp4_weight(&w, &s, &n);
+    float *f32 = NULL;
+    st_value w = {0};
+    st_value s = {0};
+    if (j->profile == PROFILE_GLM_DSA) {
+        const char *part =
+            j->expert.part == EXP_W1 ? "gate_proj" :
+            j->expert.part == EXP_W2 ? "down_proj" : "up_proj";
+        snprintf(weight_name, sizeof(weight_name),
+                 "model.layers.%d.mlp.experts.%d.%s.weight",
+                 j->expert.layer, xid, part);
+        w = db_read(j->db, weight_name);
+        if (w.n_dims != 2 || w.shape[0] != j->nrows || w.shape[1] != j->ncols) {
+            die("GLM expert shape mismatch");
+        }
+        f32 = tensor_to_f32(&w, &n);
+    } else {
+        char prefix[256];
+        snprintf(prefix, sizeof(prefix), "layers.%d.ffn.experts.%d.%s", j->expert.layer, xid, j->wid);
+        char scale_name[320];
+        snprintf(weight_name, sizeof(weight_name), "%s.weight", prefix);
+        snprintf(scale_name, sizeof(scale_name), "%s.scale", prefix);
+        w = db_read(j->db, weight_name);
+        s = db_read(j->db, scale_name);
+        if (w.n_dims != 2 || w.shape[0] != j->nrows || w.shape[1] * 2 != j->ncols) die("expert shape mismatch");
+        f32 = dequant_fp4_weight(&w, &s, &n);
+    }
     const char *names[3] = { j->gguf_name, weight_name, NULL };
     const float *imat = imatrix_find(j->imatrix, names, 2, j->ncols, xid, j->n_experts);
     byte_buf q = f32_to_type(f32, n, j->target, j->ncols, imat);
@@ -1241,7 +1387,7 @@ static void generate_one_expert(expert_job *j, int xid) {
     free(q.data);
     free(f32);
     st_value_free(&w);
-    st_value_free(&s);
+    if (s.data) st_value_free(&s);
 }
 
 static void *expert_worker(void *arg) {
@@ -1263,7 +1409,7 @@ static void *expert_worker(void *arg) {
     return NULL;
 }
 
-static byte_buf generate_expert(st_db *db, const char *gguf_name, const tensor_meta *tmpl,
+static byte_buf generate_expert(st_db *db, model_profile profile, const char *gguf_name, const tensor_meta *tmpl,
                                 ds4q_type target, int n_experts, int n_threads,
                                 const imatrix_store *imatrix) {
     expert_tensor e = parse_expert_tensor(gguf_name);
@@ -1281,7 +1427,7 @@ static byte_buf generate_expert(st_db *db, const char *gguf_name, const tensor_m
     fprintf(stderr, "generate_expert_tensor: layer %d %s using %d worker%s\n",
             e.layer, wid, worker_count, worker_count == 1 ? "" : "s");
     expert_job job = {
-        .db = db, .gguf_name = gguf_name, .tmpl = tmpl, .target = target,
+        .db = db, .profile = profile, .gguf_name = gguf_name, .tmpl = tmpl, .target = target,
         .n_experts = n_experts, .imatrix = imatrix, .expert = e, .wid = wid,
         .ncols = ncols, .nrows = nrows, .per_expert = per_expert, .out = &out,
     };
@@ -1295,13 +1441,16 @@ static byte_buf generate_expert(st_db *db, const char *gguf_name, const tensor_m
     return out;
 }
 
-static byte_buf generate_tensor(st_db *db, const char *name, const tensor_meta *tmpl,
+static byte_buf generate_tensor(st_db *db, model_profile profile, const char *name, const tensor_meta *tmpl,
                                 ds4q_type target, int n_experts, int n_threads,
                                 const imatrix_store *imatrix) {
     if (parse_expert_tensor(name).is_expert) {
-        return generate_expert(db, name, tmpl, target, n_experts, n_threads, imatrix);
+        return generate_expert(db, profile, name, tmpl, target, n_experts, n_threads, imatrix);
     }
-    return generate_regular(db, name, tmpl, target, imatrix);
+    if (profile == PROFILE_GLM_DSA && is_glm_kv_b_tensor(name)) {
+        return generate_glm_kv_b(db, name, tmpl, target, imatrix);
+    }
+    return generate_regular(db, profile, name, tmpl, target, imatrix);
 }
 
 /* =====
@@ -1481,10 +1630,10 @@ static gguf_file load_gguf_metadata(const char *path) {
         if (strcmp(key, "general.alignment") == 0 && type == GGUF_TYPE_UINT32) {
             uint32_t a = read_u32_le_fp(fp, "GGUF alignment");
             if (a) g.alignment = a;
-        } else if (strcmp(key, "deepseek4.expert_count") == 0 && type == GGUF_TYPE_UINT32) {
+        } else if ((strcmp(key, "deepseek4.expert_count") == 0 || strcmp(key, "glm-dsa.expert_count") == 0) && type == GGUF_TYPE_UINT32) {
             uint32_t n = read_u32_le_fp(fp, "GGUF expert count");
             if (n <= (uint32_t)INT_MAX) g.n_experts = (int)n;
-        } else if (strcmp(key, "deepseek4.expert_count") == 0 && type == GGUF_TYPE_UINT64) {
+        } else if ((strcmp(key, "deepseek4.expert_count") == 0 || strcmp(key, "glm-dsa.expert_count") == 0) && type == GGUF_TYPE_UINT64) {
             uint64_t n = read_u64_le_fp(fp, "GGUF expert count");
             if (n <= (uint64_t)INT_MAX) g.n_experts = (int)n;
         } else {
@@ -1613,7 +1762,8 @@ static void write_padding(FILE *fp, size_t n) {
 }
 
 static void write_full_gguf(st_db *db, const gguf_file *tmpl, const output_context *out_ctx,
-                            const char *out_path, int n_experts, int n_threads,
+                            const char *out_path, model_profile profile,
+                            int n_experts, int n_threads,
                             const imatrix_store *imatrix) {
     FILE *fp = fopen(out_path, "wb");
     if (!fp) die_errno("open output", out_path);
@@ -1640,7 +1790,7 @@ static void write_full_gguf(st_db *db, const gguf_file *tmpl, const output_conte
         const tensor_meta *src = &tmpl->tensors[i];
         const tensor_meta *dst = &out_ctx->tensors[i];
         fprintf(stderr, "[%4" PRIu64 "/%4" PRIu64 "] %s -> %s\n", i + 1, out_ctx->n_tensors, dst->name, ds4q_type_name(dst->type));
-        byte_buf data = generate_tensor(db, dst->name, src, dst->type, n_experts, n_threads, imatrix);
+        byte_buf data = generate_tensor(db, profile, dst->name, src, dst->type, n_experts, n_threads, imatrix);
         size_t expected = dst->size;
         if (data.size != expected) {
             fprintf(stderr, "error: generated size mismatch for %s: got %zu expected %zu\n", dst->name, data.size, expected);
@@ -1685,6 +1835,7 @@ typedef struct {
     char *compare_gguf;
     char *compare_tensor;
     char *imatrix_file;
+    model_profile profile;
     quant_policy policy;
     int n_experts;
     int n_threads;
@@ -1706,6 +1857,7 @@ static void usage(const char *argv0) {
     printf("  --dry-run              print output plan without reading HF tensor data\n");
     printf("  --imatrix FILE         legacy .dat imatrix from ds4 --imatrix-out\n");
     printf("  --imatrix-strict       fail if a quantized tensor has no matching imatrix vector\n");
+    printf("  --arch NAME            source model profile: deepseek4 or glm-dsa, default deepseek4\n");
     printf("  --experts TYPE         set routed w1/w2/w3 expert tensors to TYPE\n");
     printf("  --routed-w1 TYPE       routed gate expert tensor type\n");
     printf("  --routed-w2 TYPE       routed down expert tensor type\n");
@@ -1739,6 +1891,7 @@ static bool file_exists(const char *path) {
 
 static params parse_args(int argc, char **argv) {
     params p = {0};
+    p.profile = PROFILE_DEEPSEEK4;
     p.policy.routed_w1 = p.policy.routed_w2 = p.policy.routed_w3 = DS4Q_TYPE_COUNT;
     p.policy.attention_proj = p.policy.attention = p.policy.shared = DS4Q_TYPE_COUNT;
     p.policy.embedding = p.policy.output = p.policy.dense = DS4Q_TYPE_COUNT;
@@ -1768,6 +1921,16 @@ static params parse_args(int argc, char **argv) {
             p.imatrix_file = need_value(argc, argv, &i, arg);
         } else if (strcmp(arg, "--imatrix-strict") == 0) {
             p.imatrix_strict = true;
+        } else if (strcmp(arg, "--arch") == 0) {
+            char *profile = need_value(argc, argv, &i, arg);
+            if (strcmp(profile, "deepseek4") == 0 || strcmp(profile, "deepseek") == 0) {
+                p.profile = PROFILE_DEEPSEEK4;
+            } else if (strcmp(profile, "glm-dsa") == 0 || strcmp(profile, "glm") == 0) {
+                p.profile = PROFILE_GLM_DSA;
+            } else {
+                fprintf(stderr, "error: unknown --arch: %s\n", profile);
+                exit(1);
+            }
         } else if (strcmp(arg, "--experts") == 0 || strcmp(arg, "--routed") == 0) {
             ds4q_type t = parse_type(need_value(argc, argv, &i, arg));
             p.policy.routed_w1 = p.policy.routed_w2 = p.policy.routed_w3 = t;
@@ -1831,7 +1994,7 @@ static void compare_one_tensor(st_db *db, const gguf_file *tmpl, const output_co
     }
     fprintf(stderr, "regenerating %s as %s\n",
             p->compare_tensor, ds4q_type_name(out_ctx->tensors[idx].type));
-    byte_buf generated = generate_tensor(db, p->compare_tensor, &tmpl->tensors[idx],
+    byte_buf generated = generate_tensor(db, p->profile, p->compare_tensor, &tmpl->tensors[idx],
                                          out_ctx->tensors[idx].type, p->n_experts, p->n_threads, imatrix);
     gguf_file ref = load_gguf_metadata(p->compare_gguf);
     byte_buf reference = read_gguf_tensor_data(&ref, p->compare_gguf, p->compare_tensor);
@@ -1895,7 +2058,7 @@ int main(int argc, char **argv) {
         free(out_ctx.tensors);
         return 0;
     }
-    write_full_gguf(&db, &tmpl, &out_ctx, p.out_gguf, p.n_experts, p.n_threads, &imatrix);
+    write_full_gguf(&db, &tmpl, &out_ctx, p.out_gguf, p.profile, p.n_experts, p.n_threads, &imatrix);
     fprintf(stderr, "wrote %s\n", p.out_gguf);
 
     db_close(&db);

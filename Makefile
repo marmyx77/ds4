@@ -246,9 +246,11 @@ q3k-dot-test: tests/test_q3k_dot.c
 	$(CC) -O2 -Wall -Wextra -std=c99 -o tests/test_q3k_dot tests/test_q3k_dot.c -lm -pthread
 	./tests/test_q3k_dot
 
-glm-dsa-inspect-test: ds4 tests/test_glm_dsa_inspect.py tests/test_glm_dsa_plan.py
+glm-dsa-inspect-test: ds4 tests/test_glm_dsa_inspect.py tests/test_glm_dsa_plan.py tests/test_glm_dsa_quantize.py
 	python3 tests/test_glm_dsa_inspect.py
 	python3 tests/test_glm_dsa_plan.py
+	$(MAKE) -C gguf-tools
+	python3 tests/test_glm_dsa_quantize.py
 
 clean:
 	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test tests/test_q4k_dot tests/test_q3k_dot *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o

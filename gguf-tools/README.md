@@ -209,6 +209,25 @@ reports 1524 tensor descriptors, 244.13 GiB of described tensor bytes, complete
 attention and MoE tensor-role coverage, and no current resident-kernel or routed
 streaming type blockers.
 
+`deepseek4-quantize` also has a narrow GLM source profile:
+
+```sh
+gguf-tools/deepseek4-quantize \
+  --arch glm-dsa \
+  --hf /path/to/GLM-5.2-hf \
+  --template /tmp/glm52-ds4-native-64g-template.gguf \
+  --out /tmp/glm52-ds4-native-64g.gguf \
+  --threads 8
+```
+
+The GLM profile uses the same template-driven writer as the DeepSeek path but
+changes tensor-name mapping, reads BF16/F16/F32 safetensors directly for routed
+experts, packs per-expert HF tensors into GGUF `*_exps` tensors, and splits HF
+`self_attn.kv_b_proj.weight` into GGUF `attn_k_b.weight` and
+`attn_v_b.weight`.  This is a writer path only; a generated GGUF still needs the
+GLM runtime graph, larger ds4 caps, and top-8 routed execution before inference
+can work.
+
 Use `--dump-gguf-tensors` to write the parsed GGUF tensor directory as TSV:
 
 ```sh
