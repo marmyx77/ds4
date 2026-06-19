@@ -115,6 +115,7 @@ typedef struct {
     bool inspect_only;
     bool glm_dsa_single_token_test;
     bool glm_dsa_prompt_test;
+    bool glm_dsa_greedy_test;
     bool load_slice;
     uint32_t load_layer_start;
     uint32_t load_layer_end;
@@ -193,6 +194,7 @@ int ds4_dump_text_tokenization(const char *model_path, const char *text, FILE *f
 int ds4_engine_head_test(ds4_engine *e, const ds4_tokens *prompt);
 int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *prompt);
 int ds4_engine_glm_dsa_prompt_test(ds4_engine *e, const ds4_tokens *prompt);
+int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int n_predict);
 int ds4_engine_metal_graph_test(ds4_engine *e, const ds4_tokens *prompt);
 int ds4_engine_metal_graph_full_test(ds4_engine *e, const ds4_tokens *prompt);
 int ds4_engine_metal_graph_prompt_test(ds4_engine *e, const ds4_tokens *prompt, int ctx_size);

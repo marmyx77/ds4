@@ -191,6 +191,15 @@ def main():
             print(prompt_test, file=sys.stderr)
             raise AssertionError("GLM prompt test did not pass the GLM diagnostic load gate")
 
+        greedy_test = run(
+            [str(ds4), "--cpu", "--glm-dsa-greedy-test", "-n", "1", "-m", str(tokenizer_model), "-p", "test"],
+            1,
+        )
+        require(greedy_test, "required tensor is missing: token_embd.weight")
+        if "GLM-DSA GGUFs are currently supported only" in greedy_test:
+            print(greedy_test, file=sys.stderr)
+            raise AssertionError("GLM greedy test did not pass the GLM diagnostic load gate")
+
         coverage_model = Path(tmp) / "glm-dsa-coverage.gguf"
         write_minimal_glm_dsa(
             coverage_model,

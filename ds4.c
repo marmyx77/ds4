@@ -12302,6 +12302,7 @@ static void glm_sparse_ffn_one(
 /* Short GLM prompts are exact without materializing the DSA indexer: top_k is
  * 2048, so every causal prompt token remains visible below this cap. */
 #define DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS 64u
+#define DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS 4u
 
 static void glm_attention_single_one(
         float                   *out,
@@ -27858,6 +27859,87 @@ int ds4_engine_glm_dsa_prompt_test(ds4_engine *e, const ds4_tokens *prompt) {
     return 0;
 }
 
+int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int n_predict) {
+    if (!e || !e->glm_dsa) {
+        fprintf(stderr, "ds4: --glm-dsa-greedy-test requires a GLM-DSA model\n");
+        return 1;
+    }
+    if (!prompt || prompt->len <= 0) {
+        fprintf(stderr, "ds4: GLM-DSA greedy test requires a non-empty prompt\n");
+        return 1;
+    }
+    if ((uint32_t)prompt->len > DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS) {
+        fprintf(stderr,
+                "ds4: GLM-DSA greedy test is capped at %u prompt tokens, got %d\n",
+                DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS, prompt->len);
+        return 1;
+    }
+    if ((uint32_t)prompt->len > DS4_N_INDEXER_TOP_K) {
+        fprintf(stderr,
+                "ds4: GLM-DSA greedy test requires prompt tokens <= indexer top-k\n");
+        return 1;
+    }
+    if (n_predict <= 0) {
+        fprintf(stderr, "ds4: GLM-DSA greedy test requires -n greater than zero\n");
+        return 1;
+    }
+
+    uint32_t steps = (uint32_t)n_predict;
+    if (steps > DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS) {
+        fprintf(stderr,
+                "ds4: GLM-DSA greedy test capped at %u generated tokens, requested %u\n",
+                DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS, steps);
+        steps = DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS;
+    }
+    if ((uint32_t)prompt->len >= DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS) {
+        fprintf(stderr,
+                "ds4: GLM-DSA greedy test needs room for at least one generated token\n");
+        return 1;
+    }
+    const uint32_t room = DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS - (uint32_t)prompt->len;
+    if (steps > room) {
+        fprintf(stderr,
+                "ds4: GLM-DSA greedy test capped at %u generated tokens by the short-prompt limit\n",
+                room);
+        steps = room;
+    }
+
+    const ds4_model *model = &e->model;
+    const ds4_weights *weights = &e->weights;
+    ds4_tokens cur = {0};
+    ds4_tokens_copy(&cur, prompt);
+    float *logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(logits[0]));
+
+    fprintf(stderr,
+            "ds4: GLM-DSA greedy diagnostic recomputes the full short prompt for each token\n");
+    printf("GLM-DSA greedy output:\n");
+    for (uint32_t i = 0; i < steps; i++) {
+        forward_glm_dsa_prompt_cpu(logits, model, weights, &cur);
+
+        const int token = sample_argmax(logits, DS4_N_VOCAB);
+        if (token == ds4_token_eos(e)) {
+            fprintf(stderr, "ds4: GLM-DSA greedy test stopped on EOS at step %u\n",
+                    i + 1u);
+            break;
+        }
+        fprintf(stderr, "ds4: GLM-DSA greedy token %u/%u: %d\n",
+                i + 1u, steps, token);
+
+        size_t len = 0;
+        char *piece = ds4_token_text(e, token, &len);
+        fwrite(piece, 1, len, stdout);
+        fflush(stdout);
+        free(piece);
+
+        ds4_tokens_push(&cur, token);
+    }
+    fputc('\n', stdout);
+
+    free(logits);
+    ds4_tokens_free(&cur);
+    return 0;
+}
+
 static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e) {
 #ifdef DS4_NO_GPU
     (void)e;
@@ -28089,7 +28171,8 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     if (!opt->inspect_only &&
         e->glm_dsa &&
         !opt->glm_dsa_single_token_test &&
-        !opt->glm_dsa_prompt_test) {
+        !opt->glm_dsa_prompt_test &&
+        !opt->glm_dsa_greedy_test) {
         config_reject_inspect_only_architecture(&e->model);
     }
     if (opt->warm_weights) model_warm_weights(&e->model);

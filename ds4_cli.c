@@ -47,6 +47,7 @@ typedef struct {
     bool head_test;
     bool first_token_test;
     bool glm_dsa_prompt_test;
+    bool glm_dsa_greedy_test;
     bool metal_graph_test;
     bool metal_graph_full_test;
     bool metal_graph_prompt_test;
@@ -905,7 +906,8 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
     const bool diagnostic = cfg->gen.dump_tokens ||
                             cfg->gen.head_test ||
                             cfg->gen.first_token_test ||
-                            cfg->gen.glm_dsa_prompt_test;
+                            cfg->gen.glm_dsa_prompt_test ||
+                            cfg->gen.glm_dsa_greedy_test;
     if (cfg->gen.head_test) {
         rc = ds4_engine_head_test(engine, &prompt);
     }
@@ -914,6 +916,9 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
     }
     if (rc == 0 && cfg->gen.glm_dsa_prompt_test) {
         rc = ds4_engine_glm_dsa_prompt_test(engine, &prompt);
+    }
+    if (rc == 0 && cfg->gen.glm_dsa_greedy_test) {
+        rc = ds4_engine_glm_dsa_greedy_test(engine, &prompt, cfg->gen.n_predict);
     }
     if (cfg->gen.dump_tokens) {
         ds4_engine_dump_tokens(engine, &prompt);
@@ -1579,6 +1584,8 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.first_token_test = true;
         } else if (!strcmp(arg, "--glm-dsa-prompt-test")) {
             c.gen.glm_dsa_prompt_test = true;
+        } else if (!strcmp(arg, "--glm-dsa-greedy-test")) {
+            c.gen.glm_dsa_greedy_test = true;
         } else if (!strcmp(arg, "--metal-graph-test")) {
             c.gen.metal_graph_test = true;
 #ifdef DS4_ROCM_BUILD
@@ -1659,6 +1666,7 @@ int main(int argc, char **argv) {
     cfg.engine.inspect_only = cfg.inspect;
     cfg.engine.glm_dsa_single_token_test = cfg.gen.first_token_test;
     cfg.engine.glm_dsa_prompt_test = cfg.gen.glm_dsa_prompt_test;
+    cfg.engine.glm_dsa_greedy_test = cfg.gen.glm_dsa_greedy_test;
     ds4_engine *engine = NULL;
     if (ds4_engine_open(&engine, &cfg.engine) != 0) {
         ds4_dist_options_free(cfg.dist);
