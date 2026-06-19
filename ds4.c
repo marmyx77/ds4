@@ -2339,10 +2339,79 @@ static void model_summary_routed_experts(const ds4_model *m,
     }
 }
 
+static bool model_summary_print_cap_blocker(
+        const char *field,
+        uint32_t    value,
+        const char *cap_name,
+        uint32_t    cap) {
+    if (value == 0 || value <= cap) return false;
+    printf("    %s=%u exceeds %s=%u\n", field, value, cap_name, cap);
+    return true;
+}
+
+static void model_summary_glm_runtime_compatibility(
+        uint32_t layers,
+        uint32_t n_embd,
+        uint32_t n_vocab,
+        uint32_t head_dim,
+        uint32_t q_lora_rank,
+        uint32_t n_expert,
+        uint32_t n_expert_used,
+        uint32_t n_shared_expert,
+        uint32_t ff_exp,
+        uint32_t indexer_heads,
+        uint32_t indexer_head_dim,
+        uint32_t indexer_top_k,
+        uint32_t n_nextn) {
+    uint32_t blockers = 0;
+
+    printf("runtime compatibility:\n");
+    printf("  status: inspect-only; GLM-DSA tensor binding is not implemented\n");
+    printf("  cap blockers:\n");
+    blockers += model_summary_print_cap_blocker(
+        "block_count", layers, "DS4_MAX_LAYER", DS4_MAX_LAYER);
+    blockers += model_summary_print_cap_blocker(
+        "embedding_length", n_embd, "DS4_MAX_EMBD", DS4_MAX_EMBD);
+    blockers += model_summary_print_cap_blocker(
+        "vocab_size", n_vocab, "DS4_MAX_VOCAB", DS4_MAX_VOCAB);
+    blockers += model_summary_print_cap_blocker(
+        "attention.key_length", head_dim, "DS4_MAX_HEAD_DIM", DS4_MAX_HEAD_DIM);
+    blockers += model_summary_print_cap_blocker(
+        "attention.q_lora_rank", q_lora_rank, "DS4_MAX_LORA_Q", DS4_MAX_LORA_Q);
+    blockers += model_summary_print_cap_blocker(
+        "expert_count", n_expert, "DS4_MAX_EXPERT", DS4_MAX_EXPERT);
+    blockers += model_summary_print_cap_blocker(
+        "expert_used_count", n_expert_used, "DS4_MAX_EXPERT_USED", DS4_MAX_EXPERT_USED);
+    blockers += model_summary_print_cap_blocker(
+        "expert_shared_count", n_shared_expert, "DS4_MAX_EXPERT_SHARED", DS4_MAX_EXPERT_SHARED);
+    blockers += model_summary_print_cap_blocker(
+        "expert_feed_forward_length", ff_exp, "DS4_MAX_FF_EXP", DS4_MAX_FF_EXP);
+    blockers += model_summary_print_cap_blocker(
+        "attention.indexer.head_count", indexer_heads, "DS4_MAX_INDEXER_HEAD", DS4_MAX_INDEXER_HEAD);
+    blockers += model_summary_print_cap_blocker(
+        "attention.indexer.key_length", indexer_head_dim, "DS4_MAX_INDEXER_HEAD_DIM", DS4_MAX_INDEXER_HEAD_DIM);
+    blockers += model_summary_print_cap_blocker(
+        "attention.indexer.top_k", indexer_top_k, "DS4_MAX_INDEXER_TOP_K", DS4_MAX_INDEXER_TOP_K);
+    if (blockers == 0) {
+        printf("    none in inspected metadata\n");
+    }
+    if (n_nextn) {
+        printf("  next-token prediction layers: %u require GLM-specific binding\n", n_nextn);
+    }
+    if (n_expert_used) {
+        printf("  remaining work: GLM-DSA metadata profile, tensor-name binding, attention/indexer graph, and top-%u routed execution\n",
+               n_expert_used);
+    } else {
+        printf("  remaining work: GLM-DSA metadata profile, tensor-name binding, attention/indexer graph, and routed execution\n");
+    }
+}
+
 static void model_summary(const ds4_model *m) {
     ds4_str name = {0};
     ds4_str arch = {0};
     uint32_t layers = 0;
+    uint32_t n_embd = 0;
+    uint32_t n_vocab = 0;
     uint64_t ctx_train = 0;
     uint32_t n_head = 0;
     uint32_t n_head_kv = 0;
@@ -2356,6 +2425,7 @@ static void model_summary(const ds4_model *m) {
     uint32_t n_expert_groups = 0;
     uint32_t n_group_used = 0;
     uint32_t n_shared_expert = 0;
+    uint32_t ff_exp = 0;
     uint32_t n_leading_dense = 0;
     uint32_t n_nextn = 0;
     uint32_t q_lora_rank = 0;
@@ -2371,6 +2441,8 @@ static void model_summary(const ds4_model *m) {
     const bool is_glm_dsa = ds4_streq(arch, "glm-dsa");
     const char *model_prefix = is_glm_dsa ? "glm-dsa" : "deepseek4";
     model_get_prefixed_u32(m, model_prefix, "block_count", &layers);
+    model_get_prefixed_u32(m, model_prefix, "embedding_length", &n_embd);
+    model_get_prefixed_u32(m, model_prefix, "vocab_size", &n_vocab);
     model_get_prefixed_u64(m, model_prefix, "context_length", &ctx_train);
     model_get_prefixed_u32(m, model_prefix, "attention.head_count", &n_head);
     model_get_prefixed_u32(m, model_prefix, "attention.head_count_kv", &n_head_kv);
@@ -2383,6 +2455,7 @@ static void model_summary(const ds4_model *m) {
     model_get_prefixed_u32(m, model_prefix, "expert_used_count", &n_expert_used);
     model_get_prefixed_u32(m, model_prefix, "expert_group_count", &n_expert_groups);
     model_get_prefixed_u32(m, model_prefix, "expert_group_used_count", &n_group_used);
+    model_get_prefixed_u32(m, model_prefix, "expert_feed_forward_length", &ff_exp);
     if (is_glm_dsa) {
         model_get_prefixed_u32(m, model_prefix, "attention.key_length_mla", &key_dim_mla);
         model_get_prefixed_u32(m, model_prefix, "attention.value_length", &value_dim);
@@ -2404,6 +2477,9 @@ static void model_summary(const ds4_model *m) {
     printf("gguf:  v%u, %" PRIu64 " metadata keys, %" PRIu64 " tensors\n",
         m->version, m->n_kv, m->n_tensors);
     if (layers) printf("layers: %u\n", layers);
+    if (n_embd || n_vocab) {
+        printf("dimensions: embedding=%u vocab=%u\n", n_embd, n_vocab);
+    }
     if (n_leading_dense || n_nextn) {
         printf("layout: leading_dense=%u nextn=%u\n", n_leading_dense, n_nextn);
     }
@@ -2427,6 +2503,22 @@ static void model_summary(const ds4_model *m) {
     } else if (n_expert || n_expert_used || n_expert_groups || n_group_used) {
         printf("experts: count=%u used=%u groups=%u groups_used=%u\n",
                n_expert, n_expert_used, n_expert_groups, n_group_used);
+    }
+    if (ff_exp) printf("expert feed-forward length: %u\n", ff_exp);
+    if (is_glm_dsa) {
+        model_summary_glm_runtime_compatibility(layers,
+                                                n_embd,
+                                                n_vocab,
+                                                head_dim,
+                                                q_lora_rank,
+                                                n_expert,
+                                                n_expert_used,
+                                                n_shared_expert,
+                                                ff_exp,
+                                                indexer_heads,
+                                                indexer_head_dim,
+                                                indexer_top_k,
+                                                n_nextn);
     }
     printf("file size: ");
     print_size(m->size);
