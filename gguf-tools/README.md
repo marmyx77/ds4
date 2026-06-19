@@ -94,10 +94,16 @@ The main `ds4` binary can also read GLM-DSA metadata in inspection mode:
 ./ds4 --inspect -m /tmp/GLM-5.2-UD-IQ2_M-00001-of-00006.gguf
 ```
 
-This is intentionally metadata-only.  It prints the GLM-DSA architecture,
-layer count, leading dense / MTP layout, MLA dimensions, indexer shape, and
-routed expert counts, but it does not bypass the DeepSeek-specific runtime path
-for normal inference.
+This is intentionally read-only.  It prints the GLM-DSA architecture, layer
+count, leading dense / MTP layout, MLA dimensions, indexer shape, and routed
+expert counts.  When the inspected shard includes a tensor directory, it also
+prints the local quant type mix and a routed-expert summary showing which
+routed quant types currently have ds4 streaming kernels.  Header slices that
+contain the GGUF tensor directory but not the tensor payloads are accepted in
+`--inspect` mode and report `tensor payloads outside this file`.
+
+Normal inference still uses the DeepSeek-specific validation and tensor binding
+paths.  Inspecting a GLM-DSA shard does not make it executable by ds4.
 
 Use `--matrix` to print a context/non-routed-bpw table.  This estimates the
 maximum routed expert cache left after OS, runtime, KV, and non-routed resident
@@ -151,6 +157,12 @@ handle `iq2_xxs`, `q2_k`, and `q4_k`; inspected public 2-bit GLM shards also use
 types such as `iq3_xxs`, `iq2_s`, `iq2_xs`, and `iq4_xs`.  Treat those files as
 staging inputs until either the missing quant kernels exist or a ds4-compatible
 quant is generated.
+
+A pruned public candidate such as
+`pipenetwork/GLM-5.2-REAP50-Q2_K-GGUF` can also be inspected from a ranged
+header slice.  Its first shard uses routed `q2_k` tensors, which ds4 can stream,
+and routed `q3_k` tensors, which ds4 does not currently stream.  This makes it a
+useful adaptation target, but not a plug-and-play runtime input.
 
 ## Generate An Imatrix
 

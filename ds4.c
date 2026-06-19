@@ -1624,6 +1624,7 @@ typedef struct {
     uint64_t alignment;
     uint64_t tensor_data_pos;
     uint64_t max_tensor_bytes;
+    uint64_t tensors_past_eof;
 
     ds4_kv *kv;
     ds4_tensor *tensors;
@@ -1702,6 +1703,12 @@ static const char *tensor_type_name(uint32_t type) {
     return info ? info->name : "unknown";
 }
 
+static bool tensor_type_has_routed_streaming_kernel(uint32_t type) {
+    return type == DS4_TENSOR_IQ2_XXS ||
+           type == DS4_TENSOR_Q2_K ||
+           type == DS4_TENSOR_Q4_K;
+}
+
 static bool tensor_nbytes(uint32_t type, uint64_t elements, uint64_t *bytes) {
     const gguf_type_info *info = tensor_type(type);
     if (!info || info->block_elems == 0) return false;
@@ -1736,12 +1743,6 @@ static bool model_get_string(const ds4_model *m, const char *key, ds4_str *out) 
     if (!kv || kv->type != GGUF_VALUE_STRING) return false;
     ds4_cursor c = cursor_at(m, kv->value_pos);
     return cursor_string(&c, out);
-}
-
-static bool model_arch_is(const ds4_model *m, const char *arch_name) {
-    ds4_str arch = {0};
-    return model_get_string(m, "general.architecture", &arch) &&
-           ds4_streq(arch, arch_name);
 }
 
 static bool model_prefixed_key(char *dst, size_t dst_len,
@@ -1919,7 +1920,8 @@ static void parse_metadata(ds4_model *m, ds4_cursor *c) {
 
 /* Read the tensor directory and convert relative GGUF offsets to absolute
  * mmap offsets.  Tensor bytes are still never copied here. */
-static void parse_tensors(ds4_model *m, ds4_cursor *c) {
+static void parse_tensors(ds4_model *m, ds4_cursor *c,
+                          bool allow_missing_tensor_data) {
     m->tensors = calloc((size_t)m->n_tensors, sizeof(m->tensors[0]));
     if (!m->tensors) ds4_die("out of memory while allocating tensor table");
 
@@ -1963,7 +1965,8 @@ static void parse_tensors(ds4_model *m, ds4_cursor *c) {
         if (t->bytes != 0 &&
             (t->abs_offset > m->size || t->bytes > m->size - t->abs_offset))
         {
-            ds4_die("tensor points outside GGUF file");
+            if (!allow_missing_tensor_data) ds4_die("tensor points outside GGUF file");
+            m->tensors_past_eof++;
         }
         if (t->bytes > m->max_tensor_bytes) {
             m->max_tensor_bytes = t->bytes;
@@ -1974,9 +1977,11 @@ static void parse_tensors(ds4_model *m, ds4_cursor *c) {
 /* Open and map the GGUF once.  Metal needs a shared mapping for no-copy
  * MTLBuffers; CPU uses a private read-only mapping to avoid Darwin VM stress.
  * Tokenizer-only callers pass prefetch_cpu=false so inspecting tokens never
- * walks the huge tensor payload. */
+ * walks the huge tensor payload.  Inspect-only callers may pass
+ * allow_missing_tensor_data=true to parse GGUF header slices that contain the
+ * tensor directory but not the full tensor payload. */
 static void model_open(ds4_model *m, const char *path, bool metal_mapping,
-                       bool prefetch_cpu) {
+                       bool prefetch_cpu, bool allow_missing_tensor_data) {
     memset(m, 0, sizeof(*m));
     m->fd = -1;
 
@@ -2018,7 +2023,7 @@ static void model_open(ds4_model *m, const char *path, bool metal_mapping,
     if (m->version != 3) ds4_die("only GGUF v3 is supported");
 
     parse_metadata(m, &c);
-    parse_tensors(m, &c);
+    parse_tensors(m, &c, allow_missing_tensor_data);
 
     if (!metal_mapping && prefetch_cpu) model_prefetch_cpu_mapping(m);
 }
@@ -2026,6 +2031,228 @@ static void model_open(ds4_model *m, const char *path, bool metal_mapping,
 static void print_size(uint64_t bytes) {
     const double gib = 1024.0 * 1024.0 * 1024.0;
     printf("%.2f GiB", (double)bytes / gib);
+}
+
+static void print_mib(uint64_t bytes) {
+    const double mib = 1024.0 * 1024.0;
+    printf("%.2f MiB", (double)bytes / mib);
+}
+
+typedef enum {
+    DS4_INSPECT_ROUTED_NONE = 0,
+    DS4_INSPECT_ROUTED_GATE,
+    DS4_INSPECT_ROUTED_UP,
+    DS4_INSPECT_ROUTED_DOWN,
+} ds4_inspect_routed_part;
+
+typedef struct {
+    const ds4_tensor *gate;
+    const ds4_tensor *up;
+    const ds4_tensor *down;
+} ds4_inspect_routed_layer;
+
+typedef struct {
+    uint64_t bytes;
+    uint32_t layers;
+} ds4_inspect_size_class;
+
+static bool ds4_str_contains_cstr(ds4_str s, const char *needle) {
+    const size_t n = strlen(needle);
+    if (n == 0) return true;
+    if (s.len < n) return false;
+    for (uint64_t i = 0; i <= s.len - n; i++) {
+        if (memcmp(s.ptr + i, needle, n) == 0) return true;
+    }
+    return false;
+}
+
+static bool inspect_parse_blk_layer(ds4_str name, uint32_t *layer) {
+    if (layer) *layer = 0;
+    if (name.len < 6 || memcmp(name.ptr, "blk.", 4) != 0) return false;
+
+    uint64_t pos = 4;
+    uint64_t id = 0;
+    if (pos >= name.len || !isdigit((unsigned char)name.ptr[pos])) return false;
+    while (pos < name.len && isdigit((unsigned char)name.ptr[pos])) {
+        id = id * 10u + (uint32_t)(name.ptr[pos] - '0');
+        if (id > UINT32_MAX) return false;
+        pos++;
+    }
+    if (pos >= name.len || name.ptr[pos] != '.') return false;
+    if (layer) *layer = (uint32_t)id;
+    return true;
+}
+
+static ds4_inspect_routed_part inspect_routed_part(ds4_str name) {
+    if (ds4_str_contains_cstr(name, "ffn_gate_exps.")) return DS4_INSPECT_ROUTED_GATE;
+    if (ds4_str_contains_cstr(name, "ffn_up_exps.")) return DS4_INSPECT_ROUTED_UP;
+    if (ds4_str_contains_cstr(name, "ffn_down_exps.")) return DS4_INSPECT_ROUTED_DOWN;
+    return DS4_INSPECT_ROUTED_NONE;
+}
+
+static void inspect_print_layer_span(const char *label,
+                                     const bool *present,
+                                     uint32_t n_present,
+                                     uint32_t max_layer) {
+    if (n_present == 0) return;
+    printf("%s", label);
+    uint32_t printed = 0;
+    uint32_t pos = 0;
+    while (pos <= max_layer) {
+        while (pos <= max_layer && !present[pos]) pos++;
+        if (pos > max_layer) break;
+        const uint32_t start = pos;
+        while (pos + 1u <= max_layer && present[pos + 1u]) pos++;
+        const uint32_t end = pos;
+        if (printed) printf(", ");
+        if (start == end) {
+            printf("%u", start);
+        } else {
+            printf("%u..%u", start, end);
+        }
+        printed++;
+        pos++;
+    }
+    printf(" (%u)\n", n_present);
+}
+
+static void model_summary_routed_experts(const ds4_model *m,
+                                         uint32_t n_expert) {
+    enum {
+        DS4_INSPECT_MAX_ROUTED_LAYER = 512,
+        DS4_INSPECT_MAX_SIZE_CLASS = 32,
+    };
+    ds4_inspect_routed_layer layers[DS4_INSPECT_MAX_ROUTED_LAYER] = {{0}};
+    bool complete[DS4_INSPECT_MAX_ROUTED_LAYER] = {0};
+    bool partial[DS4_INSPECT_MAX_ROUTED_LAYER] = {0};
+    ds4_inspect_size_class size_class[DS4_INSPECT_MAX_SIZE_CLASS] = {{0}};
+    const uint32_t n_types = sizeof(gguf_types) / sizeof(gguf_types[0]);
+    uint64_t type_counts[sizeof(gguf_types) / sizeof(gguf_types[0])] = {0};
+    uint64_t type_bytes[sizeof(gguf_types) / sizeof(gguf_types[0])] = {0};
+    uint64_t routed_tensors = 0;
+    uint64_t routed_bytes = 0;
+    uint32_t max_seen_layer = 0;
+    uint32_t layer_overflow = 0;
+    uint32_t unsupported_types = 0;
+    uint32_t bad_expert_dim = 0;
+    uint32_t size_class_overflow = 0;
+
+    for (uint64_t i = 0; i < m->n_tensors; i++) {
+        const ds4_tensor *t = &m->tensors[i];
+        const ds4_inspect_routed_part part = inspect_routed_part(t->name);
+        uint32_t layer = 0;
+        if (part == DS4_INSPECT_ROUTED_NONE ||
+            !inspect_parse_blk_layer(t->name, &layer)) {
+            continue;
+        }
+
+        routed_tensors++;
+        routed_bytes += t->bytes;
+        if (t->type < n_types) {
+            if (type_counts[t->type] == 0 &&
+                !tensor_type_has_routed_streaming_kernel(t->type)) {
+                unsupported_types++;
+            }
+            type_counts[t->type]++;
+            type_bytes[t->type] += t->bytes;
+        }
+        if (t->ndim < 3 || (n_expert != 0 && t->dim[2] != n_expert)) {
+            bad_expert_dim++;
+        }
+        if (layer >= DS4_INSPECT_MAX_ROUTED_LAYER) {
+            layer_overflow++;
+            continue;
+        }
+        if (layer > max_seen_layer) max_seen_layer = layer;
+        if (part == DS4_INSPECT_ROUTED_GATE) layers[layer].gate = t;
+        if (part == DS4_INSPECT_ROUTED_UP) layers[layer].up = t;
+        if (part == DS4_INSPECT_ROUTED_DOWN) layers[layer].down = t;
+    }
+
+    if (routed_tensors == 0) return;
+
+    printf("routed expert tensors:\n");
+    printf("  tensors: %" PRIu64 ", described bytes: ", routed_tensors);
+    print_size(routed_bytes);
+    printf("\n");
+    printf("  quant types:\n");
+    for (uint32_t type = 0; type < n_types; type++) {
+        if (type_counts[type] == 0) continue;
+        printf("    %-8s %5" PRIu64 " tensors, ",
+               tensor_type_name(type), type_counts[type]);
+        print_size(type_bytes[type]);
+        printf(", %s\n",
+               tensor_type_has_routed_streaming_kernel(type) ?
+               "ds4-stream-ok" : "unsupported-by-ds4-stream");
+    }
+    if (bad_expert_dim) {
+        printf("  tensors with unexpected expert dimension: %u\n", bad_expert_dim);
+    }
+    if (layer_overflow) {
+        printf("  routed tensors beyond inspect layer cap: %u\n", layer_overflow);
+    }
+
+    uint32_t n_complete = 0;
+    uint32_t n_partial = 0;
+    for (uint32_t layer = 0; layer <= max_seen_layer; layer++) {
+        ds4_inspect_routed_layer *l = &layers[layer];
+        const bool any = l->gate || l->up || l->down;
+        const bool all = l->gate && l->up && l->down;
+        if (!any) continue;
+        if (all) {
+            complete[layer] = true;
+            n_complete++;
+            const ds4_tensor *parts[3] = { l->gate, l->up, l->down };
+            uint64_t per_expert = 0;
+            bool ok = true;
+            for (uint32_t i = 0; i < 3; i++) {
+                const ds4_tensor *t = parts[i];
+                if (t->ndim < 3 || t->dim[2] == 0 || t->bytes % t->dim[2] != 0) {
+                    ok = false;
+                    break;
+                }
+                per_expert += t->bytes / t->dim[2];
+            }
+            if (ok) {
+                uint32_t c = 0;
+                while (c < DS4_INSPECT_MAX_SIZE_CLASS &&
+                       size_class[c].bytes != 0 &&
+                       size_class[c].bytes != per_expert) {
+                    c++;
+                }
+                if (c == DS4_INSPECT_MAX_SIZE_CLASS) {
+                    size_class_overflow++;
+                } else {
+                    size_class[c].bytes = per_expert;
+                    size_class[c].layers++;
+                }
+            }
+        } else {
+            partial[layer] = true;
+            n_partial++;
+        }
+    }
+
+    inspect_print_layer_span("  complete routed layers: ", complete, n_complete, max_seen_layer);
+    inspect_print_layer_span("  partial routed layers: ", partial, n_partial, max_seen_layer);
+    if (size_class[0].bytes) {
+        printf("  per-expert size classes:\n");
+        for (uint32_t i = 0; i < DS4_INSPECT_MAX_SIZE_CLASS && size_class[i].bytes; i++) {
+            printf("    ");
+            print_mib(size_class[i].bytes);
+            printf(" per expert: %u layer%s\n",
+                   size_class[i].layers,
+                   size_class[i].layers == 1 ? "" : "s");
+        }
+    }
+    if (size_class_overflow) {
+        printf("  additional per-expert size classes omitted: %u\n", size_class_overflow);
+    }
+    if (unsupported_types) {
+        printf("  current ds4 routed streaming support: incomplete\n");
+    } else {
+        printf("  current ds4 routed streaming support: all routed quant types have kernels\n");
+    }
 }
 
 static void model_summary(const ds4_model *m) {
@@ -2088,8 +2315,8 @@ static void model_summary(const ds4_model *m) {
         params += m->tensors[i].elements;
     }
 
-    printf("model: %.*s\n", (int)name.len, name.ptr);
-    printf("arch:  %.*s\n", (int)arch.len, arch.ptr);
+    if (name.len) printf("model: %.*s\n", (int)name.len, name.ptr);
+    if (arch.len) printf("arch:  %.*s\n", (int)arch.len, arch.ptr);
     printf("gguf:  v%u, %" PRIu64 " metadata keys, %" PRIu64 " tensors\n",
         m->version, m->n_kv, m->n_tensors);
     if (layers) printf("layers: %u\n", layers);
@@ -2120,6 +2347,9 @@ static void model_summary(const ds4_model *m) {
     printf("file size: ");
     print_size(m->size);
     printf("\n");
+    if (m->tensors_past_eof) {
+        printf("tensor payloads outside this file: %" PRIu64 "\n", m->tensors_past_eof);
+    }
     printf("tensor bytes described by GGUF: ");
     print_size(tensor_bytes);
     printf("\n");
@@ -2142,6 +2372,7 @@ static void model_summary(const ds4_model *m) {
         }
     }
 
+    model_summary_routed_experts(m, n_expert);
 }
 
 static ds4_tensor *model_find_tensor(const ds4_model *m, const char *name) {
@@ -3289,9 +3520,7 @@ static void tensor_expect_f16_or_q8_0_layout(
 }
 
 static bool tensor_is_routed_expert_type(uint32_t type) {
-    return type == DS4_TENSOR_IQ2_XXS ||
-           type == DS4_TENSOR_Q2_K ||
-           type == DS4_TENSOR_Q4_K;
+    return tensor_type_has_routed_streaming_kernel(type);
 }
 
 static DS4_MAYBE_UNUSED uint64_t routed_expert_block_bytes(uint32_t type) {
@@ -24996,7 +25225,7 @@ int ds4_dump_text_tokenization(const char *model_path, const char *text, FILE *f
     token_vec tokens = {0};
 
     if (!fp) fp = stdout;
-    model_open(&model, model_path, false, false);
+    model_open(&model, model_path, false, false, false);
     vocab_load(&vocab, &model);
     tokenize_rendered_chat_vocab(&vocab, text ? text : "", &tokens);
 
@@ -25667,16 +25896,14 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
 
     const bool graph_backend = ds4_backend_uses_graph(opt->backend);
     if (graph_backend) ds4_linux_graph_backend_set_oom_score(opt->backend);
-    model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only);
+    model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only, opt->inspect_only);
     if (opt->warm_weights) model_warm_weights(&e->model);
-    if (!opt->inspect_only) vocab_load(&e->vocab, &e->model);
-    const bool glm_dsa_inspect =
-        opt->inspect_only && model_arch_is(&e->model, "glm-dsa");
-    if (!glm_dsa_inspect) config_validate_model(&e->model);
-    if (glm_dsa_inspect) {
+    if (opt->inspect_only) {
         *out = e;
         return 0;
     }
+    vocab_load(&e->vocab, &e->model);
+    config_validate_model(&e->model);
     if (e->ssd_streaming && !ds4_backend_supports_ssd_streaming(e->backend)) {
         fprintf(stderr, "ds4: --ssd-streaming is currently supported only with --metal/--cuda/--rocm\n");
         ds4_engine_close(e);
@@ -25740,10 +25967,6 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                 (double)per_expert_bytes / 1048576.0,
                 budget);
     }
-    if (opt->inspect_only) {
-        *out = e;
-        return 0;
-    }
     if (e->backend == DS4_BACKEND_CPU && !cpu_load_directional_steering(e)) {
         ds4_engine_close(e);
         *out = NULL;
@@ -25757,7 +25980,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             *out = NULL;
             return 1;
         }
-        model_open(&e->mtp_model, opt->mtp_path, graph_backend, true);
+        model_open(&e->mtp_model, opt->mtp_path, graph_backend, true, false);
         mtp_weights_bind(&e->mtp_weights, &e->mtp_model);
         e->mtp_ready = true;
         fprintf(stderr, "ds4: MTP support model loaded: %s (draft=%d)\n",
