@@ -109,7 +109,9 @@ accepted in `--inspect` mode and report `tensor payloads outside this file`.
 For `glm-dsa` metadata, the same report also prints an inspect-only runtime
 compatibility block.  That block lists ds4 compile-time shape caps exceeded by
 the inspected model, such as layer count, vocabulary size, MLA dimensions,
-selected routed experts, and indexer top-k.
+selected routed experts, and indexer top-k.  Tensor-bearing GLM shards also
+print layer-role coverage for the GLM-specific tensor names used by attention,
+indexer, dense FFN, and MoE blocks.
 
 Normal inference still uses the DeepSeek-specific validation and tensor binding
 paths.  Inspecting a GLM-DSA shard does not make it executable by ds4; running a

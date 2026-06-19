@@ -2100,6 +2100,28 @@ static bool inspect_parse_blk_layer(ds4_str name, uint32_t *layer) {
     return true;
 }
 
+static bool inspect_parse_blk_layer_suffix(ds4_str name,
+                                           uint32_t *layer,
+                                           ds4_str  *suffix) {
+    if (layer) *layer = 0;
+    if (suffix) *suffix = (ds4_str){0};
+    if (name.len < 6 || memcmp(name.ptr, "blk.", 4) != 0) return false;
+
+    uint64_t pos = 4;
+    uint64_t id = 0;
+    if (pos >= name.len || !isdigit((unsigned char)name.ptr[pos])) return false;
+    while (pos < name.len && isdigit((unsigned char)name.ptr[pos])) {
+        id = id * 10u + (uint32_t)(name.ptr[pos] - '0');
+        if (id > UINT32_MAX) return false;
+        pos++;
+    }
+    if (pos >= name.len || name.ptr[pos] != '.') return false;
+    pos++;
+    if (layer) *layer = (uint32_t)id;
+    if (suffix) *suffix = (ds4_str){name.ptr + pos, name.len - pos};
+    return true;
+}
+
 static ds4_inspect_routed_part inspect_routed_part(ds4_str name) {
     if (ds4_str_contains_cstr(name, "ffn_gate_exps.")) return DS4_INSPECT_ROUTED_GATE;
     if (ds4_str_contains_cstr(name, "ffn_up_exps.")) return DS4_INSPECT_ROUTED_UP;
@@ -2339,6 +2361,160 @@ static void model_summary_routed_experts(const ds4_model *m,
     }
 }
 
+typedef struct {
+    bool any;
+    uint32_t attn_mask;
+    uint32_t indexer_mask;
+    uint32_t dense_mask;
+    uint32_t moe_mask;
+} ds4_inspect_glm_layer_roles;
+
+static void inspect_glm_note_layer_suffix(ds4_inspect_glm_layer_roles *roles,
+                                          ds4_str suffix) {
+    if (ds4_streq(suffix, "attn_norm.weight"))       roles->attn_mask |= 1u << 0;
+    if (ds4_streq(suffix, "attn_q_a.weight"))        roles->attn_mask |= 1u << 1;
+    if (ds4_streq(suffix, "attn_q_a_norm.weight"))   roles->attn_mask |= 1u << 2;
+    if (ds4_streq(suffix, "attn_q_b.weight"))        roles->attn_mask |= 1u << 3;
+    if (ds4_streq(suffix, "attn_kv_a_mqa.weight"))   roles->attn_mask |= 1u << 4;
+    if (ds4_streq(suffix, "attn_kv_a_norm.weight"))  roles->attn_mask |= 1u << 5;
+    if (ds4_streq(suffix, "attn_k_b.weight"))        roles->attn_mask |= 1u << 6;
+    if (ds4_streq(suffix, "attn_v_b.weight"))        roles->attn_mask |= 1u << 7;
+    if (ds4_streq(suffix, "attn_output.weight"))     roles->attn_mask |= 1u << 8;
+
+    if (ds4_streq(suffix, "indexer.attn_k.weight"))      roles->indexer_mask |= 1u << 0;
+    if (ds4_streq(suffix, "indexer.attn_q_b.weight"))    roles->indexer_mask |= 1u << 1;
+    if (ds4_streq(suffix, "indexer.k_norm.bias"))        roles->indexer_mask |= 1u << 2;
+    if (ds4_streq(suffix, "indexer.k_norm.weight"))      roles->indexer_mask |= 1u << 3;
+    if (ds4_streq(suffix, "indexer.proj.weight"))        roles->indexer_mask |= 1u << 4;
+
+    if (ds4_streq(suffix, "ffn_norm.weight")) {
+        roles->dense_mask |= 1u << 0;
+        roles->moe_mask |= 1u << 0;
+    }
+    if (ds4_streq(suffix, "ffn_gate.weight"))       roles->dense_mask |= 1u << 1;
+    if (ds4_streq(suffix, "ffn_up.weight"))         roles->dense_mask |= 1u << 2;
+    if (ds4_streq(suffix, "ffn_down.weight"))       roles->dense_mask |= 1u << 3;
+
+    if (ds4_streq(suffix, "ffn_gate_inp.weight"))       roles->moe_mask |= 1u << 1;
+    if (ds4_streq(suffix, "exp_probs_b.bias"))          roles->moe_mask |= 1u << 2;
+    if (ds4_streq(suffix, "ffn_gate_exps.weight"))      roles->moe_mask |= 1u << 3;
+    if (ds4_streq(suffix, "ffn_up_exps.weight"))        roles->moe_mask |= 1u << 4;
+    if (ds4_streq(suffix, "ffn_down_exps.weight"))      roles->moe_mask |= 1u << 5;
+    if (ds4_streq(suffix, "ffn_gate_shexp.weight"))     roles->moe_mask |= 1u << 6;
+    if (ds4_streq(suffix, "ffn_up_shexp.weight"))       roles->moe_mask |= 1u << 7;
+    if (ds4_streq(suffix, "ffn_down_shexp.weight"))     roles->moe_mask |= 1u << 8;
+}
+
+static void model_summary_glm_tensor_roles(const ds4_model *m) {
+    enum {
+        DS4_INSPECT_MAX_GLM_LAYER = 512,
+        GLM_ATTN_FULL = (1u << 9) - 1u,
+        GLM_INDEXER_FULL = (1u << 5) - 1u,
+        GLM_DENSE_FULL = (1u << 4) - 1u,
+        GLM_MOE_FULL = (1u << 9) - 1u,
+    };
+    ds4_inspect_glm_layer_roles layers[DS4_INSPECT_MAX_GLM_LAYER] = {{0}};
+    bool any_layer[DS4_INSPECT_MAX_GLM_LAYER] = {0};
+    bool attn_complete[DS4_INSPECT_MAX_GLM_LAYER] = {0};
+    bool attn_partial[DS4_INSPECT_MAX_GLM_LAYER] = {0};
+    bool indexer_complete[DS4_INSPECT_MAX_GLM_LAYER] = {0};
+    bool indexer_partial[DS4_INSPECT_MAX_GLM_LAYER] = {0};
+    bool dense_complete[DS4_INSPECT_MAX_GLM_LAYER] = {0};
+    bool dense_partial[DS4_INSPECT_MAX_GLM_LAYER] = {0};
+    bool moe_complete[DS4_INSPECT_MAX_GLM_LAYER] = {0};
+    bool moe_partial[DS4_INSPECT_MAX_GLM_LAYER] = {0};
+    bool token_embd = false;
+    bool output_norm = false;
+    bool output = false;
+    uint32_t max_layer = 0;
+    uint32_t n_any = 0;
+    uint32_t overflow = 0;
+
+    for (uint64_t i = 0; i < m->n_tensors; i++) {
+        const ds4_tensor *t = &m->tensors[i];
+        if (ds4_streq(t->name, "token_embd.weight")) token_embd = true;
+        if (ds4_streq(t->name, "output_norm.weight")) output_norm = true;
+        if (ds4_streq(t->name, "output.weight")) output = true;
+
+        uint32_t layer = 0;
+        ds4_str suffix = {0};
+        if (!inspect_parse_blk_layer_suffix(t->name, &layer, &suffix)) continue;
+        if (layer >= DS4_INSPECT_MAX_GLM_LAYER) {
+            overflow++;
+            continue;
+        }
+        if (!layers[layer].any) {
+            layers[layer].any = true;
+            n_any++;
+        }
+        if (layer > max_layer) max_layer = layer;
+        inspect_glm_note_layer_suffix(&layers[layer], suffix);
+    }
+
+    if (!n_any && !token_embd && !output_norm && !output) return;
+
+    uint32_t n_attn_complete = 0;
+    uint32_t n_attn_partial = 0;
+    uint32_t n_indexer_complete = 0;
+    uint32_t n_indexer_partial = 0;
+    uint32_t n_dense_complete = 0;
+    uint32_t n_dense_partial = 0;
+    uint32_t n_moe_complete = 0;
+    uint32_t n_moe_partial = 0;
+    for (uint32_t layer = 0; layer <= max_layer; layer++) {
+        const ds4_inspect_glm_layer_roles *r = &layers[layer];
+        if (!r->any) continue;
+        any_layer[layer] = true;
+
+        if (r->attn_mask == GLM_ATTN_FULL) {
+            attn_complete[layer] = true;
+            n_attn_complete++;
+        } else if (r->attn_mask != 0) {
+            attn_partial[layer] = true;
+            n_attn_partial++;
+        }
+        if (r->indexer_mask == GLM_INDEXER_FULL) {
+            indexer_complete[layer] = true;
+            n_indexer_complete++;
+        } else if (r->indexer_mask != 0) {
+            indexer_partial[layer] = true;
+            n_indexer_partial++;
+        }
+        if (r->dense_mask == GLM_DENSE_FULL) {
+            dense_complete[layer] = true;
+            n_dense_complete++;
+        } else if ((r->dense_mask & ~1u) != 0) {
+            dense_partial[layer] = true;
+            n_dense_partial++;
+        }
+        if (r->moe_mask == GLM_MOE_FULL) {
+            moe_complete[layer] = true;
+            n_moe_complete++;
+        } else if ((r->moe_mask & ~1u) != 0) {
+            moe_partial[layer] = true;
+            n_moe_partial++;
+        }
+    }
+
+    printf("glm-dsa tensor role coverage:\n");
+    printf("  global tensors: token_embd=%s output_norm=%s output=%s\n",
+           token_embd ? "yes" : "no",
+           output_norm ? "yes" : "no",
+           output ? "yes" : "no");
+    inspect_print_layer_span("  layers with tensors: ", any_layer, n_any, max_layer);
+    inspect_print_layer_span("  attention-complete layers: ", attn_complete, n_attn_complete, max_layer);
+    inspect_print_layer_span("  indexer-complete layers: ", indexer_complete, n_indexer_complete, max_layer);
+    inspect_print_layer_span("  dense-ffn-complete layers: ", dense_complete, n_dense_complete, max_layer);
+    inspect_print_layer_span("  moe-complete layers: ", moe_complete, n_moe_complete, max_layer);
+    inspect_print_layer_span("  partial attention layers: ", attn_partial, n_attn_partial, max_layer);
+    inspect_print_layer_span("  partial indexer layers: ", indexer_partial, n_indexer_partial, max_layer);
+    inspect_print_layer_span("  partial dense-ffn layers: ", dense_partial, n_dense_partial, max_layer);
+    inspect_print_layer_span("  partial moe layers: ", moe_partial, n_moe_partial, max_layer);
+    if (overflow) {
+        printf("  tensors beyond GLM role coverage layer cap: %u\n", overflow);
+    }
+}
+
 static bool model_summary_print_cap_blocker(
         const char *field,
         uint32_t    value,
@@ -2548,6 +2724,7 @@ static void model_summary(const ds4_model *m) {
         }
     }
 
+    if (is_glm_dsa) model_summary_glm_tensor_roles(m);
     model_summary_routed_experts(m, n_expert);
 }
 

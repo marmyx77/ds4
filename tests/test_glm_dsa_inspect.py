@@ -9,6 +9,7 @@ from pathlib import Path
 GGUF_STRING = 8
 GGUF_UINT32 = 4
 GGUF_UINT64 = 10
+GGML_TYPE_F32 = 0
 
 
 def pack_string(value):
@@ -28,7 +29,17 @@ def kv_u64(key, value):
     return pack_string(key) + struct.pack("<I", GGUF_UINT64) + struct.pack("<Q", value)
 
 
-def write_minimal_glm_dsa(path):
+def tensor_desc(name):
+    return (
+        pack_string(name)
+        + struct.pack("<I", 1)
+        + struct.pack("<Q", 1)
+        + struct.pack("<I", GGML_TYPE_F32)
+        + struct.pack("<Q", 0)
+    )
+
+
+def write_minimal_glm_dsa(path, tensor_names=()):
     kv = [
         kv_string("general.name", "GLM-DSA inspect fixture"),
         kv_string("general.architecture", "glm-dsa"),
@@ -60,9 +71,11 @@ def write_minimal_glm_dsa(path):
     ]
     with path.open("wb") as f:
         f.write(b"GGUF")
-        f.write(struct.pack("<IQQ", 3, 0, len(kv)))
+        f.write(struct.pack("<IQQ", 3, len(tensor_names), len(kv)))
         for entry in kv:
             f.write(entry)
+        for name in tensor_names:
+            f.write(tensor_desc(name))
 
 
 def run(cmd, expected_code):
@@ -102,6 +115,41 @@ def main():
         reject = run([str(ds4), "-m", str(model), "-p", "test", "-n", "1", "--cpu"], 1)
         require(reject, "GLM-DSA GGUFs are currently supported only by --inspect")
         require(reject, "normal inference still needs GLM-DSA tensor binding")
+
+        coverage_model = Path(tmp) / "glm-dsa-coverage.gguf"
+        write_minimal_glm_dsa(
+            coverage_model,
+            tensor_names=(
+                "token_embd.weight",
+                "output_norm.weight",
+                "output.weight",
+                "blk.0.attn_norm.weight",
+                "blk.0.attn_q_a.weight",
+                "blk.0.attn_q_a_norm.weight",
+                "blk.0.attn_q_b.weight",
+                "blk.0.attn_kv_a_mqa.weight",
+                "blk.0.attn_kv_a_norm.weight",
+                "blk.0.attn_k_b.weight",
+                "blk.0.attn_v_b.weight",
+                "blk.0.attn_output.weight",
+                "blk.0.indexer.attn_k.weight",
+                "blk.0.indexer.attn_q_b.weight",
+                "blk.0.indexer.k_norm.bias",
+                "blk.0.indexer.k_norm.weight",
+                "blk.0.indexer.proj.weight",
+                "blk.0.ffn_norm.weight",
+                "blk.0.ffn_gate.weight",
+                "blk.0.ffn_up.weight",
+                "blk.0.ffn_down.weight",
+            ),
+        )
+        coverage = run([str(ds4), "--inspect", "-m", str(coverage_model)], 0)
+        require(coverage, "tensor payloads outside this file: 21")
+        require(coverage, "glm-dsa tensor role coverage:")
+        require(coverage, "global tensors: token_embd=yes output_norm=yes output=yes")
+        require(coverage, "attention-complete layers: 0 (1)")
+        require(coverage, "indexer-complete layers: 0 (1)")
+        require(coverage, "dense-ffn-complete layers: 0 (1)")
 
     print("GLM-DSA inspect/reject test: PASS")
 
