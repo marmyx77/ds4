@@ -118,19 +118,20 @@ separate from the generic resident tensor kernels needed before the complete GLM
 generation path can run.
 
 Normal generation still rejects GLM-DSA GGUFs early instead of falling through to
-DeepSeek tensor binding.  Two narrow CPU diagnostic paths are available.
+DeepSeek tensor binding.  Narrow CPU diagnostic paths are available.
 `--first-token-test` validates the GLM-5.2 ds4-native metadata profile, binds
 the 78 base layers, runs the single causal token through MLA value projection,
 dense/sparse FFN, top-8 routed MoE, and the output head, then prints the final
 logits.  `--glm-dsa-prompt-test` runs a short-prompt causal prefill path capped
 at 64 tokens.  For those prompts, DSA top-k selection is not sparse because
 GLM-5.2 uses `indexer.top_k=2048`, so all causal prompt tokens are visible while
-Q/K RoPE attention is still exercised.  `--glm-dsa-greedy-test` adds a no-cache
-greedy diagnostic over the same short-prompt path: each generated token
-recomputes the full prefix, `-n` is capped at 4 generated tokens, and the total
-prefix remains capped at 64 tokens.  These paths intentionally do not implement
-the long-context indexer graph, KV cache, generation session, MTP policy,
-sampling, or Metal/CUDA/ROCm execution.
+Q/K RoPE attention is still exercised.  `--glm-dsa-greedy-test` adds a cached
+greedy diagnostic over the same short-prompt path: prompt prefill fills a
+per-layer GLM K-nope/K-rot/V cache, later generated tokens run incrementally,
+`-n` is capped at 4 generated tokens, and the total prefix remains capped at 64
+tokens.  These paths intentionally do not implement the long-context indexer
+graph, production session integration, MTP policy, sampling, or Metal/CUDA/ROCm
+GLM graph execution.
 Run `make glm-dsa-inspect-test` from the repository root for a small generated
 GGUF regression test of the inspect and reject paths.
 
@@ -238,7 +239,7 @@ experts, packs per-expert HF tensors into GGUF `*_exps` tensors, and splits HF
 CPU diagnostics when tensor payloads are present.  The runtime binder validates
 the explicit GLM indexer tensor layers as part of the ds4-native layout;
 shared-indexer layers intentionally do not carry their own indexer tensors.
-Complete generation still needs the long-context indexer graph, KV cache,
+Complete generation still needs the long-context indexer graph, production
 session integration, MTP policy, and release-backend routed execution.
 
 The first full `ds4-native-64g` GLM-5.2 artifact was generated from the public
@@ -251,15 +252,24 @@ CPU instance, `./ds4 --cpu --first-token-test` traversed all 78 base GLM layers
 and produced finite logits in 37.15 seconds with a maximum resident set of about
 20.1 GiB and no swap.  That is a first inference diagnostic, not chat
 generation.  Short-prompt CPU prefill now also exercises Q/K RoPE attention for
-small prompts, and the no-cache greedy diagnostic can emit a few argmax tokens
-by recomputing the full prefix.  Long-context indexer/cache behavior remains
-future work.  On the same 64 GiB instance, `--glm-dsa-prompt-test -p "Hi"`
+small prompts, and the cached greedy diagnostic can emit a few argmax tokens
+without replaying the whole prompt after prefill.  Long-context indexer/cache
+behavior remains future work.  On the same 64 GiB instance,
+`--glm-dsa-prompt-test -p "Hi"`
 processed the 10-token rendered chat prompt in 1:55.04 with 57.43 GiB max RSS
 and no swap; its top logit was `Hello`.  A second 14-token rendered prompt,
 `"The capital of France is"`, completed in 1:08.86 with 60.08 GiB max RSS and no
-swap; its top logit was `Paris`.  The no-cache greedy diagnostic generated the
-single argmax token `Paris` for the same France prompt in 1:44.00 with 62.56 GiB
-max RSS and no swap.
+swap; its top logit was `Paris`.  The original no-cache greedy diagnostic
+generated the single argmax token `Paris` for the same France prompt in 1:44.00
+with 62.56 GiB max RSS and no swap.  The incremental-cache greedy diagnostic
+then generated `Paris` in 1:00.19 with 63.08 GiB max RSS and no swap for `-n 1`,
+and `Paris.` in 1:45.69 with 63.22 GiB max RSS and no swap for `-n 2`.
+
+A CUDA build was also verified on an AWS `g6e.2xlarge` with one NVIDIA L40S, but
+the GLM diagnostic still runs on the CPU reference path inside that binary.  The
+run exists to check CUDA build/link compatibility after the GLM changes, not to
+claim GPU acceleration for GLM.  A true GLM GPU path still needs GLM-specific
+attention/KV/indexer graph work rather than reuse of the current DeepSeek graph.
 
 Use `--dump-gguf-tensors` to write the parsed GGUF tensor directory as TSV:
 

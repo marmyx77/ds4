@@ -12304,6 +12304,46 @@ static void glm_sparse_ffn_one(
 #define DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS 64u
 #define DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS 4u
 
+typedef struct {
+    float *k_nope;
+    float *k_rot;
+    float *v;
+    uint32_t len;
+} glm_dsa_layer_cache;
+
+typedef struct {
+    glm_dsa_layer_cache layer[DS4_MAX_LAYER];
+    uint32_t cap;
+} glm_dsa_decode_cache;
+
+static void glm_dsa_decode_cache_init(glm_dsa_decode_cache *cache, uint32_t cap) {
+    memset(cache, 0, sizeof(*cache));
+    if (DS4_N_LAYER > DS4_MAX_LAYER) ds4_die("GLM-DSA layer count exceeds cache limit");
+    if (cap == 0) cap = 1;
+
+    const uint32_t k_nope_dim = DS4_N_HEAD_DIM - DS4_N_ROT;
+    const uint64_t k_nope_all_dim = (uint64_t)DS4_N_HEAD * k_nope_dim;
+    const uint64_t v_dim = (uint64_t)DS4_N_HEAD * DS4_N_VALUE_DIM;
+    cache->cap = cap;
+
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        glm_dsa_layer_cache *layer = &cache->layer[il];
+        layer->k_nope = xmalloc((size_t)cap * k_nope_all_dim * sizeof(layer->k_nope[0]));
+        layer->k_rot = xmalloc((size_t)cap * DS4_N_ROT * sizeof(layer->k_rot[0]));
+        layer->v = xmalloc((size_t)cap * v_dim * sizeof(layer->v[0]));
+    }
+}
+
+static void glm_dsa_decode_cache_free(glm_dsa_decode_cache *cache) {
+    if (!cache) return;
+    for (uint32_t il = 0; il < DS4_MAX_LAYER; il++) {
+        free(cache->layer[il].v);
+        free(cache->layer[il].k_rot);
+        free(cache->layer[il].k_nope);
+    }
+    memset(cache, 0, sizeof(*cache));
+}
+
 static void glm_attention_single_one(
         float                   *out,
         const ds4_model         *model,
@@ -12340,7 +12380,9 @@ static void glm_attention_prompt_batch(
         const ds4_layer_weights *layer,
         const float             *x,
         uint32_t                 n_tok,
-        uint32_t                 il) {
+        uint32_t                 il,
+        glm_dsa_layer_cache     *cache,
+        uint32_t                 cap) {
     const uint32_t k_nope_dim = DS4_N_HEAD_DIM - DS4_N_ROT;
     const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
     const uint64_t k_nope_all_dim = (uint64_t)DS4_N_HEAD * k_nope_dim;
@@ -12384,6 +12426,18 @@ static void glm_attention_prompt_batch(
         glm_matvec_q8_0_3d_heads(vt, model, layer->glm_attn_v_b, kv_norm);
         memcpy(krt, kv + kv_lora_rank, (size_t)DS4_N_ROT * sizeof(krt[0]));
         rope_tail_layer_inplace(krt, 1, DS4_N_ROT, DS4_N_ROT, t, il, false);
+    }
+
+    if (cache) {
+        if (cache->len != 0) ds4_die("GLM-DSA prompt cache is not empty");
+        if (n_tok > cap) ds4_die("GLM-DSA prompt cache capacity exceeded");
+        memcpy(cache->k_nope, k_nope_all,
+               (size_t)n_tok * k_nope_all_dim * sizeof(cache->k_nope[0]));
+        memcpy(cache->k_rot, k_rot_all,
+               (size_t)n_tok * DS4_N_ROT * sizeof(cache->k_rot[0]));
+        memcpy(cache->v, v_all,
+               (size_t)n_tok * v_dim * sizeof(cache->v[0]));
+        cache->len = n_tok;
     }
 
     for (uint32_t t = 0; t < n_tok; t++) {
@@ -12436,6 +12490,100 @@ static void glm_attention_prompt_batch(
     free(q_all);
 }
 
+static void glm_attention_cached_one(
+        float                   *out,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        glm_dsa_layer_cache     *cache,
+        const float             *x,
+        uint32_t                 pos,
+        uint32_t                 il,
+        uint32_t                 cap) {
+    if (pos != cache->len) ds4_die("GLM-DSA decode cache position mismatch");
+    if (cache->len >= cap) ds4_die("GLM-DSA decode cache capacity exceeded");
+
+    const uint32_t k_nope_dim = DS4_N_HEAD_DIM - DS4_N_ROT;
+    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t k_nope_all_dim = (uint64_t)DS4_N_HEAD * k_nope_dim;
+    const uint64_t v_dim = (uint64_t)DS4_N_HEAD * DS4_N_VALUE_DIM;
+    const uint64_t kv_lora_rank = layer->attn_kv_a_norm->dim[0];
+    const float attn_scale = 1.0f / sqrtf((float)DS4_N_HEAD_DIM);
+
+    float *norm = xmalloc((size_t)DS4_N_EMBD * sizeof(norm[0]));
+    float *q_resid = xmalloc((size_t)DS4_N_LORA_Q * sizeof(q_resid[0]));
+    float *q_resid_norm = xmalloc((size_t)DS4_N_LORA_Q * sizeof(q_resid_norm[0]));
+    float *q = xmalloc((size_t)q_dim * sizeof(q[0]));
+    float *kv = xmalloc((size_t)(kv_lora_rank + DS4_N_ROT) * sizeof(kv[0]));
+    float *kv_norm = xmalloc((size_t)kv_lora_rank * sizeof(kv_norm[0]));
+    float *heads = xmalloc((size_t)v_dim * sizeof(heads[0]));
+    float *scores = xmalloc((size_t)cap * sizeof(scores[0]));
+
+    rms_norm_weight(norm, x, tensor_data(model, layer->attn_norm),
+                    DS4_N_EMBD, DS4_RMS_EPS);
+    matvec_q8_0(q_resid, model, layer->attn_q_a, norm);
+    rms_norm_weight(q_resid_norm, q_resid,
+                    tensor_data(model, layer->attn_q_a_norm),
+                    DS4_N_LORA_Q, DS4_RMS_EPS);
+    matvec_q8_0(q, model, layer->attn_q_b, q_resid_norm);
+    rope_tail_layer_inplace(q, DS4_N_HEAD, DS4_N_HEAD_DIM,
+                            DS4_N_ROT, pos, il, false);
+
+    matvec_q8_0(kv, model, layer->glm_attn_kv_a_mqa, norm);
+    rms_norm_weight(kv_norm, kv, tensor_data(model, layer->attn_kv_a_norm),
+                    kv_lora_rank, DS4_RMS_EPS);
+
+    float *k_nope = cache->k_nope + (uint64_t)pos * k_nope_all_dim;
+    float *k_rot = cache->k_rot + (uint64_t)pos * DS4_N_ROT;
+    float *v = cache->v + (uint64_t)pos * v_dim;
+    glm_matvec_q8_0_3d_heads_transposed(k_nope, model, layer->glm_attn_k_b, kv_norm);
+    glm_matvec_q8_0_3d_heads(v, model, layer->glm_attn_v_b, kv_norm);
+    memcpy(k_rot, kv + kv_lora_rank, (size_t)DS4_N_ROT * sizeof(k_rot[0]));
+    rope_tail_layer_inplace(k_rot, 1, DS4_N_ROT, DS4_N_ROT, pos, il, false);
+    cache->len++;
+
+    memset(heads, 0, (size_t)v_dim * sizeof(heads[0]));
+    for (uint32_t h = 0; h < DS4_N_HEAD; h++) {
+        const float *qh = q + (uint64_t)h * DS4_N_HEAD_DIM;
+        float max_score = DS4_NEG_INF;
+        for (uint32_t j = 0; j < cache->len; j++) {
+            const float *kn = cache->k_nope + (uint64_t)j * k_nope_all_dim +
+                              (uint64_t)h * k_nope_dim;
+            const float *kr = cache->k_rot + (uint64_t)j * DS4_N_ROT;
+            const float s =
+                (dot_f32(qh, kn, k_nope_dim) +
+                 dot_f32(qh + k_nope_dim, kr, DS4_N_ROT)) * attn_scale;
+            scores[j] = s;
+            if (s > max_score) max_score = s;
+        }
+
+        float sum = 0.0f;
+        for (uint32_t j = 0; j < cache->len; j++) {
+            scores[j] = expf(scores[j] - max_score);
+            sum += scores[j];
+        }
+        if (sum < 1.0e-20f) sum = 1.0e-20f;
+
+        float *oh = heads + (uint64_t)h * DS4_N_VALUE_DIM;
+        for (uint32_t j = 0; j < cache->len; j++) {
+            const float w = scores[j] / sum;
+            const float *vh = cache->v + (uint64_t)j * v_dim +
+                              (uint64_t)h * DS4_N_VALUE_DIM;
+            axpy_f32(oh, vh, w, DS4_N_VALUE_DIM);
+        }
+    }
+
+    matvec_q8_0(out, model, layer->glm_attn_output, heads);
+
+    free(scores);
+    free(heads);
+    free(kv_norm);
+    free(kv);
+    free(q);
+    free(q_resid_norm);
+    free(q_resid);
+    free(norm);
+}
+
 static void glm_layer_forward_single(
         float                   *out,
         const ds4_model         *model,
@@ -12465,18 +12613,52 @@ static void glm_layer_forward_single(
     free(attn);
 }
 
+static void glm_layer_forward_cached_one(
+        float                   *out,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        glm_dsa_layer_cache     *cache,
+        const float             *x,
+        uint32_t                 pos,
+        uint32_t                 il,
+        uint32_t                 cap) {
+    float *attn = xmalloc((size_t)DS4_N_EMBD * sizeof(attn[0]));
+    float *after_attn = xmalloc((size_t)DS4_N_EMBD * sizeof(after_attn[0]));
+    float *ffn_norm = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn_norm[0]));
+    float *ffn = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn[0]));
+
+    glm_attention_cached_one(attn, model, layer, cache, x, pos, il, cap);
+    for (uint32_t i = 0; i < DS4_N_EMBD; i++) after_attn[i] = x[i] + attn[i];
+
+    rms_norm_weight(ffn_norm, after_attn, tensor_data(model, layer->ffn_norm),
+                    DS4_N_EMBD, DS4_RMS_EPS);
+    if (glm_dsa_layer_is_dense_ffn(il)) {
+        glm_dense_ffn_one(ffn, model, layer, ffn_norm);
+    } else {
+        glm_sparse_ffn_one(ffn, model, layer, ffn_norm);
+    }
+    for (uint32_t i = 0; i < DS4_N_EMBD; i++) out[i] = after_attn[i] + ffn[i];
+
+    free(ffn);
+    free(ffn_norm);
+    free(after_attn);
+    free(attn);
+}
+
 static void glm_layer_forward_prompt(
         float                   *out,
         const ds4_model         *model,
         const ds4_layer_weights *layer,
         const float             *x,
         uint32_t                 n_tok,
-        uint32_t                 il) {
+        uint32_t                 il,
+        glm_dsa_layer_cache     *cache,
+        uint32_t                 cap) {
     float *attn = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(attn[0]));
     float *ffn_norm = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn_norm[0]));
     float *ffn = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn[0]));
 
-    glm_attention_prompt_batch(attn, model, layer, x, n_tok, il);
+    glm_attention_prompt_batch(attn, model, layer, x, n_tok, il, cache, cap);
     for (uint32_t t = 0; t < n_tok; t++) {
         const float *xt = x + (uint64_t)t * DS4_N_EMBD;
         const float *at = attn + (uint64_t)t * DS4_N_EMBD;
@@ -12538,11 +12720,12 @@ static void forward_glm_dsa_first_token_cpu(
     free(cur);
 }
 
-static void forward_glm_dsa_prompt_cpu(
+static void forward_glm_dsa_prompt_cached_cpu(
         float             *logits,
         const ds4_model   *model,
         const ds4_weights *weights,
-        const ds4_tokens  *prompt) {
+        const ds4_tokens  *prompt,
+        glm_dsa_decode_cache *cache) {
     const uint32_t n_tok = (uint32_t)prompt->len;
     float *cur = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(cur[0]));
     float *next = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(next[0]));
@@ -12552,7 +12735,9 @@ static void forward_glm_dsa_prompt_cpu(
                         cur + (uint64_t)t * DS4_N_EMBD);
     }
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        glm_layer_forward_prompt(next, model, &weights->layer[il], cur, n_tok, il);
+        glm_layer_forward_prompt(next, model, &weights->layer[il], cur, n_tok, il,
+                                 cache ? &cache->layer[il] : NULL,
+                                 cache ? cache->cap : 0);
         float *tmp = cur;
         cur = next;
         next = tmp;
@@ -12564,6 +12749,44 @@ static void forward_glm_dsa_prompt_cpu(
 
     glm_output_logits_one(logits, model, weights,
                           cur + (uint64_t)(n_tok - 1u) * DS4_N_EMBD);
+
+    free(next);
+    free(cur);
+}
+
+static void forward_glm_dsa_prompt_cpu(
+        float             *logits,
+        const ds4_model   *model,
+        const ds4_weights *weights,
+        const ds4_tokens  *prompt) {
+    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, NULL);
+}
+
+static void forward_glm_dsa_cached_token_cpu(
+        float                *logits,
+        const ds4_model      *model,
+        const ds4_weights    *weights,
+        glm_dsa_decode_cache *cache,
+        int                   token,
+        uint32_t              pos) {
+    float *cur = xmalloc((size_t)DS4_N_EMBD * sizeof(cur[0]));
+    float *next = xmalloc((size_t)DS4_N_EMBD * sizeof(next[0]));
+
+    embed_token_f16(model, weights, token, cur);
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        glm_layer_forward_cached_one(next, model, &weights->layer[il],
+                                     &cache->layer[il], cur, pos, il,
+                                     cache->cap);
+        float *tmp = cur;
+        cur = next;
+        next = tmp;
+        fprintf(stderr, "ds4: GLM-DSA cached token %u layer %u/%u\r",
+                pos + 1u, il + 1u, DS4_N_LAYER);
+        fflush(stderr);
+    }
+    fputc('\n', stderr);
+
+    glm_output_logits_one(logits, model, weights, cur);
 
     free(next);
     free(cur);
@@ -27904,18 +28127,20 @@ int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int 
         steps = room;
     }
 
+    const uint32_t total_cap = (uint32_t)prompt->len + steps;
     const ds4_model *model = &e->model;
     const ds4_weights *weights = &e->weights;
-    ds4_tokens cur = {0};
-    ds4_tokens_copy(&cur, prompt);
+    glm_dsa_decode_cache cache;
+    glm_dsa_decode_cache_init(&cache, total_cap);
     float *logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(logits[0]));
 
     fprintf(stderr,
-            "ds4: GLM-DSA greedy diagnostic recomputes the full short prompt for each token\n");
-    printf("GLM-DSA greedy output:\n");
-    for (uint32_t i = 0; i < steps; i++) {
-        forward_glm_dsa_prompt_cpu(logits, model, weights, &cur);
+            "ds4: GLM-DSA greedy diagnostic uses a CPU incremental short-prompt KV cache\n");
+    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, &cache);
 
+    printf("GLM-DSA greedy output:\n");
+    uint32_t pos = (uint32_t)prompt->len;
+    for (uint32_t i = 0; i < steps; i++) {
         const int token = sample_argmax(logits, DS4_N_VOCAB);
         if (token == ds4_token_eos(e)) {
             fprintf(stderr, "ds4: GLM-DSA greedy test stopped on EOS at step %u\n",
@@ -27931,12 +28156,16 @@ int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int 
         fflush(stdout);
         free(piece);
 
-        ds4_tokens_push(&cur, token);
+        if (i + 1u < steps) {
+            forward_glm_dsa_cached_token_cpu(logits, model, weights, &cache,
+                                             token, pos);
+        }
+        pos++;
     }
     fputc('\n', stdout);
 
     free(logits);
-    ds4_tokens_free(&cur);
+    glm_dsa_decode_cache_free(&cache);
     return 0;
 }
 

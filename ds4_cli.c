@@ -926,8 +926,15 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
 
     if (diagnostic) {
         if (rc == 0) {
-            fprintf(stderr, "ds4: diagnostic run completed on the native %s path.\n",
-                    ds4_backend_name(cfg->engine.backend));
+            if (cfg->gen.glm_dsa_prompt_test || cfg->gen.glm_dsa_greedy_test) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA diagnostic run completed on the CPU reference path "
+                        "(engine backend: %s).\n",
+                        ds4_backend_name(cfg->engine.backend));
+            } else {
+                fprintf(stderr, "ds4: diagnostic run completed on the native %s path.\n",
+                        ds4_backend_name(cfg->engine.backend));
+            }
         }
     } else if (cfg->engine.distributed.role == DS4_DISTRIBUTED_COORDINATOR ||
                cfg->gen.temperature > 0.0f ||
