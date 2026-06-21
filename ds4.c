@@ -876,8 +876,7 @@ static int ds4_expert_hotlist_sort_cmp(const void *a, const void *b) {
 
 #include "ds4_streaming_hotlist.inc"
 
-static void ds4_json_write_string(FILE *fp, const char *s) {
-    fputc('"', fp);
+static void ds4_json_write_string_content(FILE *fp, const char *s) {
     if (s) {
         for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
             switch (*p) {
@@ -895,6 +894,11 @@ static void ds4_json_write_string(FILE *fp, const char *s) {
             }
         }
     }
+}
+
+static void ds4_json_write_string(FILE *fp, const char *s) {
+    fputc('"', fp);
+    ds4_json_write_string_content(fp, s);
     fputc('"', fp);
 }
 
@@ -1207,18 +1211,9 @@ static void ds4_expert_profile_close(void) {
         } else {
 
             fputs("{\n", fp);
-            char source_label[128] = "ds4 ";
-            size_t source_len = strlen(source_label);
-            strncat(source_label,
-                    p->source,
-                    sizeof(source_label) - source_len - 1u);
-            source_len = strlen(source_label);
-            strncat(source_label,
-                    " expert profile",
-                    sizeof(source_label) - source_len - 1u);
-            fputs("  \"source\": ", fp);
-            ds4_json_write_string(fp, source_label);
-            fputs(",\n", fp);
+            fputs("  \"source\": \"ds4 ", fp);
+            ds4_json_write_string_content(fp, p->source);
+            fputs(" expert profile\",\n", fp);
             fputs("  \"model\": ", fp);
             ds4_json_write_string(fp, p->model_name);
             fputs(",\n", fp);
