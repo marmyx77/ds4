@@ -5874,16 +5874,21 @@ static DS4_MAYBE_UNUSED bool weights_model_map_output_spans(
 
 static DS4_MAYBE_UNUSED bool weights_model_map_glm_dsa_diagnostic_spans(
         const ds4_weights *w,
-        bool               include_3d_q8,
+        bool               include_3d_q8_k,
+        bool               include_3d_q8_v,
         ds4_model_map_span_vec *spans) {
     if (!w || !spans) return false;
     memset(spans, 0, sizeof(*spans));
     model_map_span_vec_include_one(spans, w->output_norm);
     model_map_span_vec_include_one(spans, w->output);
-    if (include_3d_q8) {
+    if (include_3d_q8_k || include_3d_q8_v) {
         for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-            model_map_span_vec_include_one(spans, w->layer[il].glm_attn_k_b);
-            model_map_span_vec_include_one(spans, w->layer[il].glm_attn_v_b);
+            if (include_3d_q8_k) {
+                model_map_span_vec_include_one(spans, w->layer[il].glm_attn_k_b);
+            }
+            if (include_3d_q8_v) {
+                model_map_span_vec_include_one(spans, w->layer[il].glm_attn_v_b);
+            }
         }
     }
     return model_map_span_vec_finish(spans);
@@ -12165,6 +12170,18 @@ static bool glm_dsa_cuda_3d_q8_enabled(void) {
            !glm_dsa_cuda_3d_q8_disabled();
 }
 
+static bool glm_dsa_cuda_3d_q8_k_enabled(void) {
+    return glm_dsa_cuda_3d_q8_enabled() &&
+           getenv("DS4_GLM_DSA_DISABLE_CUDA_3D_Q8_K") == NULL;
+}
+
+static bool glm_dsa_cuda_3d_q8_v_enabled(void) {
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_CUDA_3D_Q8_V");
+    return glm_dsa_cuda_3d_q8_enabled() &&
+           v && v[0] && strcmp(v, "0") != 0 &&
+           getenv("DS4_GLM_DSA_DISABLE_CUDA_3D_Q8_V") == NULL;
+}
+
 static bool glm_dsa_cuda_3d_q8_check_enabled(void) {
     return getenv("DS4_GLM_DSA_CUDA_3D_CHECK") != NULL ||
            getenv("DS4_GLM_DSA_CUDA_CHECK") != NULL;
@@ -12249,11 +12266,11 @@ static void glm_matvec_q8_0_3d_heads_backend(
         const float      *x,
         ds4_backend       backend) {
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)
-    if (backend == DS4_BACKEND_CUDA && glm_dsa_cuda_3d_q8_enabled()) {
+    if (backend == DS4_BACKEND_CUDA && glm_dsa_cuda_3d_q8_v_enabled()) {
         static bool notice_printed = false;
         if (!notice_printed) {
             fprintf(stderr,
-                    "ds4: GLM-DSA CUDA diagnostic using CUDA GLM Q8_0 3D projections\n");
+                    "ds4: GLM-DSA CUDA diagnostic using CUDA GLM Q8_0 3D V projections\n");
             notice_printed = true;
         }
 
@@ -12286,7 +12303,7 @@ static void glm_matvec_q8_0_3d_heads_transposed_backend(
         const float      *x,
         ds4_backend       backend) {
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)
-    if (backend == DS4_BACKEND_CUDA && glm_dsa_cuda_3d_q8_enabled()) {
+    if (backend == DS4_BACKEND_CUDA && glm_dsa_cuda_3d_q8_k_enabled()) {
         float *cpu_ref = NULL;
         const uint64_t n = w->dim[2] * w->dim[0];
         if (glm_dsa_cuda_3d_q8_check_enabled()) {
@@ -13038,6 +13055,12 @@ static void forward_glm_dsa_first_token_cpu(
     free(cur);
 }
 
+#ifndef DS4_NO_GPU
+static float max_abs_diff(const float *a, const float *b, uint64_t n);
+static float rms_abs_diff(const float *a, const float *b, uint64_t n);
+#endif
+static bool glm_dsa_cuda_3d_layer_check_enabled(void);
+
 static void forward_glm_dsa_prompt_cached_cpu(
         float             *logits,
         const ds4_model   *model,
@@ -13048,6 +13071,10 @@ static void forward_glm_dsa_prompt_cached_cpu(
     const uint32_t n_tok = (uint32_t)prompt->len;
     float *cur = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(cur[0]));
     float *next = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(next[0]));
+    const bool layer_check = glm_dsa_cuda_3d_layer_check_enabled() &&
+                             backend == DS4_BACKEND_CUDA;
+    float *layer_ref = layer_check ?
+        xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(layer_ref[0])) : NULL;
 
     for (uint32_t t = 0; t < n_tok; t++) {
         embed_token_f16(model, weights, prompt->v[t],
@@ -13058,6 +13085,19 @@ static void forward_glm_dsa_prompt_cached_cpu(
                                  cache ? &cache->layer[il] : NULL,
                                  cache ? cache->cap : 0,
                                  backend);
+#ifndef DS4_NO_GPU
+        if (layer_ref) {
+            glm_layer_forward_prompt(layer_ref, model, &weights->layer[il],
+                                     cur, n_tok, il, NULL, 0, DS4_BACKEND_CPU);
+            fprintf(stderr,
+                    "ds4: GLM-DSA CUDA 3D layer check layer=%u max=%g rms=%g\n",
+                    il,
+                    max_abs_diff(layer_ref, next,
+                                 (uint64_t)n_tok * DS4_N_EMBD),
+                    rms_abs_diff(layer_ref, next,
+                                 (uint64_t)n_tok * DS4_N_EMBD));
+        }
+#endif
         float *tmp = cur;
         cur = next;
         next = tmp;
@@ -13077,6 +13117,7 @@ static void forward_glm_dsa_prompt_cached_cpu(
                                   backend);
 #endif
 
+    free(layer_ref);
     free(next);
     free(cur);
 }
@@ -13087,6 +13128,15 @@ static void forward_glm_dsa_prompt_cpu(
         const ds4_weights *weights,
         const ds4_tokens  *prompt) {
     forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, NULL, DS4_BACKEND_CPU);
+}
+
+static bool glm_dsa_cuda_3d_layer_check_enabled(void) {
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_CUDA_3D_LAYER_CHECK");
+    return v && v[0] && strcmp(v, "0") != 0;
+#else
+    return false;
+#endif
 }
 
 static void forward_glm_dsa_cached_token_cpu(
@@ -28866,15 +28916,20 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             ds4_gpu_set_ssd_streaming(false);
 
 #if !defined(__APPLE__)
-            const bool cuda_3d_q8 =
+            const bool cuda_3d_q8_k =
                 e->backend == DS4_BACKEND_CUDA &&
-                glm_dsa_cuda_3d_q8_enabled();
+                glm_dsa_cuda_3d_q8_k_enabled();
+            const bool cuda_3d_q8_v =
+                e->backend == DS4_BACKEND_CUDA &&
+                glm_dsa_cuda_3d_q8_v_enabled();
 #else
-            const bool cuda_3d_q8 = false;
+            const bool cuda_3d_q8_k = false;
+            const bool cuda_3d_q8_v = false;
 #endif
             ds4_model_map_span_vec spans = {0};
             if (!weights_model_map_glm_dsa_diagnostic_spans(&e->weights,
-                                                            cuda_3d_q8,
+                                                            cuda_3d_q8_k,
+                                                            cuda_3d_q8_v,
                                                             &spans)) {
                 fprintf(stderr,
                         "ds4: %s failed to collect GLM-DSA diagnostic tensors\n",
@@ -28914,8 +28969,17 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             const bool cuda_output_head =
                 e->backend == DS4_BACKEND_CUDA &&
                 !glm_dsa_cuda_output_head_disabled();
+            const char *cuda_3d_desc = "CPU GLM Q8_0 3D projections";
+            if (cuda_3d_q8_k && cuda_3d_q8_v) {
+                cuda_3d_desc = "CUDA GLM Q8_0 3D K/V projections enabled";
+            } else if (cuda_3d_q8_k) {
+                cuda_3d_desc = "CUDA GLM Q8_0 3D K projection enabled";
+            } else if (cuda_3d_q8_v) {
+                cuda_3d_desc = "CUDA GLM Q8_0 3D V projection enabled";
+            }
 #else
             const bool cuda_output_head = false;
+            const char *cuda_3d_desc = "CPU GLM Q8_0 3D projections";
 #endif
             fprintf(stderr,
                     "ds4: %s backend initialized for GLM-DSA diagnostics "
@@ -28923,8 +28987,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                     ds4_backend_name(e->backend),
                     cuda_output_head ? "CUDA output head enabled" :
                                        "CPU output head for now",
-                    cuda_3d_q8 ? "CUDA GLM Q8_0 3D projections enabled" :
-                                  "CPU GLM Q8_0 3D projections");
+                    cuda_3d_desc);
         }
 #else
         if (graph_backend) {

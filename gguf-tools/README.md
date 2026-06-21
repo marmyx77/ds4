@@ -135,15 +135,20 @@ Metal/CUDA/ROCm GLM graph execution.  On CUDA builds, `--cuda` initializes the
 CUDA backend for GLM diagnostics and runs the final GLM RMSNorm plus Q8_0
 vocabulary projection on CUDA.  The GLM layer driver, attention softmax, cache
 maintenance, and FFN/MoE work still use the CPU diagnostic kernels by default.
-`DS4_GLM_DSA_ENABLE_CUDA_3D_Q8=1` opts in to experimental CUDA execution for the
-GLM `attn_k_b`/`attn_v_b` Q8_0 3D projections; leave it off for cache-clean
-diagnostics, because tiny projection-level differences can still be amplified by
-the CPU router/MoE path.  Set `DS4_GLM_DSA_DISABLE_CUDA_3D_Q8=1` to force the
-GLM Q8_0 3D projections back to CPU even when the experimental opt-in is set,
-and `DS4_GLM_DSA_DISABLE_CUDA_OUTPUT_HEAD=1` to force the old CPU output head.
-Set `DS4_GLM_DSA_CUDA_3D_CHECK=1` to compare every opted-in CUDA GLM Q8_0 3D
+`DS4_GLM_DSA_ENABLE_CUDA_3D_Q8=1` opts in to CUDA execution for the cache-clean
+GLM `attn_k_b` transposed Q8_0 3D projection.  The non-transposed `attn_v_b`
+projection is still more numerically sensitive in the cached diagnostic path and
+therefore remains disabled unless `DS4_GLM_DSA_ENABLE_CUDA_3D_Q8_V=1` is also
+set.  Set `DS4_GLM_DSA_DISABLE_CUDA_3D_Q8=1` to force all GLM Q8_0 3D
+projections back to CPU, `DS4_GLM_DSA_DISABLE_CUDA_3D_Q8_K=1` or
+`DS4_GLM_DSA_DISABLE_CUDA_3D_Q8_V=1` to isolate one side, and
+`DS4_GLM_DSA_DISABLE_CUDA_OUTPUT_HEAD=1` to force the old CPU output head.  Set
+`DS4_GLM_DSA_CUDA_3D_CHECK=1` to compare every opted-in CUDA GLM Q8_0 3D
 projection against the CPU projection, or `DS4_GLM_DSA_CUDA_CHECK=1` to enable
-all current CUDA diagnostic checks, including the output head.  Set
+all current CUDA diagnostic checks, including the output head.  For deeper CUDA
+3D projection triage, `DS4_GLM_DSA_CUDA_3D_LAYER_CHECK=1` compares each prompt
+layer output against the CPU layer output while running the opted-in CUDA
+projection path.  Set
 `DS4_GLM_DSA_CACHE_CHECK=1` to make the cached greedy diagnostic recompute each
 checked prefix through the full short-prompt CPU path and compare logits;
 `DS4_GLM_DSA_CACHE_CHECK_TOL` overrides the default `1e-3`
@@ -289,15 +294,17 @@ matched the CPU output head with `logits_max=1.14441e-05`, unchanged argmax, and
 completed in 48.12 seconds.  With `DS4_GLM_DSA_CUDA_CHECK=1
 DS4_GLM_DSA_CACHE_CHECK=1`, the default `--cuda --glm-dsa-greedy-test -n 1`
 France prompt completed with `Paris`, output-head and cache checks below
-`8e-06`, 67.8 GiB max RSS, zero swap, and exit status 0.  The experimental
-`DS4_GLM_DSA_ENABLE_CUDA_3D_Q8=1` path exercised CUDA `attn_k_b`/`attn_v_b`
-Q8_0 3D projections, matched each checked projection to the CPU path at
-`<= 1e-09`, and generated `Paris` in 42.19 seconds.  It is deliberately opt-in:
-the same opt-in path is not yet cache-check clean end-to-end
-(`logits_max` about `3.5` on the France prefill, unchanged top token), most
-likely because tiny attention-side numeric differences can perturb later CPU
-router/MoE choices.  This is real CUDA execution inside the diagnostic path, but
-it is not a full GLM GPU graph.  A true GLM GPU path still needs GLM-specific
+`8e-06`, 67.8 GiB max RSS, zero swap, and exit status 0.  The opt-in
+`DS4_GLM_DSA_ENABLE_CUDA_3D_Q8=1` path exercised CUDA `attn_k_b` Q8_0 3D
+projections, matched the checked projection to the CPU path exactly on the
+France sample, and remained cache-check clean end-to-end
+(`logits_max=7.62939e-06`, unchanged top token, `Paris`, 67.7 GiB max RSS,
+zero swap, 1:18.51 wall time, exit status 0).
+The additional `DS4_GLM_DSA_ENABLE_CUDA_3D_Q8_V=1` experiment exercises
+`attn_v_b` as well and can still generate the expected first token, but it is not
+cache-check clean yet (`logits_max` about `3.5` on the France prefill, unchanged
+top token).  This is real CUDA execution inside the diagnostic path, but it is
+not a full GLM GPU graph.  A true GLM GPU path still needs GLM-specific
 attention/KV/indexer graph work rather than reuse of the current DeepSeek graph.
 
 Use `--dump-gguf-tensors` to write the parsed GGUF tensor directory as TSV:
