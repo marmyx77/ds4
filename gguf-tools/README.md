@@ -136,8 +136,11 @@ tokens.  The diagnostic caps can be raised for controlled experiments with
 causal tokens remain visible without the long-context DSA indexer graph.  Raised
 caps are correctness aids, not 64 GiB guarantees: cache-check runs recompute full
 prefixes and can use substantially more memory than the default diagnostic
-settings.  These paths intentionally do not implement production session
-integration, MTP policy, sampling, or full
+settings.  On an AWS `g6e.4xlarge` CUDA host, the same `-n 6` raised-cap run
+without cache-check still reached about 75.9 GiB max RSS, so the larger memory
+footprint is in the diagnostic inference path itself rather than only in the
+cache-check reference recomputation.  These paths intentionally do not implement
+production session integration, MTP policy, sampling, or full
 Metal/CUDA/ROCm GLM graph execution.  On CUDA builds, `--cuda` initializes the
 CUDA backend for GLM diagnostics and runs the final GLM RMSNorm plus Q8_0
 vocabulary projection on CUDA.  The GLM layer driver, attention softmax, cache
