@@ -3767,6 +3767,65 @@ __global__ static void matmul_q8_0_pair_preq_warp8_kernel(
     }
 }
 
+__global__ static void glm_matmul_q8_0_3d_heads_preq_rows_kernel(
+        float *out,
+        const unsigned char *w,
+        const int8_t *xq,
+        const float *xscale,
+        uint64_t in_dim,
+        uint64_t out_dim,
+        uint64_t n_head,
+        uint64_t blocks,
+        int use_dp4a) {
+    const uint64_t row_all = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row_all >= n_head * out_dim) return;
+
+    const uint64_t head = row_all / out_dim;
+    const uint64_t row = row_all - head * out_dim;
+    const uint64_t head_bytes = out_dim * blocks * 34u;
+    const unsigned char *wr = w + head * head_bytes + row * blocks * 34u;
+    float acc = 0.0f;
+
+    for (uint64_t b = 0; b < blocks; b++) {
+        const uint64_t i0 = b * 32u;
+        const uint64_t bn = in_dim - i0 < 32u ? in_dim - i0 : 32u;
+        const __half *scale_h = (const __half *)(wr + b * 34u);
+        const int8_t *qs = (const int8_t *)(wr + b * 34u + 2u);
+        const int8_t *xqb = xq + b * 32u;
+        const int dot = dot_i8_block(qs, xqb, bn, use_dp4a);
+        acc += __half2float(*scale_h) * xscale[b] * (float)dot;
+    }
+    out[row_all] = acc;
+}
+
+__global__ static void glm_matmul_q8_0_3d_heads_transposed_kernel(
+        float *out,
+        const unsigned char *w,
+        const float *x,
+        uint64_t in_dim,
+        uint64_t out_dim,
+        uint64_t n_head,
+        uint64_t blocks) {
+    const uint64_t row_all = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row_all >= n_head * out_dim) return;
+
+    const uint64_t head = row_all / out_dim;
+    const uint64_t out_i = row_all - head * out_dim;
+    const uint64_t block_i = out_i / 32u;
+    const uint64_t lane_i = out_i - block_i * 32u;
+    const uint64_t row_bytes = blocks * 34u;
+    const unsigned char *base = w + head * in_dim * row_bytes;
+    float acc = 0.0f;
+
+    for (uint64_t row = 0; row < in_dim; row++) {
+        const unsigned char *blk = base + row * row_bytes + block_i * 34u;
+        const __half *scale_h = (const __half *)blk;
+        const int8_t *qs = (const int8_t *)(blk + 2u);
+        acc += __half2float(*scale_h) * x[row] * (float)qs[lane_i];
+    }
+    out[row_all] = acc;
+}
+
 __global__ static void matmul_q8_0_hc_expand_preq_warp8_kernel(
         float *out_hc,
         float *block_out,
@@ -7777,6 +7836,84 @@ static int cuda_matmul_q8_0_tensor_labeled(ds4_gpu_tensor *out, const void *mode
 extern "C" int ds4_gpu_matmul_q8_0_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size, uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok) {
     return cuda_matmul_q8_0_tensor_labeled(out, model_map, model_size, weight_offset,
                                            in_dim, out_dim, x, n_tok, "q8_0");
+}
+
+extern "C" int ds4_gpu_glm_matmul_q8_0_3d_heads_tensor(
+        ds4_gpu_tensor *out,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t weight_offset,
+        uint64_t in_dim,
+        uint64_t out_dim,
+        uint64_t n_head,
+        const ds4_gpu_tensor *x,
+        bool transposed) {
+    if (!out || !x || !model_map || in_dim == 0 || out_dim == 0 || n_head == 0) return 0;
+    const uint64_t q_dim = transposed ? out_dim : in_dim;
+    const uint64_t weight_rows = transposed ? in_dim : out_dim;
+    const uint64_t blocks = (q_dim + 31u) / 32u;
+    if (blocks == 0 || blocks > UINT64_MAX / 34u) return 0;
+    const uint64_t row_bytes = blocks * 34u;
+    if (weight_rows > UINT64_MAX / row_bytes) return 0;
+    const uint64_t head_bytes = weight_rows * row_bytes;
+    if (n_head > UINT64_MAX / head_bytes) return 0;
+    const uint64_t weight_bytes = n_head * head_bytes;
+    if (weight_offset > model_size || weight_bytes > model_size - weight_offset) return 0;
+    if (in_dim > UINT64_MAX / sizeof(float)) return 0;
+    if (x->bytes < in_dim * sizeof(float)) return 0;
+    if (out_dim > UINT64_MAX / n_head) return 0;
+    const uint64_t out_count = out_dim * n_head;
+    if (out_count > UINT64_MAX / sizeof(float) ||
+        out->bytes < out_count * sizeof(float)) return 0;
+
+    const char *wptr = cuda_model_range_ptr(model_map,
+                                            weight_offset,
+                                            weight_bytes,
+                                            transposed ? "glm_q8_0_3d_t" :
+                                                         "glm_q8_0_3d");
+    if (!wptr) return 0;
+
+    if (transposed) {
+        const unsigned grid = (unsigned)((out_count + 255u) / 256u);
+        glm_matmul_q8_0_3d_heads_transposed_kernel<<<grid, 256>>>(
+                (float *)out->ptr,
+                reinterpret_cast<const unsigned char *>(wptr),
+                (const float *)x->ptr,
+                in_dim,
+                out_dim,
+                n_head,
+                blocks);
+        return cuda_ok(cudaGetLastError(), "glm q8_0 3d transposed launch");
+    }
+
+    const uint64_t xq_bytes = blocks * 32u;
+    const uint64_t scale_offset = (xq_bytes + 15u) & ~15ull;
+    if (scale_offset > UINT64_MAX - blocks * sizeof(float)) return 0;
+    const uint64_t tmp_bytes = scale_offset + blocks * sizeof(float);
+    void *tmp = cuda_tmp_alloc(tmp_bytes, "glm q8_0 3d prequant");
+    if (!tmp) return 0;
+    int8_t *xq = (int8_t *)tmp;
+    float *xscale = (float *)((char *)tmp + scale_offset);
+    quantize_q8_0_f32_kernel<<<(unsigned)blocks, 32>>>(
+            xq,
+            xscale,
+            (const float *)x->ptr,
+            in_dim,
+            blocks);
+    if (!cuda_ok(cudaGetLastError(), "glm q8_0 3d quantize launch")) return 0;
+
+    const int use_dp4a = cuda_q8_use_dp4a();
+    glm_matmul_q8_0_3d_heads_preq_rows_kernel<<<(unsigned)((out_count + 255u) / 256u), 256>>>(
+            (float *)out->ptr,
+            reinterpret_cast<const unsigned char *>(wptr),
+            xq,
+            xscale,
+            in_dim,
+            out_dim,
+            n_head,
+            blocks,
+            use_dp4a);
+    return cuda_ok(cudaGetLastError(), "glm q8_0 3d launch");
 }
 
 extern "C" int ds4_gpu_matmul_q8_0_pair_tensor(

@@ -5872,6 +5872,23 @@ static DS4_MAYBE_UNUSED bool weights_model_map_output_spans(
     return model_map_span_vec_finish(spans);
 }
 
+static DS4_MAYBE_UNUSED bool weights_model_map_glm_dsa_diagnostic_spans(
+        const ds4_weights *w,
+        bool               include_3d_q8,
+        ds4_model_map_span_vec *spans) {
+    if (!w || !spans) return false;
+    memset(spans, 0, sizeof(*spans));
+    model_map_span_vec_include_one(spans, w->output_norm);
+    model_map_span_vec_include_one(spans, w->output);
+    if (include_3d_q8) {
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+            model_map_span_vec_include_one(spans, w->layer[il].glm_attn_k_b);
+            model_map_span_vec_include_one(spans, w->layer[il].glm_attn_v_b);
+        }
+    }
+    return model_map_span_vec_finish(spans);
+}
+
 static void mtp_weights_bind(ds4_mtp_weights *w, const ds4_model *m) {
     memset(w, 0, sizeof(*w));
 
@@ -12133,6 +12150,165 @@ static void glm_matvec_q8_0_3d_heads_transposed(
     }
 }
 
+#ifndef DS4_NO_GPU
+#if !defined(__APPLE__)
+static float max_abs_diff(const float *a, const float *b, uint64_t n);
+static float rms_abs_diff(const float *a, const float *b, uint64_t n);
+
+static bool glm_dsa_cuda_3d_q8_disabled(void) {
+    return getenv("DS4_GLM_DSA_DISABLE_CUDA_3D_Q8") != NULL;
+}
+
+static bool glm_dsa_cuda_3d_q8_enabled(void) {
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_CUDA_3D_Q8");
+    return v && v[0] && strcmp(v, "0") != 0 &&
+           !glm_dsa_cuda_3d_q8_disabled();
+}
+
+static bool glm_dsa_cuda_3d_q8_check_enabled(void) {
+    return getenv("DS4_GLM_DSA_CUDA_3D_CHECK") != NULL ||
+           getenv("DS4_GLM_DSA_CUDA_CHECK") != NULL;
+}
+
+static bool glm_matvec_q8_0_3d_heads_cuda(
+        float            *out,
+        const ds4_model  *m,
+        const ds4_tensor *w,
+        const float      *x,
+        bool              transposed) {
+    if (!out || !m || !w || !x || w->type != DS4_TENSOR_Q8_0 || w->ndim != 3) {
+        return false;
+    }
+
+    const uint64_t out_dim = transposed ? w->dim[0] : w->dim[1];
+    const uint64_t in_dim = transposed ? w->dim[1] : w->dim[0];
+    const uint64_t n_head = w->dim[2];
+    if (in_dim > UINT64_MAX / sizeof(float) ||
+        out_dim > UINT64_MAX / n_head) {
+        return false;
+    }
+    const uint64_t out_count = n_head * out_dim;
+    if (out_count > UINT64_MAX / sizeof(float)) return false;
+
+    ds4_gpu_tensor *inp = ds4_gpu_tensor_alloc(in_dim * sizeof(float));
+    ds4_gpu_tensor *dst = ds4_gpu_tensor_alloc(out_count * sizeof(float));
+    bool ok = inp && dst;
+    if (ok) ok = ds4_gpu_tensor_write(inp, 0, x, in_dim * sizeof(float)) != 0;
+    if (ok) ok = ds4_gpu_glm_matmul_q8_0_3d_heads_tensor(dst,
+                                                           m->map,
+                                                           m->size,
+                                                           w->abs_offset,
+                                                           in_dim,
+                                                           out_dim,
+                                                           n_head,
+                                                           inp,
+                                                           transposed) != 0;
+    if (ok) ok = ds4_gpu_tensor_read(dst, 0, out, out_count * sizeof(float)) != 0;
+
+    ds4_gpu_tensor_free(dst);
+    ds4_gpu_tensor_free(inp);
+    return ok;
+}
+
+static void glm_dsa_cuda_3d_q8_check(
+        const char       *label,
+        const float      *cpu_ref,
+        const float      *cuda_out,
+        uint64_t          n,
+        bool              transposed) {
+    const float max_diff = max_abs_diff(cpu_ref, cuda_out, n);
+    const float rms_diff = rms_abs_diff(cpu_ref, cuda_out, n);
+    static bool printed_plain = false;
+    static bool printed_transposed = false;
+    bool *printed = transposed ? &printed_transposed : &printed_plain;
+    if (!*printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA CUDA 3D Q8_0 check %s max=%g rms=%g values=%llu\n",
+                label,
+                max_diff,
+                rms_diff,
+                (unsigned long long)n);
+        *printed = true;
+    }
+    if (max_diff > 1.0e-3f) {
+        fprintf(stderr,
+                "ds4: GLM-DSA CUDA 3D Q8_0 check failed for %s: max=%g rms=%g\n",
+                label,
+                max_diff,
+                rms_diff);
+        ds4_die("GLM-DSA CUDA 3D Q8_0 projection check failed");
+    }
+}
+#endif
+#endif
+
+static void glm_matvec_q8_0_3d_heads_backend(
+        float            *out,
+        const ds4_model  *m,
+        const ds4_tensor *w,
+        const float      *x,
+        ds4_backend       backend) {
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__)
+    if (backend == DS4_BACKEND_CUDA && glm_dsa_cuda_3d_q8_enabled()) {
+        static bool notice_printed = false;
+        if (!notice_printed) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA CUDA diagnostic using CUDA GLM Q8_0 3D projections\n");
+            notice_printed = true;
+        }
+
+        float *cpu_ref = NULL;
+        const uint64_t n = w->dim[2] * w->dim[1];
+        if (glm_dsa_cuda_3d_q8_check_enabled()) {
+            cpu_ref = xmalloc((size_t)n * sizeof(cpu_ref[0]));
+            glm_matvec_q8_0_3d_heads(cpu_ref, m, w, x);
+        }
+        if (!glm_matvec_q8_0_3d_heads_cuda(out, m, w, x, false)) {
+            free(cpu_ref);
+            ds4_die("GLM-DSA CUDA GLM Q8_0 3D projection failed");
+        }
+        if (cpu_ref) {
+            glm_dsa_cuda_3d_q8_check("heads", cpu_ref, out, n, false);
+            free(cpu_ref);
+        }
+        return;
+    }
+#else
+    (void)backend;
+#endif
+    glm_matvec_q8_0_3d_heads(out, m, w, x);
+}
+
+static void glm_matvec_q8_0_3d_heads_transposed_backend(
+        float            *out,
+        const ds4_model  *m,
+        const ds4_tensor *w,
+        const float      *x,
+        ds4_backend       backend) {
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__)
+    if (backend == DS4_BACKEND_CUDA && glm_dsa_cuda_3d_q8_enabled()) {
+        float *cpu_ref = NULL;
+        const uint64_t n = w->dim[2] * w->dim[0];
+        if (glm_dsa_cuda_3d_q8_check_enabled()) {
+            cpu_ref = xmalloc((size_t)n * sizeof(cpu_ref[0]));
+            glm_matvec_q8_0_3d_heads_transposed(cpu_ref, m, w, x);
+        }
+        if (!glm_matvec_q8_0_3d_heads_cuda(out, m, w, x, true)) {
+            free(cpu_ref);
+            ds4_die("GLM-DSA CUDA GLM Q8_0 transposed 3D projection failed");
+        }
+        if (cpu_ref) {
+            glm_dsa_cuda_3d_q8_check("heads_transposed", cpu_ref, out, n, true);
+            free(cpu_ref);
+        }
+        return;
+    }
+#else
+    (void)backend;
+#endif
+    glm_matvec_q8_0_3d_heads_transposed(out, m, w, x);
+}
+
 static void glm_dense_ffn_one(
         float                   *out,
         const ds4_model         *model,
@@ -12348,7 +12524,8 @@ static void glm_attention_single_one(
         float                   *out,
         const ds4_model         *model,
         const ds4_layer_weights *layer,
-        const float             *x) {
+        const float             *x,
+        ds4_backend              backend) {
     const uint64_t kv_lora_rank = layer->attn_kv_a_norm->dim[0];
     float *norm = xmalloc((size_t)DS4_N_EMBD * sizeof(norm[0]));
     float *kv = xmalloc((size_t)(kv_lora_rank + DS4_N_ROT) * sizeof(kv[0]));
@@ -12365,7 +12542,8 @@ static void glm_attention_single_one(
      * softmax weight is therefore one, so Q/K/indexer affect no logits here; the
      * attention output is the current value projection followed by o_proj.
      */
-    glm_matvec_q8_0_3d_heads(values, model, layer->glm_attn_v_b, kv_norm);
+    glm_matvec_q8_0_3d_heads_backend(values, model, layer->glm_attn_v_b, kv_norm,
+                                     backend);
     matvec_q8_0(out, model, layer->glm_attn_output, values);
 
     free(values);
@@ -12382,7 +12560,8 @@ static void glm_attention_prompt_batch(
         uint32_t                 n_tok,
         uint32_t                 il,
         glm_dsa_layer_cache     *cache,
-        uint32_t                 cap) {
+        uint32_t                 cap,
+        ds4_backend              backend) {
     const uint32_t k_nope_dim = DS4_N_HEAD_DIM - DS4_N_ROT;
     const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
     const uint64_t k_nope_all_dim = (uint64_t)DS4_N_HEAD * k_nope_dim;
@@ -12422,8 +12601,12 @@ static void glm_attention_prompt_batch(
         matvec_q8_0(kv, model, layer->glm_attn_kv_a_mqa, norm);
         rms_norm_weight(kv_norm, kv, tensor_data(model, layer->attn_kv_a_norm),
                         kv_lora_rank, DS4_RMS_EPS);
-        glm_matvec_q8_0_3d_heads_transposed(knt, model, layer->glm_attn_k_b, kv_norm);
-        glm_matvec_q8_0_3d_heads(vt, model, layer->glm_attn_v_b, kv_norm);
+        glm_matvec_q8_0_3d_heads_transposed_backend(knt, model,
+                                                    layer->glm_attn_k_b,
+                                                    kv_norm,
+                                                    backend);
+        glm_matvec_q8_0_3d_heads_backend(vt, model, layer->glm_attn_v_b,
+                                         kv_norm, backend);
         memcpy(krt, kv + kv_lora_rank, (size_t)DS4_N_ROT * sizeof(krt[0]));
         rope_tail_layer_inplace(krt, 1, DS4_N_ROT, DS4_N_ROT, t, il, false);
     }
@@ -12498,7 +12681,8 @@ static void glm_attention_cached_one(
         const float             *x,
         uint32_t                 pos,
         uint32_t                 il,
-        uint32_t                 cap) {
+        uint32_t                 cap,
+        ds4_backend              backend) {
     if (pos != cache->len) ds4_die("GLM-DSA decode cache position mismatch");
     if (cache->len >= cap) ds4_die("GLM-DSA decode cache capacity exceeded");
 
@@ -12535,8 +12719,12 @@ static void glm_attention_cached_one(
     float *k_nope = cache->k_nope + (uint64_t)pos * k_nope_all_dim;
     float *k_rot = cache->k_rot + (uint64_t)pos * DS4_N_ROT;
     float *v = cache->v + (uint64_t)pos * v_dim;
-    glm_matvec_q8_0_3d_heads_transposed(k_nope, model, layer->glm_attn_k_b, kv_norm);
-    glm_matvec_q8_0_3d_heads(v, model, layer->glm_attn_v_b, kv_norm);
+    glm_matvec_q8_0_3d_heads_transposed_backend(k_nope, model,
+                                                layer->glm_attn_k_b,
+                                                kv_norm,
+                                                backend);
+    glm_matvec_q8_0_3d_heads_backend(v, model, layer->glm_attn_v_b,
+                                     kv_norm, backend);
     memcpy(k_rot, kv + kv_lora_rank, (size_t)DS4_N_ROT * sizeof(k_rot[0]));
     rope_tail_layer_inplace(k_rot, 1, DS4_N_ROT, DS4_N_ROT, pos, il, false);
     cache->len++;
@@ -12589,13 +12777,14 @@ static void glm_layer_forward_single(
         const ds4_model         *model,
         const ds4_layer_weights *layer,
         const float             *x,
-        uint32_t                 il) {
+        uint32_t                 il,
+        ds4_backend              backend) {
     float *attn = xmalloc((size_t)DS4_N_EMBD * sizeof(attn[0]));
     float *after_attn = xmalloc((size_t)DS4_N_EMBD * sizeof(after_attn[0]));
     float *ffn_norm = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn_norm[0]));
     float *ffn = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn[0]));
 
-    glm_attention_single_one(attn, model, layer, x);
+    glm_attention_single_one(attn, model, layer, x, backend);
     for (uint32_t i = 0; i < DS4_N_EMBD; i++) after_attn[i] = x[i] + attn[i];
 
     rms_norm_weight(ffn_norm, after_attn, tensor_data(model, layer->ffn_norm),
@@ -12621,13 +12810,15 @@ static void glm_layer_forward_cached_one(
         const float             *x,
         uint32_t                 pos,
         uint32_t                 il,
-        uint32_t                 cap) {
+        uint32_t                 cap,
+        ds4_backend              backend) {
     float *attn = xmalloc((size_t)DS4_N_EMBD * sizeof(attn[0]));
     float *after_attn = xmalloc((size_t)DS4_N_EMBD * sizeof(after_attn[0]));
     float *ffn_norm = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn_norm[0]));
     float *ffn = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn[0]));
 
-    glm_attention_cached_one(attn, model, layer, cache, x, pos, il, cap);
+    glm_attention_cached_one(attn, model, layer, cache, x, pos, il, cap,
+                             backend);
     for (uint32_t i = 0; i < DS4_N_EMBD; i++) after_attn[i] = x[i] + attn[i];
 
     rms_norm_weight(ffn_norm, after_attn, tensor_data(model, layer->ffn_norm),
@@ -12653,12 +12844,14 @@ static void glm_layer_forward_prompt(
         uint32_t                 n_tok,
         uint32_t                 il,
         glm_dsa_layer_cache     *cache,
-        uint32_t                 cap) {
+        uint32_t                 cap,
+        ds4_backend              backend) {
     float *attn = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(attn[0]));
     float *ffn_norm = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn_norm[0]));
     float *ffn = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn[0]));
 
-    glm_attention_prompt_batch(attn, model, layer, x, n_tok, il, cache, cap);
+    glm_attention_prompt_batch(attn, model, layer, x, n_tok, il, cache, cap,
+                               backend);
     for (uint32_t t = 0; t < n_tok; t++) {
         const float *xt = x + (uint64_t)t * DS4_N_EMBD;
         const float *at = attn + (uint64_t)t * DS4_N_EMBD;
@@ -12823,7 +13016,8 @@ static void forward_glm_dsa_first_token_cpu(
 
     embed_token_f16(model, weights, token, cur);
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        glm_layer_forward_single(next, model, &weights->layer[il], cur, il);
+        glm_layer_forward_single(next, model, &weights->layer[il], cur, il,
+                                 backend);
         float *tmp = cur;
         cur = next;
         next = tmp;
@@ -12862,7 +13056,8 @@ static void forward_glm_dsa_prompt_cached_cpu(
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         glm_layer_forward_prompt(next, model, &weights->layer[il], cur, n_tok, il,
                                  cache ? &cache->layer[il] : NULL,
-                                 cache ? cache->cap : 0);
+                                 cache ? cache->cap : 0,
+                                 backend);
         float *tmp = cur;
         cur = next;
         next = tmp;
@@ -12909,7 +13104,8 @@ static void forward_glm_dsa_cached_token_cpu(
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         glm_layer_forward_cached_one(next, model, &weights->layer[il],
                                      &cache->layer[il], cur, pos, il,
-                                     cache->cap);
+                                     cache->cap,
+                                     backend);
         float *tmp = cur;
         cur = next;
         next = tmp;
@@ -28669,36 +28865,50 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             ds4_gpu_set_quality(e->quality);
             ds4_gpu_set_ssd_streaming(false);
 
-            uint64_t offsets[2];
-            uint64_t sizes[2];
-            uint32_t count = 0;
-            uint64_t max_tensor_bytes = 0;
-            const ds4_tensor *output_tensors[2] = {
-                e->weights.output_norm,
-                e->weights.output,
-            };
-            for (uint32_t i = 0; i < 2u; i++) {
-                const ds4_tensor *t = output_tensors[i];
-                if (!t || t->bytes == 0) continue;
-                offsets[count] = t->abs_offset;
-                sizes[count] = t->bytes;
-                if (t->bytes > max_tensor_bytes) max_tensor_bytes = t->bytes;
-                count++;
-            }
-            if (count == 0 ||
-                !ds4_gpu_set_model_map_spans(e->model.map,
-                                             e->model.size,
-                                             offsets,
-                                             sizes,
-                                             count,
-                                             max_tensor_bytes)) {
+#if !defined(__APPLE__)
+            const bool cuda_3d_q8 =
+                e->backend == DS4_BACKEND_CUDA &&
+                glm_dsa_cuda_3d_q8_enabled();
+#else
+            const bool cuda_3d_q8 = false;
+#endif
+            ds4_model_map_span_vec spans = {0};
+            if (!weights_model_map_glm_dsa_diagnostic_spans(&e->weights,
+                                                            cuda_3d_q8,
+                                                            &spans)) {
                 fprintf(stderr,
-                        "ds4: %s failed to map GLM-DSA diagnostic output-head tensors\n",
+                        "ds4: %s failed to collect GLM-DSA diagnostic tensors\n",
                         ds4_backend_name(e->backend));
+                free(spans.v);
                 ds4_engine_close(e);
                 *out = NULL;
                 return 1;
             }
+            uint64_t *offsets = xmalloc((size_t)spans.len * sizeof(offsets[0]));
+            uint64_t *sizes = xmalloc((size_t)spans.len * sizeof(sizes[0]));
+            for (uint32_t i = 0; i < spans.len; i++) {
+                offsets[i] = spans.v[i].off;
+                sizes[i] = spans.v[i].end - spans.v[i].off;
+            }
+            if (!ds4_gpu_set_model_map_spans(e->model.map,
+                                             e->model.size,
+                                             offsets,
+                                             sizes,
+                                             spans.len,
+                                             spans.max_tensor_bytes)) {
+                fprintf(stderr,
+                        "ds4: %s failed to map GLM-DSA diagnostic tensors\n",
+                        ds4_backend_name(e->backend));
+                free(offsets);
+                free(sizes);
+                free(spans.v);
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            free(offsets);
+            free(sizes);
+            free(spans.v);
             (void)ds4_gpu_set_model_fd_for_map(e->model.fd, e->model.map);
 #if !defined(__APPLE__)
             const bool cuda_output_head =
@@ -28709,10 +28919,12 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
 #endif
             fprintf(stderr,
                     "ds4: %s backend initialized for GLM-DSA diagnostics "
-                    "(%s)\n",
+                    "(%s, %s)\n",
                     ds4_backend_name(e->backend),
                     cuda_output_head ? "CUDA output head enabled" :
-                                       "CPU output head for now");
+                                       "CPU output head for now",
+                    cuda_3d_q8 ? "CUDA GLM Q8_0 3D projections enabled" :
+                                  "CPU GLM Q8_0 3D projections");
         }
 #else
         if (graph_backend) {

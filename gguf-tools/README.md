@@ -133,13 +133,20 @@ tokens.  These paths intentionally do not implement the long-context indexer
 graph, production session integration, MTP policy, sampling, or full
 Metal/CUDA/ROCm GLM graph execution.  On CUDA builds, `--cuda` initializes the
 CUDA backend for GLM diagnostics and runs the final GLM RMSNorm plus Q8_0
-vocabulary projection on CUDA while the GLM layers themselves still use the CPU
-diagnostic kernels.  Set `DS4_GLM_DSA_DISABLE_CUDA_OUTPUT_HEAD=1` to force the
-old CPU output head.  Set `DS4_GLM_DSA_CUDA_CHECK=1` to compute a CPU output-head
-reference and fail if the CUDA head changes the argmax or exceeds the diagnostic
-tolerance.  Set `DS4_GLM_DSA_CACHE_CHECK=1` to make the cached greedy diagnostic
-recompute each checked prefix through the full short-prompt CPU path and compare
-logits; `DS4_GLM_DSA_CACHE_CHECK_TOL` overrides the default `1e-3`
+vocabulary projection on CUDA.  The GLM layer driver, attention softmax, cache
+maintenance, and FFN/MoE work still use the CPU diagnostic kernels by default.
+`DS4_GLM_DSA_ENABLE_CUDA_3D_Q8=1` opts in to experimental CUDA execution for the
+GLM `attn_k_b`/`attn_v_b` Q8_0 3D projections; leave it off for cache-clean
+diagnostics, because tiny projection-level differences can still be amplified by
+the CPU router/MoE path.  Set `DS4_GLM_DSA_DISABLE_CUDA_3D_Q8=1` to force the
+GLM Q8_0 3D projections back to CPU even when the experimental opt-in is set,
+and `DS4_GLM_DSA_DISABLE_CUDA_OUTPUT_HEAD=1` to force the old CPU output head.
+Set `DS4_GLM_DSA_CUDA_3D_CHECK=1` to compare every opted-in CUDA GLM Q8_0 3D
+projection against the CPU projection, or `DS4_GLM_DSA_CUDA_CHECK=1` to enable
+all current CUDA diagnostic checks, including the output head.  Set
+`DS4_GLM_DSA_CACHE_CHECK=1` to make the cached greedy diagnostic recompute each
+checked prefix through the full short-prompt CPU path and compare logits;
+`DS4_GLM_DSA_CACHE_CHECK_TOL` overrides the default `1e-3`
 maximum-logit-difference tolerance.
 Run `make glm-dsa-inspect-test` from the repository root for a small generated
 GGUF regression test of the inspect and reject paths.
@@ -275,16 +282,23 @@ then generated `Paris` in 1:00.19 with 63.08 GiB max RSS and no swap for `-n 1`,
 and `Paris.` in 1:45.69 with 63.22 GiB max RSS and no swap for `-n 2`.
 
 A CUDA build was also verified on AWS `g6e` instances with one NVIDIA L40S.
-The first CUDA GLM tranche initializes the CUDA backend and runs the GLM output
+The default CUDA GLM tranche initializes the CUDA backend and runs the GLM output
 head on CUDA while keeping the GLM layers on the CPU diagnostic path.  With
 `DS4_GLM_DSA_CUDA_CHECK=1`, `--cuda --first-token-test -p "Hello from ds4"`
-matched the CPU output head with `logits_max=1.04904e-05`, unchanged argmax, and
-completed in 46.61 seconds.  The `--cuda --glm-dsa-greedy-test -n 2` France
-prompt completed with `Paris.`, CUDA output-head checks below `8e-06`, cache
-checks below `8e-06`, zero swap, and exit status 0.  This is real CUDA execution
-inside the diagnostic path, but it is not a full GLM GPU graph.  A true GLM GPU
-path still needs GLM-specific attention/KV/indexer graph work rather than reuse
-of the current DeepSeek graph.
+matched the CPU output head with `logits_max=1.14441e-05`, unchanged argmax, and
+completed in 48.12 seconds.  With `DS4_GLM_DSA_CUDA_CHECK=1
+DS4_GLM_DSA_CACHE_CHECK=1`, the default `--cuda --glm-dsa-greedy-test -n 1`
+France prompt completed with `Paris`, output-head and cache checks below
+`8e-06`, 67.8 GiB max RSS, zero swap, and exit status 0.  The experimental
+`DS4_GLM_DSA_ENABLE_CUDA_3D_Q8=1` path exercised CUDA `attn_k_b`/`attn_v_b`
+Q8_0 3D projections, matched each checked projection to the CPU path at
+`<= 1e-09`, and generated `Paris` in 42.19 seconds.  It is deliberately opt-in:
+the same opt-in path is not yet cache-check clean end-to-end
+(`logits_max` about `3.5` on the France prefill, unchanged top token), most
+likely because tiny attention-side numeric differences can perturb later CPU
+router/MoE choices.  This is real CUDA execution inside the diagnostic path, but
+it is not a full GLM GPU graph.  A true GLM GPU path still needs GLM-specific
+attention/KV/indexer graph work rather than reuse of the current DeepSeek graph.
 
 Use `--dump-gguf-tensors` to write the parsed GGUF tensor directory as TSV:
 

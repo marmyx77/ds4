@@ -927,11 +927,24 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
     if (diagnostic) {
         if (rc == 0) {
             if (cfg->gen.glm_dsa_prompt_test || cfg->gen.glm_dsa_greedy_test) {
-                if (cfg->engine.backend == DS4_BACKEND_CUDA &&
-                    getenv("DS4_GLM_DSA_DISABLE_CUDA_OUTPUT_HEAD") == NULL) {
+                const bool cuda_output_head =
+                    cfg->engine.backend == DS4_BACKEND_CUDA &&
+                    getenv("DS4_GLM_DSA_DISABLE_CUDA_OUTPUT_HEAD") == NULL;
+                const char *cuda_3d_q8_env =
+                    getenv("DS4_GLM_DSA_ENABLE_CUDA_3D_Q8");
+                const bool cuda_3d_q8 =
+                    cfg->engine.backend == DS4_BACKEND_CUDA &&
+                    cuda_3d_q8_env && cuda_3d_q8_env[0] &&
+                    strcmp(cuda_3d_q8_env, "0") != 0 &&
+                    getenv("DS4_GLM_DSA_DISABLE_CUDA_3D_Q8") == NULL;
+                if (cuda_output_head || cuda_3d_q8) {
                     fprintf(stderr,
-                            "ds4: GLM-DSA diagnostic run completed with CPU GLM layers "
-                            "and the CUDA output head (engine backend: %s).\n",
+                            "ds4: GLM-DSA diagnostic run completed with CPU GLM driver, "
+                            "%s, and %s (engine backend: %s).\n",
+                            cuda_3d_q8 ? "CUDA GLM Q8_0 3D projections" :
+                                         "CPU GLM Q8_0 3D projections",
+                            cuda_output_head ? "the CUDA output head" :
+                                               "the CPU output head",
                             ds4_backend_name(cfg->engine.backend));
                 } else {
                     fprintf(stderr,
