@@ -133,9 +133,11 @@ tokens.  The diagnostic caps can be raised for controlled experiments with
 `DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS` and
 `DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS`; values are still clamped to
 `indexer.top_k`, because the diagnostic path only represents prefixes where all
-causal tokens remain visible without the long-context DSA indexer graph.  These
-paths intentionally do not implement production session integration, MTP policy,
-sampling, or full
+causal tokens remain visible without the long-context DSA indexer graph.  Raised
+caps are correctness aids, not 64 GiB guarantees: cache-check runs recompute full
+prefixes and can use substantially more memory than the default diagnostic
+settings.  These paths intentionally do not implement production session
+integration, MTP policy, sampling, or full
 Metal/CUDA/ROCm GLM graph execution.  On CUDA builds, `--cuda` initializes the
 CUDA backend for GLM diagnostics and runs the final GLM RMSNorm plus Q8_0
 vocabulary projection on CUDA.  The GLM layer driver, attention softmax, cache
@@ -308,8 +310,14 @@ zero swap, 1:18.51 wall time, exit status 0).
 The additional `DS4_GLM_DSA_ENABLE_CUDA_3D_Q8_V=1` experiment exercises
 `attn_v_b` as well and can still generate the expected first token, but it is not
 cache-check clean yet (`logits_max` about `3.5` on the France prefill, unchanged
-top token).  This is real CUDA execution inside the diagnostic path, but it is
-not a full GLM GPU graph.  A true GLM GPU path still needs GLM-specific
+top token).  A raised-cap CUDA diagnostic run with
+`DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS=80`,
+`DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS=6`, K-only CUDA 3D projection, output-head
+checks, and cache-checks generated six tokens with every cache check below
+`1e-05`, but used 75.9 GiB max RSS and is therefore a larger-memory correctness
+run rather than a 64 GiB feasibility run.  This is real CUDA execution inside
+the diagnostic path, but it is not a full GLM GPU graph.  A true GLM GPU path
+still needs GLM-specific
 attention/KV/indexer graph work rather than reuse of the current DeepSeek graph.
 
 Use `--dump-gguf-tensors` to write the parsed GGUF tensor directory as TSV:
