@@ -130,10 +130,16 @@ greedy diagnostic over the same short-prompt path: prompt prefill fills a
 per-layer GLM K-nope/K-rot/V cache, later generated tokens run incrementally,
 `-n` is capped at 4 generated tokens, and the total prefix remains capped at 64
 tokens.  These paths intentionally do not implement the long-context indexer
-graph, production session integration, MTP policy, sampling, or Metal/CUDA/ROCm
-GLM graph execution.  Set `DS4_GLM_DSA_CACHE_CHECK=1` to make the cached greedy
-diagnostic recompute each checked prefix through the full short-prompt CPU path
-and compare logits; `DS4_GLM_DSA_CACHE_CHECK_TOL` overrides the default `1e-3`
+graph, production session integration, MTP policy, sampling, or full
+Metal/CUDA/ROCm GLM graph execution.  On CUDA builds, `--cuda` initializes the
+CUDA backend for GLM diagnostics and runs the final GLM RMSNorm plus Q8_0
+vocabulary projection on CUDA while the GLM layers themselves still use the CPU
+diagnostic kernels.  Set `DS4_GLM_DSA_DISABLE_CUDA_OUTPUT_HEAD=1` to force the
+old CPU output head.  Set `DS4_GLM_DSA_CUDA_CHECK=1` to compute a CPU output-head
+reference and fail if the CUDA head changes the argmax or exceeds the diagnostic
+tolerance.  Set `DS4_GLM_DSA_CACHE_CHECK=1` to make the cached greedy diagnostic
+recompute each checked prefix through the full short-prompt CPU path and compare
+logits; `DS4_GLM_DSA_CACHE_CHECK_TOL` overrides the default `1e-3`
 maximum-logit-difference tolerance.
 Run `make glm-dsa-inspect-test` from the repository root for a small generated
 GGUF regression test of the inspect and reject paths.
@@ -268,11 +274,17 @@ with 62.56 GiB max RSS and no swap.  The incremental-cache greedy diagnostic
 then generated `Paris` in 1:00.19 with 63.08 GiB max RSS and no swap for `-n 1`,
 and `Paris.` in 1:45.69 with 63.22 GiB max RSS and no swap for `-n 2`.
 
-A CUDA build was also verified on an AWS `g6e.2xlarge` with one NVIDIA L40S, but
-the GLM diagnostic still runs on the CPU reference path inside that binary.  The
-run exists to check CUDA build/link compatibility after the GLM changes, not to
-claim GPU acceleration for GLM.  A true GLM GPU path still needs GLM-specific
-attention/KV/indexer graph work rather than reuse of the current DeepSeek graph.
+A CUDA build was also verified on AWS `g6e` instances with one NVIDIA L40S.
+The first CUDA GLM tranche initializes the CUDA backend and runs the GLM output
+head on CUDA while keeping the GLM layers on the CPU diagnostic path.  With
+`DS4_GLM_DSA_CUDA_CHECK=1`, `--cuda --first-token-test -p "Hello from ds4"`
+matched the CPU output head with `logits_max=1.04904e-05`, unchanged argmax, and
+completed in 46.61 seconds.  The `--cuda --glm-dsa-greedy-test -n 2` France
+prompt completed with `Paris.`, CUDA output-head checks below `8e-06`, cache
+checks below `8e-06`, zero swap, and exit status 0.  This is real CUDA execution
+inside the diagnostic path, but it is not a full GLM GPU graph.  A true GLM GPU
+path still needs GLM-specific attention/KV/indexer graph work rather than reuse
+of the current DeepSeek graph.
 
 Use `--dump-gguf-tensors` to write the parsed GGUF tensor directory as TSV:
 

@@ -12694,11 +12694,130 @@ static void glm_output_logits_one(
     free(norm);
 }
 
+#ifndef DS4_NO_GPU
+#if !defined(__APPLE__)
+static float max_abs_diff(const float *a, const float *b, uint64_t n);
+static float rms_abs_diff(const float *a, const float *b, uint64_t n);
+static uint64_t argmax_f32(const float *x, uint64_t n);
+
+static bool glm_dsa_cuda_output_head_disabled(void) {
+    return getenv("DS4_GLM_DSA_DISABLE_CUDA_OUTPUT_HEAD") != NULL;
+}
+
+static bool glm_dsa_cuda_output_head_check_enabled(void) {
+    return getenv("DS4_GLM_DSA_CUDA_CHECK") != NULL;
+}
+
+static bool glm_output_logits_one_cuda(
+        float             *logits,
+        const ds4_model   *model,
+        const ds4_weights *weights,
+        const float       *x) {
+    if (!logits || !model || !weights || !x ||
+        !weights->output_norm || !weights->output) {
+        return false;
+    }
+    if (weights->output->type != DS4_TENSOR_Q8_0 ||
+        weights->output->dim[0] != DS4_N_EMBD ||
+        weights->output->dim[1] != DS4_N_VOCAB) {
+        fprintf(stderr, "ds4: GLM-DSA CUDA output head requires a Q8_0 output tensor\n");
+        return false;
+    }
+
+    ds4_gpu_tensor *inp = ds4_gpu_tensor_alloc((uint64_t)DS4_N_EMBD * sizeof(float));
+    ds4_gpu_tensor *norm = ds4_gpu_tensor_alloc((uint64_t)DS4_N_EMBD * sizeof(float));
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc((uint64_t)DS4_N_VOCAB * sizeof(float));
+    bool ok = inp && norm && out;
+
+    if (ok) ok = ds4_gpu_tensor_write(inp, 0, x, (uint64_t)DS4_N_EMBD * sizeof(float)) != 0;
+    if (ok) ok = ds4_gpu_rms_norm_weight_tensor(norm,
+                                                  inp,
+                                                  model->map,
+                                                  model->size,
+                                                  weights->output_norm->abs_offset,
+                                                  DS4_N_EMBD,
+                                                  DS4_RMS_EPS) != 0;
+    if (ok) ok = ds4_gpu_matmul_q8_0_tensor(out,
+                                              model->map,
+                                              model->size,
+                                              weights->output->abs_offset,
+                                              DS4_N_EMBD,
+                                              DS4_N_VOCAB,
+                                              norm,
+                                              1) != 0;
+    if (ok) ok = ds4_gpu_tensor_read(out, 0, logits,
+                                      (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
+
+    ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(norm);
+    ds4_gpu_tensor_free(inp);
+    return ok;
+}
+#endif
+
+static void glm_output_logits_one_backend(
+        float             *logits,
+        const ds4_model   *model,
+        const ds4_weights *weights,
+        const float       *x,
+        ds4_backend        backend) {
+#if !defined(__APPLE__)
+    if (backend == DS4_BACKEND_CUDA && !glm_dsa_cuda_output_head_disabled()) {
+        static bool notice_printed = false;
+        if (!notice_printed) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA CUDA diagnostic using CUDA output head "
+                    "(CPU layers, CUDA RMSNorm+Q8_0 vocab projection)\n");
+            notice_printed = true;
+        }
+
+        float *cpu_ref = NULL;
+        if (glm_dsa_cuda_output_head_check_enabled()) {
+            cpu_ref = xmalloc((size_t)DS4_N_VOCAB * sizeof(cpu_ref[0]));
+            glm_output_logits_one(cpu_ref, model, weights, x);
+        }
+
+        if (!glm_output_logits_one_cuda(logits, model, weights, x)) {
+            free(cpu_ref);
+            ds4_die("GLM-DSA CUDA output head failed");
+        }
+
+        if (cpu_ref) {
+            const float max_diff = max_abs_diff(cpu_ref, logits, DS4_N_VOCAB);
+            const float rms_diff = rms_abs_diff(cpu_ref, logits, DS4_N_VOCAB);
+            const uint64_t cpu_top = argmax_f32(cpu_ref, DS4_N_VOCAB);
+            const uint64_t gpu_top = argmax_f32(logits, DS4_N_VOCAB);
+            fprintf(stderr,
+                    "ds4: GLM-DSA CUDA output head check logits_max=%g "
+                    "logits_rms=%g cpu_top=%llu gpu_top=%llu "
+                    "cpu_top_logit=%g gpu_top_logit=%g\n",
+                    max_diff,
+                    rms_diff,
+                    (unsigned long long)cpu_top,
+                    (unsigned long long)gpu_top,
+                    cpu_ref[cpu_top],
+                    logits[gpu_top]);
+            if (cpu_top != gpu_top || max_diff > 1.0e-3f) {
+                free(cpu_ref);
+                ds4_die("GLM-DSA CUDA output head check failed");
+            }
+            free(cpu_ref);
+        }
+        return;
+    }
+#else
+    (void)backend;
+#endif
+    glm_output_logits_one(logits, model, weights, x);
+}
+#endif
+
 static void forward_glm_dsa_first_token_cpu(
         float             *logits,
         const ds4_model   *model,
         const ds4_weights *weights,
-        int                token) {
+        int                token,
+        ds4_backend        backend) {
     float *cur = xmalloc((size_t)DS4_N_EMBD * sizeof(cur[0]));
     float *next = xmalloc((size_t)DS4_N_EMBD * sizeof(next[0]));
 
@@ -12714,7 +12833,12 @@ static void forward_glm_dsa_first_token_cpu(
     }
     fputc('\n', stderr);
 
+#ifdef DS4_NO_GPU
+    (void)backend;
     glm_output_logits_one(logits, model, weights, cur);
+#else
+    glm_output_logits_one_backend(logits, model, weights, cur, backend);
+#endif
 
     free(next);
     free(cur);
@@ -12725,7 +12849,8 @@ static void forward_glm_dsa_prompt_cached_cpu(
         const ds4_model   *model,
         const ds4_weights *weights,
         const ds4_tokens  *prompt,
-        glm_dsa_decode_cache *cache) {
+        glm_dsa_decode_cache *cache,
+        ds4_backend        backend) {
     const uint32_t n_tok = (uint32_t)prompt->len;
     float *cur = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(cur[0]));
     float *next = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(next[0]));
@@ -12747,8 +12872,15 @@ static void forward_glm_dsa_prompt_cached_cpu(
     }
     fputc('\n', stderr);
 
+#ifdef DS4_NO_GPU
+    (void)backend;
     glm_output_logits_one(logits, model, weights,
                           cur + (uint64_t)(n_tok - 1u) * DS4_N_EMBD);
+#else
+    glm_output_logits_one_backend(logits, model, weights,
+                                  cur + (uint64_t)(n_tok - 1u) * DS4_N_EMBD,
+                                  backend);
+#endif
 
     free(next);
     free(cur);
@@ -12759,7 +12891,7 @@ static void forward_glm_dsa_prompt_cpu(
         const ds4_model   *model,
         const ds4_weights *weights,
         const ds4_tokens  *prompt) {
-    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, NULL);
+    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, NULL, DS4_BACKEND_CPU);
 }
 
 static void forward_glm_dsa_cached_token_cpu(
@@ -12768,7 +12900,8 @@ static void forward_glm_dsa_cached_token_cpu(
         const ds4_weights    *weights,
         glm_dsa_decode_cache *cache,
         int                   token,
-        uint32_t              pos) {
+        uint32_t              pos,
+        ds4_backend           backend) {
     float *cur = xmalloc((size_t)DS4_N_EMBD * sizeof(cur[0]));
     float *next = xmalloc((size_t)DS4_N_EMBD * sizeof(next[0]));
 
@@ -12786,7 +12919,12 @@ static void forward_glm_dsa_cached_token_cpu(
     }
     fputc('\n', stderr);
 
+#ifdef DS4_NO_GPU
+    (void)backend;
     glm_output_logits_one(logits, model, weights, cur);
+#else
+    glm_output_logits_one_backend(logits, model, weights, cur, backend);
+#endif
 
     free(next);
     free(cur);
@@ -27963,7 +28101,7 @@ int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *prompt) {
 
     if (e->glm_dsa) {
         float *logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(logits[0]));
-        forward_glm_dsa_first_token_cpu(logits, model, weights, prompt->v[0]);
+        forward_glm_dsa_first_token_cpu(logits, model, weights, prompt->v[0], e->backend);
         print_vec_stats("glm-dsa first-token logits", logits, DS4_N_VOCAB);
 
         int best[8];
@@ -27978,7 +28116,7 @@ int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *prompt) {
             }
         }
 
-        printf("top logits after GLM-DSA single-token CPU pass:\n");
+        printf("top logits after GLM-DSA single-token diagnostic pass:\n");
         for (int i = 0; i < 8; i++) {
             printf("  %6d  %9.4f  %.*s\n",
                 best[i],
@@ -28054,7 +28192,7 @@ int ds4_engine_glm_dsa_prompt_test(ds4_engine *e, const ds4_tokens *prompt) {
             "ds4: GLM-DSA short-prompt prefill uses dense causal attention "
             "because prompt tokens (%d) <= indexer top-k (%u)\n",
             prompt->len, DS4_N_INDEXER_TOP_K);
-    forward_glm_dsa_prompt_cpu(logits, model, weights, prompt);
+    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, NULL, e->backend);
     print_vec_stats("glm-dsa prompt logits", logits, DS4_N_VOCAB);
 
     int best[8];
@@ -28069,7 +28207,7 @@ int ds4_engine_glm_dsa_prompt_test(ds4_engine *e, const ds4_tokens *prompt) {
         }
     }
 
-    printf("top logits after GLM-DSA short-prompt CPU prefill:\n");
+    printf("top logits after GLM-DSA short-prompt diagnostic prefill:\n");
     for (int i = 0; i < 8; i++) {
         printf("  %6d  %9.4f  %.*s\n",
             best[i],
@@ -28205,7 +28343,7 @@ int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int 
 
     fprintf(stderr,
             "ds4: GLM-DSA greedy diagnostic uses a CPU incremental short-prompt KV cache\n");
-    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, &cache);
+    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, &cache, e->backend);
     if (cache_check &&
         glm_dsa_cache_check_logits(model, weights, &transcript, logits, "prefill") != 0) {
         fprintf(stderr, "ds4: GLM-DSA prefill cache check failed\n");
@@ -28236,7 +28374,7 @@ int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int 
 
         if (i + 1u < steps) {
             forward_glm_dsa_cached_token_cpu(logits, model, weights, &cache,
-                                             token, pos);
+                                             token, pos, e->backend);
             if (cache_check &&
                 glm_dsa_cache_check_logits(model, weights, &transcript, logits,
                                            "decode") != 0) {
@@ -28502,6 +28640,89 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     if (e->glm_dsa) {
         config_validate_glm_dsa_model(&e->model);
         weights_bind_glm_dsa(&e->weights, &e->model);
+#ifndef DS4_NO_GPU
+        if (graph_backend) {
+            if (e->backend == DS4_BACKEND_CUDA) {
+#ifdef __APPLE__
+                fprintf(stderr, "ds4: CUDA backend requested but this build is linked with Metal, not CUDA\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+#endif
+            }
+            if (e->backend == DS4_BACKEND_METAL) {
+#ifndef __APPLE__
+                fprintf(stderr, "ds4: Metal backend requested but this build is linked with CUDA, not Metal\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+#endif
+            }
+            e->metal_ready = ds4_gpu_init() != 0;
+            if (!e->metal_ready) {
+                fprintf(stderr, "ds4: %s backend unavailable; aborting startup\n",
+                        ds4_backend_name(e->backend));
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            ds4_gpu_set_quality(e->quality);
+            ds4_gpu_set_ssd_streaming(false);
+
+            uint64_t offsets[2];
+            uint64_t sizes[2];
+            uint32_t count = 0;
+            uint64_t max_tensor_bytes = 0;
+            const ds4_tensor *output_tensors[2] = {
+                e->weights.output_norm,
+                e->weights.output,
+            };
+            for (uint32_t i = 0; i < 2u; i++) {
+                const ds4_tensor *t = output_tensors[i];
+                if (!t || t->bytes == 0) continue;
+                offsets[count] = t->abs_offset;
+                sizes[count] = t->bytes;
+                if (t->bytes > max_tensor_bytes) max_tensor_bytes = t->bytes;
+                count++;
+            }
+            if (count == 0 ||
+                !ds4_gpu_set_model_map_spans(e->model.map,
+                                             e->model.size,
+                                             offsets,
+                                             sizes,
+                                             count,
+                                             max_tensor_bytes)) {
+                fprintf(stderr,
+                        "ds4: %s failed to map GLM-DSA diagnostic output-head tensors\n",
+                        ds4_backend_name(e->backend));
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            (void)ds4_gpu_set_model_fd_for_map(e->model.fd, e->model.map);
+#if !defined(__APPLE__)
+            const bool cuda_output_head =
+                e->backend == DS4_BACKEND_CUDA &&
+                !glm_dsa_cuda_output_head_disabled();
+#else
+            const bool cuda_output_head = false;
+#endif
+            fprintf(stderr,
+                    "ds4: %s backend initialized for GLM-DSA diagnostics "
+                    "(%s)\n",
+                    ds4_backend_name(e->backend),
+                    cuda_output_head ? "CUDA output head enabled" :
+                                       "CPU output head for now");
+        }
+#else
+        if (graph_backend) {
+            fprintf(stderr, "ds4: %s backend requested but this build has no graph backend support; aborting startup\n",
+                    ds4_backend_name(e->backend));
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+#endif
         *out = e;
         return 0;
     }

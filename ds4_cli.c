@@ -927,10 +927,18 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
     if (diagnostic) {
         if (rc == 0) {
             if (cfg->gen.glm_dsa_prompt_test || cfg->gen.glm_dsa_greedy_test) {
-                fprintf(stderr,
-                        "ds4: GLM-DSA diagnostic run completed on the CPU reference path "
-                        "(engine backend: %s).\n",
-                        ds4_backend_name(cfg->engine.backend));
+                if (cfg->engine.backend == DS4_BACKEND_CUDA &&
+                    getenv("DS4_GLM_DSA_DISABLE_CUDA_OUTPUT_HEAD") == NULL) {
+                    fprintf(stderr,
+                            "ds4: GLM-DSA diagnostic run completed with CPU GLM layers "
+                            "and the CUDA output head (engine backend: %s).\n",
+                            ds4_backend_name(cfg->engine.backend));
+                } else {
+                    fprintf(stderr,
+                            "ds4: GLM-DSA diagnostic run completed on the CPU reference path "
+                            "(engine backend: %s).\n",
+                            ds4_backend_name(cfg->engine.backend));
+                }
             } else {
                 fprintf(stderr, "ds4: diagnostic run completed on the native %s path.\n",
                         ds4_backend_name(cfg->engine.backend));
