@@ -317,6 +317,17 @@ projections, matched the checked projection to the CPU path exactly on the
 France sample, and remained cache-check clean end-to-end
 (`logits_max=7.62939e-06`, unchanged top token, `Paris`, 67.7 GiB max RSS,
 zero swap, 1:18.51 wall time, exit status 0).
+The same CUDA K-3D path now also supports GLM routed-expert profiling.  On the
+full 244 GiB GGUF, `--cuda --glm-dsa-greedy-test -n 1 --expert-profile` for the
+France prompt generated `Paris`, wrote a JSON profile and hotlist, and recorded
+1050 layer records / 8400 expert selections across the 75 sparse GLM layers.
+That short prompt's simulated latest-N per-layer expert cache reached about
+23.4% hit rate at 8 experts, 38.5% at 16, 45.9% at 32, and 49.2% at 64
+experts; weighted hit rate at 64 experts was about 53.0%, with no meaningful
+gain at 128 or 256 experts for this prompt.  This is a locality measurement,
+not a production cache policy: it suggests the next 64 GiB work should prefer
+profile-guided hotlist seeding and narrower selected-expert streaming over a
+large blind LRU alone.
 The additional `DS4_GLM_DSA_ENABLE_CUDA_3D_Q8_V=1` experiment exercises
 `attn_v_b` as well and can still generate the expected first token, but it is not
 cache-check clean yet (`logits_max` about `3.5` on the France prefill, unchanged
