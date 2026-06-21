@@ -162,7 +162,14 @@ projection path.  Set
 `DS4_GLM_DSA_CACHE_CHECK=1` to make the cached greedy diagnostic recompute each
 checked prefix through the full short-prompt CPU path and compare logits;
 `DS4_GLM_DSA_CACHE_CHECK_TOL` overrides the default `1e-3`
-maximum-logit-difference tolerance.
+maximum-logit-difference tolerance.  Use `--expert-profile FILE`, or
+`DS4_EXPERT_PROFILE=FILE`, on GLM diagnostic runs to write the same routed
+expert locality JSON used by the existing Metal decode profiler.  GLM profiles
+record CPU router selections from the primary diagnostic pass, simulate
+per-layer latest-N expert caches, and can also write a hotlist with
+`DS4_EXPERT_HOTLIST=FILE`.  Cache-check and CUDA layer-check reference passes
+are intentionally excluded from the profile so validation reruns do not double
+count routing events.
 Run `make glm-dsa-inspect-test` from the repository root for a small generated
 GGUF regression test of the inspect and reject paths.
 

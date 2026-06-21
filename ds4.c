@@ -792,14 +792,13 @@ static double now_sec(void) {
 }
 
 /* =========================================================================
- * Metal Routed Expert Locality Profiler.
+ * Routed Expert Locality Profiler.
  * =========================================================================
  *
  * SSD streaming decode needs routed-expert locality data before a cache policy
- * is meaningful. This profiler is intentionally Metal-decode-only for now:
- * it reads the tiny selected-expert and route-weight tensors after router
- * selection, records histograms, and simulates per-layer latest-N unique expert
- * caches without changing normal inference when disabled.
+ * is meaningful. This profiler records router selections, histograms, and
+ * simulated per-layer latest-N unique expert caches without changing normal
+ * inference when disabled.
  */
 
 enum { DS4_EXPERT_PROFILE_MAX_CAPS = 10 };
@@ -818,6 +817,7 @@ typedef struct {
     bool active;
     char *path;
     char *hotlist_path;
+    char source[64];
     char model_name[64];
     uint32_t n_layer;
     uint32_t n_expert;
@@ -898,7 +898,10 @@ static void ds4_json_write_string(FILE *fp, const char *s) {
     fputc('"', fp);
 }
 
-static void ds4_expert_profile_init(const char *path, const char *hotlist_path) {
+static void ds4_expert_profile_init(
+        const char *path,
+        const char *hotlist_path,
+        const char *source) {
     if ((!path || !path[0]) && (!hotlist_path || !hotlist_path[0])) return;
     if (g_expert_profile.active) {
         free(g_expert_profile.path);
@@ -911,6 +914,10 @@ static void ds4_expert_profile_init(const char *path, const char *hotlist_path) 
     if (hotlist_path && hotlist_path[0]) {
         g_expert_profile.hotlist_path = ds4_strdup(hotlist_path);
     }
+    snprintf(g_expert_profile.source,
+             sizeof(g_expert_profile.source),
+             "%s",
+             (source && source[0]) ? source : "decode");
     snprintf(g_expert_profile.model_name,
              sizeof(g_expert_profile.model_name),
              "%s",
@@ -925,7 +932,8 @@ static void ds4_expert_profile_init(const char *path, const char *hotlist_path) 
         g_expert_profile.caps[g_expert_profile.n_caps++] = cap;
     }
     fprintf(stderr,
-            "ds4: Metal expert locality profiler active (profile: %s, hotlist: %s)\n",
+            "ds4: %s expert locality profiler active (profile: %s, hotlist: %s)\n",
+            g_expert_profile.source,
             g_expert_profile.path ? g_expert_profile.path : "disabled",
             g_expert_profile.hotlist_path ? g_expert_profile.hotlist_path : "disabled");
 }
@@ -1176,8 +1184,9 @@ static void ds4_expert_profile_write_hotlist_file(ds4_expert_profile *p) {
                 strerror(errno));
     } else {
         fprintf(stderr,
-                "ds4: wrote Metal expert hotlist to %s "
+                "ds4: wrote %s expert hotlist to %s "
                 "(%" PRIu64 " layer records, %" PRIu64 " selections)\n",
+                p->source,
                 p->hotlist_path,
                 p->total_records,
                 p->total_selections);
@@ -1198,7 +1207,14 @@ static void ds4_expert_profile_close(void) {
         } else {
 
             fputs("{\n", fp);
-            fputs("  \"source\": \"ds4 Metal decode expert profile\",\n", fp);
+            char source_label[128];
+            snprintf(source_label,
+                     sizeof(source_label),
+                     "ds4 %s expert profile",
+                     p->source);
+            fputs("  \"source\": ", fp);
+            ds4_json_write_string(fp, source_label);
+            fputs(",\n", fp);
             fputs("  \"model\": ", fp);
             ds4_json_write_string(fp, p->model_name);
             fputs(",\n", fp);
@@ -1234,8 +1250,9 @@ static void ds4_expert_profile_close(void) {
                         strerror(errno));
             } else {
                 fprintf(stderr,
-                        "ds4: wrote Metal expert locality profile to %s "
+                        "ds4: wrote %s expert locality profile to %s "
                         "(%" PRIu64 " layer records, %" PRIu64 " selections)\n",
+                        p->source,
                         p->path,
                         p->total_records,
                         p->total_selections);
@@ -12438,7 +12455,10 @@ static void glm_routed_moe_one(
         float                   *out,
         const ds4_model         *model,
         const ds4_layer_weights *layer,
-        const float             *x) {
+        const float             *x,
+        uint32_t                 il,
+        uint32_t                 pos,
+        bool                     profile_router) {
     int selected[DS4_MAX_EXPERT_USED];
     float expert_weight[DS4_MAX_EXPERT_USED];
     const uint64_t expert_in_dim = layer->ffn_gate_exps->dim[0];
@@ -12454,6 +12474,14 @@ static void glm_routed_moe_one(
 
     memset(out, 0, (size_t)DS4_N_EMBD * sizeof(out[0]));
     glm_router_selected_experts(selected, expert_weight, model, layer, x);
+    if (profile_router && g_expert_profile.active) {
+        int32_t profile_selected[DS4_MAX_EXPERT_USED];
+        for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
+            profile_selected[i] = selected[i];
+        }
+        ds4_expert_profile_record(il, pos, profile_selected,
+                                  expert_weight, false);
+    }
     ds4_quantize_row_q8_K(x, xq, (int64_t)expert_in_dim);
     matvec_experts_mid_prequant(mid_all, model,
                                 layer->ffn_gate_exps,
@@ -12480,12 +12508,15 @@ static void glm_sparse_ffn_one(
         float                   *out,
         const ds4_model         *model,
         const ds4_layer_weights *layer,
-        const float             *x) {
+        const float             *x,
+        uint32_t                 il,
+        uint32_t                 pos,
+        bool                     profile_router) {
     float *shared = xmalloc((size_t)DS4_N_EMBD * sizeof(shared[0]));
     float *routed = xmalloc((size_t)DS4_N_EMBD * sizeof(routed[0]));
 
     glm_shared_ffn_one(shared, model, layer, x);
-    glm_routed_moe_one(routed, model, layer, x);
+    glm_routed_moe_one(routed, model, layer, x, il, pos, profile_router);
     for (uint32_t i = 0; i < DS4_N_EMBD; i++) out[i] = shared[i] + routed[i];
 
     free(routed);
@@ -12824,6 +12855,8 @@ static void glm_layer_forward_single(
         const ds4_layer_weights *layer,
         const float             *x,
         uint32_t                 il,
+        uint32_t                 pos,
+        bool                     profile_router,
         ds4_backend              backend) {
     float *attn = xmalloc((size_t)DS4_N_EMBD * sizeof(attn[0]));
     float *after_attn = xmalloc((size_t)DS4_N_EMBD * sizeof(after_attn[0]));
@@ -12838,7 +12871,8 @@ static void glm_layer_forward_single(
     if (glm_dsa_layer_is_dense_ffn(il)) {
         glm_dense_ffn_one(ffn, model, layer, ffn_norm);
     } else {
-        glm_sparse_ffn_one(ffn, model, layer, ffn_norm);
+        glm_sparse_ffn_one(ffn, model, layer, ffn_norm, il, pos,
+                           profile_router);
     }
     for (uint32_t i = 0; i < DS4_N_EMBD; i++) out[i] = after_attn[i] + ffn[i];
 
@@ -12857,6 +12891,7 @@ static void glm_layer_forward_cached_one(
         uint32_t                 pos,
         uint32_t                 il,
         uint32_t                 cap,
+        bool                     profile_router,
         ds4_backend              backend) {
     float *attn = xmalloc((size_t)DS4_N_EMBD * sizeof(attn[0]));
     float *after_attn = xmalloc((size_t)DS4_N_EMBD * sizeof(after_attn[0]));
@@ -12872,7 +12907,8 @@ static void glm_layer_forward_cached_one(
     if (glm_dsa_layer_is_dense_ffn(il)) {
         glm_dense_ffn_one(ffn, model, layer, ffn_norm);
     } else {
-        glm_sparse_ffn_one(ffn, model, layer, ffn_norm);
+        glm_sparse_ffn_one(ffn, model, layer, ffn_norm, il, pos,
+                           profile_router);
     }
     for (uint32_t i = 0; i < DS4_N_EMBD; i++) out[i] = after_attn[i] + ffn[i];
 
@@ -12891,6 +12927,7 @@ static void glm_layer_forward_prompt(
         uint32_t                 il,
         glm_dsa_layer_cache     *cache,
         uint32_t                 cap,
+        bool                     profile_router,
         ds4_backend              backend) {
     float *attn = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(attn[0]));
     float *ffn_norm = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn_norm[0]));
@@ -12909,7 +12946,8 @@ static void glm_layer_forward_prompt(
         if (glm_dsa_layer_is_dense_ffn(il)) {
             glm_dense_ffn_one(ffn, model, layer, ffn_norm);
         } else {
-            glm_sparse_ffn_one(ffn, model, layer, ffn_norm);
+            glm_sparse_ffn_one(ffn, model, layer, ffn_norm, il, t,
+                               profile_router);
         }
         for (uint32_t i = 0; i < DS4_N_EMBD; i++) ot[i] += ffn[i];
     }
@@ -13063,7 +13101,7 @@ static void forward_glm_dsa_first_token_cpu(
     embed_token_f16(model, weights, token, cur);
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         glm_layer_forward_single(next, model, &weights->layer[il], cur, il,
-                                 backend);
+                                 0, true, backend);
         float *tmp = cur;
         cur = next;
         next = tmp;
@@ -13096,7 +13134,8 @@ static void forward_glm_dsa_prompt_cached_cpu(
         const ds4_weights *weights,
         const ds4_tokens  *prompt,
         glm_dsa_decode_cache *cache,
-        ds4_backend        backend) {
+        ds4_backend        backend,
+        bool               profile_router) {
     const uint32_t n_tok = (uint32_t)prompt->len;
     float *cur = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(cur[0]));
     float *next = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(next[0]));
@@ -13113,11 +13152,13 @@ static void forward_glm_dsa_prompt_cached_cpu(
         glm_layer_forward_prompt(next, model, &weights->layer[il], cur, n_tok, il,
                                  cache ? &cache->layer[il] : NULL,
                                  cache ? cache->cap : 0,
+                                 profile_router,
                                  backend);
 #ifndef DS4_NO_GPU
         if (layer_ref) {
             glm_layer_forward_prompt(layer_ref, model, &weights->layer[il],
-                                     cur, n_tok, il, NULL, 0, DS4_BACKEND_CPU);
+                                     cur, n_tok, il, NULL, 0, false,
+                                     DS4_BACKEND_CPU);
             fprintf(stderr,
                     "ds4: GLM-DSA CUDA 3D layer check layer=%u max=%g rms=%g\n",
                     il,
@@ -13156,7 +13197,8 @@ static void forward_glm_dsa_prompt_cpu(
         const ds4_model   *model,
         const ds4_weights *weights,
         const ds4_tokens  *prompt) {
-    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, NULL, DS4_BACKEND_CPU);
+    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, NULL,
+                                      DS4_BACKEND_CPU, false);
 }
 
 static bool glm_dsa_cuda_3d_layer_check_enabled(void) {
@@ -13175,7 +13217,8 @@ static void forward_glm_dsa_cached_token_cpu(
         glm_dsa_decode_cache *cache,
         int                   token,
         uint32_t              pos,
-        ds4_backend           backend) {
+        ds4_backend           backend,
+        bool                  profile_router) {
     float *cur = xmalloc((size_t)DS4_N_EMBD * sizeof(cur[0]));
     float *next = xmalloc((size_t)DS4_N_EMBD * sizeof(next[0]));
 
@@ -13184,6 +13227,7 @@ static void forward_glm_dsa_cached_token_cpu(
         glm_layer_forward_cached_one(next, model, &weights->layer[il],
                                      &cache->layer[il], cur, pos, il,
                                      cache->cap,
+                                     profile_router,
                                      backend);
         float *tmp = cur;
         cur = next;
@@ -28468,7 +28512,8 @@ int ds4_engine_glm_dsa_prompt_test(ds4_engine *e, const ds4_tokens *prompt) {
             "ds4: GLM-DSA short-prompt prefill uses dense causal attention "
             "because prompt tokens (%d) <= indexer top-k (%u)\n",
             prompt->len, DS4_N_INDEXER_TOP_K);
-    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, NULL, e->backend);
+    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, NULL,
+                                      e->backend, true);
     print_vec_stats("glm-dsa prompt logits", logits, DS4_N_VOCAB);
 
     int best[8];
@@ -28621,7 +28666,8 @@ int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int 
 
     fprintf(stderr,
             "ds4: GLM-DSA greedy diagnostic uses a CPU incremental short-prompt KV cache\n");
-    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, &cache, e->backend);
+    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, &cache,
+                                      e->backend, true);
     if (cache_check &&
         glm_dsa_cache_check_logits(model, weights, &transcript, logits, "prefill") != 0) {
         fprintf(stderr, "ds4: GLM-DSA prefill cache check failed\n");
@@ -28652,7 +28698,7 @@ int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int 
 
         if (i + 1u < steps) {
             forward_glm_dsa_cached_token_cpu(logits, model, weights, &cache,
-                                             token, pos, e->backend);
+                                             token, pos, e->backend, true);
             if (cache_check &&
                 glm_dsa_cache_check_logits(model, weights, &transcript, logits,
                                            "decode") != 0) {
@@ -28918,6 +28964,17 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     if (e->glm_dsa) {
         config_validate_glm_dsa_model(&e->model);
         weights_bind_glm_dsa(&e->weights, &e->model);
+        const char *expert_profile_path = opt->expert_profile_path;
+        if (!expert_profile_path || !expert_profile_path[0]) {
+            expert_profile_path = getenv("DS4_EXPERT_PROFILE");
+        }
+        const char *expert_hotlist_path = getenv("DS4_EXPERT_HOTLIST");
+        if ((expert_profile_path && expert_profile_path[0]) ||
+            (expert_hotlist_path && expert_hotlist_path[0])) {
+            ds4_expert_profile_init(expert_profile_path,
+                                    expert_hotlist_path,
+                                    "GLM-DSA diagnostic");
+        }
 #ifndef DS4_NO_GPU
         if (graph_backend) {
             if (e->backend == DS4_BACKEND_CUDA) {
@@ -29048,7 +29105,9 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     if ((expert_profile_path && expert_profile_path[0]) ||
         (expert_hotlist_path && expert_hotlist_path[0])) {
         if (e->backend == DS4_BACKEND_METAL) {
-            ds4_expert_profile_init(expert_profile_path, expert_hotlist_path);
+            ds4_expert_profile_init(expert_profile_path,
+                                    expert_hotlist_path,
+                                    "Metal decode");
         } else {
             fprintf(stderr,
                     "ds4: expert profile/hotlist is Metal-only for now; ignoring for %s backend\n",
