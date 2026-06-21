@@ -129,8 +129,13 @@ Q/K RoPE attention is still exercised.  `--glm-dsa-greedy-test` adds a cached
 greedy diagnostic over the same short-prompt path: prompt prefill fills a
 per-layer GLM K-nope/K-rot/V cache, later generated tokens run incrementally,
 `-n` is capped at 4 generated tokens, and the total prefix remains capped at 64
-tokens.  These paths intentionally do not implement the long-context indexer
-graph, production session integration, MTP policy, sampling, or full
+tokens.  The diagnostic caps can be raised for controlled experiments with
+`DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS` and
+`DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS`; values are still clamped to
+`indexer.top_k`, because the diagnostic path only represents prefixes where all
+causal tokens remain visible without the long-context DSA indexer graph.  These
+paths intentionally do not implement production session integration, MTP policy,
+sampling, or full
 Metal/CUDA/ROCm GLM graph execution.  On CUDA builds, `--cuda` initializes the
 CUDA backend for GLM diagnostics and runs the final GLM RMSNorm plus Q8_0
 vocabulary projection on CUDA.  The GLM layer driver, attention softmax, cache

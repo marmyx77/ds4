@@ -12494,8 +12494,37 @@ static void glm_sparse_ffn_one(
 
 /* Short GLM prompts are exact without materializing the DSA indexer: top_k is
  * 2048, so every causal prompt token remains visible below this cap. */
-#define DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS 64u
-#define DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS 4u
+#define DS4_GLM_DSA_PROMPT_TEST_DEFAULT_MAX_TOKENS 64u
+#define DS4_GLM_DSA_GREEDY_TEST_DEFAULT_MAX_TOKENS 4u
+
+static uint32_t glm_dsa_env_u32_cap(
+        const char *name,
+        uint32_t    def,
+        uint32_t    max) {
+    const char *env = getenv(name);
+    if (!env || !env[0]) return def;
+
+    errno = 0;
+    char *end = NULL;
+    unsigned long v = strtoul(env, &end, 10);
+    if (end == env || *end != '\0' || errno == ERANGE || v == 0) {
+        return def;
+    }
+    if (v > max) return max;
+    return (uint32_t)v;
+}
+
+static uint32_t glm_dsa_prompt_test_max_tokens(void) {
+    return glm_dsa_env_u32_cap("DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS",
+                               DS4_GLM_DSA_PROMPT_TEST_DEFAULT_MAX_TOKENS,
+                               DS4_N_INDEXER_TOP_K);
+}
+
+static uint32_t glm_dsa_greedy_test_max_tokens(void) {
+    return glm_dsa_env_u32_cap("DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS",
+                               DS4_GLM_DSA_GREEDY_TEST_DEFAULT_MAX_TOKENS,
+                               DS4_N_INDEXER_TOP_K);
+}
 
 typedef struct {
     float *k_nope;
@@ -28417,10 +28446,11 @@ int ds4_engine_glm_dsa_prompt_test(ds4_engine *e, const ds4_tokens *prompt) {
         fprintf(stderr, "ds4: GLM-DSA prompt test requires a non-empty prompt\n");
         return 1;
     }
-    if ((uint32_t)prompt->len > DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS) {
+    const uint32_t max_prompt_tokens = glm_dsa_prompt_test_max_tokens();
+    if ((uint32_t)prompt->len > max_prompt_tokens) {
         fprintf(stderr,
                 "ds4: GLM-DSA prompt test is capped at %u tokens, got %d\n",
-                DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS, prompt->len);
+                max_prompt_tokens, prompt->len);
         return 1;
     }
     if ((uint32_t)prompt->len > DS4_N_INDEXER_TOP_K) {
@@ -28541,10 +28571,11 @@ int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int 
         fprintf(stderr, "ds4: GLM-DSA greedy test requires a non-empty prompt\n");
         return 1;
     }
-    if ((uint32_t)prompt->len > DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS) {
+    const uint32_t max_prompt_tokens = glm_dsa_prompt_test_max_tokens();
+    if ((uint32_t)prompt->len > max_prompt_tokens) {
         fprintf(stderr,
                 "ds4: GLM-DSA greedy test is capped at %u prompt tokens, got %d\n",
-                DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS, prompt->len);
+                max_prompt_tokens, prompt->len);
         return 1;
     }
     if ((uint32_t)prompt->len > DS4_N_INDEXER_TOP_K) {
@@ -28558,18 +28589,19 @@ int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int 
     }
 
     uint32_t steps = (uint32_t)n_predict;
-    if (steps > DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS) {
+    const uint32_t max_greedy_tokens = glm_dsa_greedy_test_max_tokens();
+    if (steps > max_greedy_tokens) {
         fprintf(stderr,
                 "ds4: GLM-DSA greedy test capped at %u generated tokens, requested %u\n",
-                DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS, steps);
-        steps = DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS;
+                max_greedy_tokens, steps);
+        steps = max_greedy_tokens;
     }
-    if ((uint32_t)prompt->len >= DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS) {
+    if ((uint32_t)prompt->len >= max_prompt_tokens) {
         fprintf(stderr,
                 "ds4: GLM-DSA greedy test needs room for at least one generated token\n");
         return 1;
     }
-    const uint32_t room = DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS - (uint32_t)prompt->len;
+    const uint32_t room = max_prompt_tokens - (uint32_t)prompt->len;
     if (steps > room) {
         fprintf(stderr,
                 "ds4: GLM-DSA greedy test capped at %u generated tokens by the short-prompt limit\n",
