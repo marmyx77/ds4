@@ -131,7 +131,10 @@ per-layer GLM K-nope/K-rot/V cache, later generated tokens run incrementally,
 `-n` is capped at 4 generated tokens, and the total prefix remains capped at 64
 tokens.  These paths intentionally do not implement the long-context indexer
 graph, production session integration, MTP policy, sampling, or Metal/CUDA/ROCm
-GLM graph execution.
+GLM graph execution.  Set `DS4_GLM_DSA_CACHE_CHECK=1` to make the cached greedy
+diagnostic recompute each checked prefix through the full short-prompt CPU path
+and compare logits; `DS4_GLM_DSA_CACHE_CHECK_TOL` overrides the default `1e-3`
+maximum-logit-difference tolerance.
 Run `make glm-dsa-inspect-test` from the repository root for a small generated
 GGUF regression test of the inspect and reject paths.
 

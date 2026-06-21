@@ -28082,6 +28082,72 @@ int ds4_engine_glm_dsa_prompt_test(ds4_engine *e, const ds4_tokens *prompt) {
     return 0;
 }
 
+static bool glm_dsa_cache_check_enabled(void) {
+    const char *v = getenv("DS4_GLM_DSA_CACHE_CHECK");
+    return v && v[0] && strcmp(v, "0");
+}
+
+static float glm_dsa_cache_check_tolerance(void) {
+    const char *v = getenv("DS4_GLM_DSA_CACHE_CHECK_TOL");
+    if (!v || !v[0]) return 1.0e-3f;
+
+    char *end = NULL;
+    const float tol = strtof(v, &end);
+    if (end == v || tol < 0.0f || !isfinite(tol)) return 1.0e-3f;
+    return tol;
+}
+
+static float glm_dsa_logits_max_abs_diff(const float *a, const float *b, uint64_t n) {
+    float max_diff = 0.0f;
+    for (uint64_t i = 0; i < n; i++) {
+        const float diff = fabsf(a[i] - b[i]);
+        if (diff > max_diff) max_diff = diff;
+    }
+    return max_diff;
+}
+
+static float glm_dsa_logits_rms_abs_diff(const float *a, const float *b, uint64_t n) {
+    double ss = 0.0;
+    for (uint64_t i = 0; i < n; i++) {
+        const double d = (double)a[i] - (double)b[i];
+        ss += d * d;
+    }
+    return n ? (float)sqrt(ss / (double)n) : 0.0f;
+}
+
+static int glm_dsa_cache_check_logits(
+        const ds4_model   *model,
+        const ds4_weights *weights,
+        const ds4_tokens  *prefix,
+        const float       *cached_logits,
+        const char        *label) {
+    float *ref_logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(ref_logits[0]));
+    forward_glm_dsa_prompt_cpu(ref_logits, model, weights, prefix);
+
+    const float max_diff = glm_dsa_logits_max_abs_diff(cached_logits, ref_logits, DS4_N_VOCAB);
+    const float rms_diff = glm_dsa_logits_rms_abs_diff(cached_logits, ref_logits, DS4_N_VOCAB);
+    const int cached_top = sample_argmax(cached_logits, DS4_N_VOCAB);
+    const int ref_top = sample_argmax(ref_logits, DS4_N_VOCAB);
+    const float tol = glm_dsa_cache_check_tolerance();
+
+    fprintf(stderr,
+            "ds4: GLM-DSA cache check %s tokens=%d logits_max=%g logits_rms=%g "
+            "cached_top=%d ref_top=%d cached_top_logit=%g ref_top_logit=%g tol=%g\n",
+            label,
+            prefix->len,
+            max_diff,
+            rms_diff,
+            cached_top,
+            ref_top,
+            cached_top >= 0 ? cached_logits[cached_top] : 0.0f,
+            ref_top >= 0 ? ref_logits[ref_top] : 0.0f,
+            tol);
+
+    const int rc = (cached_top == ref_top && max_diff <= tol) ? 0 : 1;
+    free(ref_logits);
+    return rc;
+}
+
 int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int n_predict) {
     if (!e || !e->glm_dsa) {
         fprintf(stderr, "ds4: --glm-dsa-greedy-test requires a GLM-DSA model\n");
@@ -28130,13 +28196,24 @@ int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int 
     const uint32_t total_cap = (uint32_t)prompt->len + steps;
     const ds4_model *model = &e->model;
     const ds4_weights *weights = &e->weights;
+    const bool cache_check = glm_dsa_cache_check_enabled();
     glm_dsa_decode_cache cache;
     glm_dsa_decode_cache_init(&cache, total_cap);
     float *logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(logits[0]));
+    token_vec transcript = {0};
+    ds4_tokens_copy(&transcript, prompt);
 
     fprintf(stderr,
             "ds4: GLM-DSA greedy diagnostic uses a CPU incremental short-prompt KV cache\n");
     forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, &cache);
+    if (cache_check &&
+        glm_dsa_cache_check_logits(model, weights, &transcript, logits, "prefill") != 0) {
+        fprintf(stderr, "ds4: GLM-DSA prefill cache check failed\n");
+        free(logits);
+        token_vec_free(&transcript);
+        glm_dsa_decode_cache_free(&cache);
+        return 1;
+    }
 
     printf("GLM-DSA greedy output:\n");
     uint32_t pos = (uint32_t)prompt->len;
@@ -28155,16 +28232,28 @@ int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int 
         fwrite(piece, 1, len, stdout);
         fflush(stdout);
         free(piece);
+        token_vec_push(&transcript, token);
 
         if (i + 1u < steps) {
             forward_glm_dsa_cached_token_cpu(logits, model, weights, &cache,
                                              token, pos);
+            if (cache_check &&
+                glm_dsa_cache_check_logits(model, weights, &transcript, logits,
+                                           "decode") != 0) {
+                fprintf(stderr, "ds4: GLM-DSA decode cache check failed at step %u\n",
+                        i + 1u);
+                free(logits);
+                token_vec_free(&transcript);
+                glm_dsa_decode_cache_free(&cache);
+                return 1;
+            }
         }
         pos++;
     }
     fputc('\n', stdout);
 
     free(logits);
+    token_vec_free(&transcript);
     glm_dsa_decode_cache_free(&cache);
     return 0;
 }
