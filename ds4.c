@@ -1207,11 +1207,15 @@ static void ds4_expert_profile_close(void) {
         } else {
 
             fputs("{\n", fp);
-            char source_label[128];
-            snprintf(source_label,
-                     sizeof(source_label),
-                     "ds4 %s expert profile",
-                     p->source);
+            char source_label[128] = "ds4 ";
+            size_t source_len = strlen(source_label);
+            strncat(source_label,
+                    p->source,
+                    sizeof(source_label) - source_len - 1u);
+            source_len = strlen(source_label);
+            strncat(source_label,
+                    " expert profile",
+                    sizeof(source_label) - source_len - 1u);
             fputs("  \"source\": ", fp);
             ds4_json_write_string(fp, source_label);
             fputs(",\n", fp);
