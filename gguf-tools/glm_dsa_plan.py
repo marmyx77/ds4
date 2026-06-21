@@ -259,6 +259,37 @@ class HFFamilySize:
 
 
 @dataclass(frozen=True)
+class ExpertProfileCachePoint:
+    n: int
+    hit_rate: float
+    weighted_hit_rate: float
+
+
+@dataclass(frozen=True)
+class ExpertProfileSummary:
+    source: str
+    layers: int
+    experts: int
+    expert_used: int
+    layer_records: int
+    selections: int
+    active_layers: int
+    first_active_layer: int | None
+    last_active_layer: int | None
+    cache_points: tuple[ExpertProfileCachePoint, ...]
+
+
+@dataclass(frozen=True)
+class ExpertProfileBudget:
+    cache_entries: int
+    entries_per_active_layer: int
+    selected_n: int
+    hit_rate: float
+    weighted_hit_rate: float
+    active_layer_coverage: float
+
+
+@dataclass(frozen=True)
 class QuantPolicySummary:
     full_bytes: float
     routed_bytes: float
@@ -361,6 +392,84 @@ def fmt_params(n: float | int) -> str:
 
 def fmt_mib(n: float | int) -> str:
     return f"{float(n) / (1024**2):.2f} MiB"
+
+
+def summarize_expert_profile(data: dict[str, Any]) -> ExpertProfileSummary:
+    layers_detail = data.get("layers_detail", [])
+    if not isinstance(layers_detail, list):
+        die("expert profile layers_detail is not a list")
+    active_layers = [
+        int(layer.get("layer", -1))
+        for layer in layers_detail
+        if isinstance(layer, dict) and int(layer.get("records", 0)) > 0
+    ]
+
+    cache_points: list[ExpertProfileCachePoint] = []
+    for row in data.get("cache_summary", []):
+        if not isinstance(row, dict):
+            continue
+        cache_points.append(
+            ExpertProfileCachePoint(
+                n=int(row.get("n", 0)),
+                hit_rate=float(row.get("hit_rate", 0.0)),
+                weighted_hit_rate=float(row.get("weighted_hit_rate", 0.0)),
+            )
+        )
+    cache_points = [point for point in cache_points if point.n > 0]
+    cache_points.sort(key=lambda point: point.n)
+
+    return ExpertProfileSummary(
+        source=str(data.get("source", "unknown")),
+        layers=int(data.get("layers", 0)),
+        experts=int(data.get("experts", 0)),
+        expert_used=int(data.get("expert_used", 0)),
+        layer_records=int(data.get("layer_records", 0)),
+        selections=int(data.get("selections", 0)),
+        active_layers=len(active_layers),
+        first_active_layer=min(active_layers) if active_layers else None,
+        last_active_layer=max(active_layers) if active_layers else None,
+        cache_points=tuple(cache_points),
+    )
+
+
+def load_expert_profile(path: Path) -> ExpertProfileSummary:
+    return summarize_expert_profile(json.loads(path.read_text()))
+
+
+def budget_expert_profile(
+    profile: ExpertProfileSummary,
+    expert_cache_bytes: int,
+    expert_entry_bytes: float,
+) -> ExpertProfileBudget | None:
+    if (
+        profile.active_layers <= 0
+        or profile.experts <= 0
+        or not profile.cache_points
+        or expert_cache_bytes <= 0
+        or expert_entry_bytes <= 0
+    ):
+        return None
+
+    cache_entries = int(expert_cache_bytes // expert_entry_bytes)
+    entries_per_layer = cache_entries // profile.active_layers
+    selected = profile.cache_points[0]
+    for point in profile.cache_points:
+        if point.n <= entries_per_layer:
+            selected = point
+        else:
+            break
+    coverage = min(
+        1.0,
+        cache_entries / float(profile.active_layers * profile.experts),
+    )
+    return ExpertProfileBudget(
+        cache_entries=cache_entries,
+        entries_per_active_layer=entries_per_layer,
+        selected_n=selected.n,
+        hit_rate=selected.hit_rate,
+        weighted_hit_rate=selected.weighted_hit_rate,
+        active_layer_coverage=coverage,
+    )
 
 
 def tensor_type_name(type_id: int) -> str:
@@ -1887,6 +1996,64 @@ def emit_gguf_streaming_geometry(
             )
 
 
+def emit_expert_profile_budget(
+    path: Path | None,
+    expert_cache_bytes: int,
+    expert_entry_bytes: float,
+) -> None:
+    if not path:
+        return
+
+    profile = load_expert_profile(path)
+    budget = budget_expert_profile(profile, expert_cache_bytes, expert_entry_bytes)
+
+    print("\nExpert locality profile")
+    print(f"profile: {path}")
+    print(f"source: {profile.source}")
+    print(
+        "records: "
+        f"{profile.layer_records} layer records, "
+        f"{profile.selections} expert selections"
+    )
+    print(
+        "active sparse layers: "
+        f"{profile.active_layers}"
+        + (
+            f" ({profile.first_active_layer}..{profile.last_active_layer})"
+            if profile.first_active_layer is not None
+            else ""
+        )
+    )
+    if profile.active_layers and profile.layer_records:
+        print(
+            "records per active layer: "
+            f"{profile.layer_records / profile.active_layers:.2f}"
+        )
+    print("latest-N cache simulation:")
+    for point in profile.cache_points:
+        print(
+            f"  n={point.n:<4d} hit={point.hit_rate * 100.0:6.2f}% "
+            f"weighted={point.weighted_hit_rate * 100.0:6.2f}%"
+        )
+    if not budget:
+        print("profile budget projection: unavailable")
+        return
+    print(
+        "profile budget projection: "
+        f"{budget.cache_entries} total cache entries, "
+        f"{budget.entries_per_active_layer} per active layer"
+    )
+    print(
+        "nearest measured latest-N point: "
+        f"n={budget.selected_n}, hit={budget.hit_rate * 100.0:.2f}%, "
+        f"weighted={budget.weighted_hit_rate * 100.0:.2f}%"
+    )
+    print(
+        "active layer-expert coverage at this budget: "
+        f"{budget.active_layer_coverage * 100.0:.1f}%"
+    )
+
+
 def dump_gguf_tensor_tsv(path: Path, gguf: GGUFMetadata, shape: GLMShape) -> None:
     with path.open("w") as fp:
         fp.write("name\tfamily\ttype\tdims\telements\tbytes\trel_offset\tabs_offset\n")
@@ -1999,6 +2166,7 @@ def emit_report(
     print(f"expert entry at routed {routed_bpw:.2f} bpw: {expert_entry_bytes / (1024**2):.2f} MiB")
     print(f"cache entries: {cache_entries} / {base_expert_entries} base layer-expert entries ({base_cache_pct:.1f}%)")
     print(f"cache entries including MTP: {cache_entries} / {full_expert_entries} entries ({full_cache_pct:.1f}%)")
+    emit_expert_profile_budget(args.expert_profile, expert_cache, expert_entry_bytes)
 
     print("\nPorting blockers for current ds4")
     for warning in compatibility_warnings(shape, gguf):
@@ -2053,6 +2221,7 @@ def main() -> int:
     parser.add_argument("--index", help="HF model.safetensors.index.json path or URL")
     parser.add_argument("--gguf-meta", type=Path, help="GGUF metadata shard or full GGUF")
     parser.add_argument("--dump-gguf-tensors", type=Path, help="write parsed GGUF tensor directory as TSV")
+    parser.add_argument("--expert-profile", type=Path, help="ds4 expert locality JSON from --expert-profile")
     parser.add_argument("--ram", default="64GiB", help="target machine memory budget")
     parser.add_argument("--ctx", default=32768, type=int, help="target context tokens")
     parser.add_argument("--expert-cache", default="24GiB", help="resident routed expert cache budget")

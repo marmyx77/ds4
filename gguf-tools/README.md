@@ -180,6 +180,10 @@ roughly 25.7 GiB for routed experts at the default reserves, enough for about
 11% of base layer-expert entries with the default routed 2.625 bpw Q2_K byte
 accounting.  A 64 GiB run therefore depends on route locality and
 profile-guided hot expert seeding, not just on having an SSD-backed cache.
+When a ds4 diagnostic expert profile is available, pass it back into the
+planner with `--expert-profile FILE`; the report maps the current
+`--expert-cache` byte budget to total cache entries, entries per active sparse
+layer, and the nearest measured latest-N hit-rate point from the JSON profile.
 
 Use `--tensor-sizes` when an exact family-size manifest is needed:
 

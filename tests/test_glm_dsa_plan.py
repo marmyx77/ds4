@@ -106,6 +106,36 @@ def main():
     for hf_name, expected in mapping_cases:
         require_equal(planner.gguf_name_for_hf_tensor(hf_name), expected)
 
+    profile = planner.summarize_expert_profile({
+        "source": "ds4 GLM-DSA diagnostic expert profile",
+        "layers": 8,
+        "experts": 16,
+        "expert_used": 2,
+        "layer_records": 12,
+        "selections": 24,
+        "cache_summary": [
+            {"n": 1, "hit_rate": 0.10, "weighted_hit_rate": 0.20},
+            {"n": 4, "hit_rate": 0.40, "weighted_hit_rate": 0.50},
+            {"n": 8, "hit_rate": 0.60, "weighted_hit_rate": 0.70},
+        ],
+        "layers_detail": [
+            {"layer": 0, "records": 0},
+            {"layer": 3, "records": 4},
+            {"layer": 4, "records": 4},
+            {"layer": 5, "records": 4},
+        ],
+    })
+    require_equal(profile.active_layers, 3)
+    require_equal(profile.first_active_layer, 3)
+    require_equal(profile.last_active_layer, 5)
+    budget = planner.budget_expert_profile(profile, 1500, 100.0)
+    if budget is None:
+        raise AssertionError("expected expert profile budget")
+    require_equal(budget.cache_entries, 15)
+    require_equal(budget.entries_per_active_layer, 5)
+    require_equal(budget.selected_n, 4)
+    require_equal(round(budget.weighted_hit_rate, 2), 0.50)
+
     tensors = (
         planner.HFTensorSize(
             name="model.layers.3.mlp.experts.0.gate_proj.weight",
