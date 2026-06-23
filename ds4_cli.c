@@ -1,5 +1,6 @@
 #include "ds4.h"
 #include "ds4_distributed.h"
+#include "ds4_gpu.h"
 #include "ds4_help.h"
 #include "linenoise.h"
 
@@ -30,6 +31,7 @@ typedef struct {
     const char *system;
     int n_predict;
     int ctx_size;
+    bool ctx_size_set;
     float temperature;
     float top_p;
     float min_p;
@@ -44,10 +46,12 @@ typedef struct {
     int imatrix_max_prompts;
     int imatrix_max_tokens;
     ds4_think_mode think_mode;
+    bool think_mode_set;
     bool head_test;
     bool first_token_test;
     bool glm_dsa_prompt_test;
     bool glm_dsa_greedy_test;
+    bool glm_dsa_preview;
     bool metal_graph_test;
     bool metal_graph_full_test;
     bool metal_graph_prompt_test;
@@ -82,6 +86,11 @@ static void cli_sigint_handler(int sig) {
 
 static bool cli_interrupt_requested(void) {
     return cli_interrupted != 0;
+}
+
+static bool cli_cancel_requested(void *ud) {
+    (void)ud;
+    return cli_interrupt_requested();
 }
 
 static void cli_interrupt_clear(void) {
@@ -210,6 +219,16 @@ static void log_context_memory(ds4_backend backend,
 
 static ds4_think_mode cli_effective_think_mode(const cli_generation_options *gen) {
     return ds4_think_mode_for_context(gen->think_mode, gen->ctx_size);
+}
+
+static bool cli_env_truthy(const char *name) {
+    const char *v = getenv(name);
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+static bool cli_glm_dsa_strict_env_enabled(void) {
+    return cli_env_truthy("DS4_GLM_DSA_REQUIRE_METAL_FULL_GRAPH") ||
+           cli_env_truthy("DS4_GLM_DSA_STRICT_GPU");
 }
 
 static bool cli_think_max_downgraded(const cli_generation_options *gen) {
@@ -411,6 +430,24 @@ static void print_generated_token(void *ud, int token) {
     free(text);
 }
 
+typedef struct {
+    token_printer printer;
+    ds4_tokens *capture;
+    int generated;
+} token_printer_counter;
+
+static void print_generated_token_counted(void *ud, int token) {
+    token_printer_counter *c = ud;
+    print_generated_token(&c->printer, token);
+    if (c->capture) ds4_tokens_push(c->capture, token);
+    c->generated++;
+}
+
+static void generation_done_counted(void *ud) {
+    token_printer_counter *c = ud;
+    generation_done(&c->printer);
+}
+
 static void build_prompt(ds4_engine *engine, const cli_generation_options *gen, ds4_tokens *out) {
     if (is_rendered_chat_prompt(gen->prompt)) {
         ds4_tokenize_rendered_chat(engine, gen->prompt, out);
@@ -431,7 +468,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
         return 1;
     }
 
-    char err[160];
+    char err[160] = {0};
     ds4_think_mode think_mode = cli_effective_think_mode(&cfg->gen);
     token_printer printer = {
         .engine = engine,
@@ -540,8 +577,154 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
             prefill_s > 0.0 ? (double)prompt->len / prefill_s : 0.0,
             decode_s > 0.0 ? (double)generated / decode_s : 0.0);
 
+#ifndef DS4_NO_GPU
+    if (ds4_engine_is_glm_dsa(engine) &&
+        (getenv("DS4_METAL_MEMORY_REPORT") != NULL ||
+         getenv("DS4_METAL_STREAMING_EXPERT_LAYER_STATS") != NULL ||
+         getenv("DS4_METAL_STREAMING_EXPERT_LAYER_STATS_DELTA") != NULL ||
+         getenv("DS4_METAL_STREAMING_EXPERT_TIMING_SUMMARY") != NULL)) {
+        ds4_gpu_print_memory_report("after GLM-DSA generation");
+    }
+#endif
+
     ds4_session_free(session);
     return 0;
+}
+
+static int run_glm_dsa_preview_session_capture(
+        ds4_engine       *engine,
+        const cli_config *cfg,
+        ds4_session      *session,
+        const ds4_tokens *prompt,
+        ds4_tokens       *capture) {
+    ds4_think_mode think_mode = cli_effective_think_mode(&cfg->gen);
+    token_printer_counter out = {
+        .printer = {
+            .engine = engine,
+            .fp = stdout,
+            .format_thinking = ds4_think_mode_enabled(think_mode),
+            .in_think = ds4_think_mode_enabled(think_mode),
+            .use_color = isatty(fileno(stdout)) != 0,
+            .last_output_newline = true,
+        },
+        .capture = capture,
+    };
+    uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
+        ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
+
+    const double t0 = cli_now_sec();
+    int rc = 0;
+    char err[160] = {0};
+    ds4_session_set_cancel(session, cli_cancel_requested, NULL);
+    rc = ds4_session_sync(session, prompt, err, sizeof(err));
+    const double t_prefill1 = cli_now_sec();
+    if (rc != 0) {
+        fprintf(stderr, "ds4: GLM-DSA preview prompt processing failed: %s\n",
+                err[0] ? err : "unknown error");
+        return rc == DS4_SESSION_SYNC_INTERRUPTED ? 130 : rc;
+    }
+#ifndef DS4_NO_GPU
+    if (getenv("DS4_METAL_STREAMING_EXPERT_PREFILL_REPORT") != NULL) {
+        ds4_gpu_print_memory_report("after GLM-DSA preview prefill");
+    }
+#endif
+
+    int max_tokens = cfg->gen.n_predict;
+    const int room = ds4_session_ctx(session) - ds4_session_pos(session);
+    if (room <= 0) {
+        fprintf(stderr, "ds4: GLM-DSA preview has no generation room in --ctx %d\n",
+                ds4_session_ctx(session));
+        return 1;
+    }
+    if (max_tokens > room) {
+        fprintf(stderr,
+                "ds4: GLM-DSA preview capped at %d generated tokens by --ctx %d\n",
+                room, ds4_session_ctx(session));
+        max_tokens = room;
+    }
+
+    fprintf(stderr,
+            "ds4: GLM-DSA preview uses the short-context GLM driver "
+            "with an incremental KV cache (ctx=%d, generated<=%d)\n",
+            ds4_session_ctx(session), max_tokens);
+    fprintf(stderr,
+            "ds4: GLM-DSA preview is experimental: no long-context DSA indexer, "
+            "server KV disk, MTP, or main-runtime graph integration yet\n");
+
+    const double t_decode0 = cli_now_sec();
+    for (int i = 0; i < max_tokens; i++) {
+        if (cli_interrupt_requested()) {
+            rc = 130;
+            break;
+        }
+        const int token = ds4_session_sample(session,
+                                             cfg->gen.temperature,
+                                             0,
+                                             cfg->gen.top_p,
+                                             cfg->gen.min_p,
+                                             &rng);
+        if (token == ds4_token_eos(engine) ||
+            token == ds4_token_user(engine) ||
+            token == ds4_token_assistant(engine)) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA preview stopped on special token %d at step %d\n",
+                    token, i + 1);
+            break;
+        }
+        fprintf(stderr, "ds4: GLM-DSA preview token %d/%d: %d\n",
+                i + 1, max_tokens, token);
+        print_generated_token_counted(&out, token);
+        if (i + 1 < max_tokens) {
+            int eval_rc = ds4_session_eval(session, token, err, sizeof(err));
+            if (eval_rc != 0) {
+                fprintf(stderr, "ds4: GLM-DSA preview decode failed: %s\n",
+                        err[0] ? err : "unknown error");
+                rc = eval_rc == DS4_SESSION_SYNC_INTERRUPTED ? 130 : eval_rc;
+                break;
+            }
+        }
+    }
+    generation_done_counted(&out);
+    const double t_done = cli_now_sec();
+    const double prefill_s = t_prefill1 - t0;
+    const double decode_s = t_done - t_decode0;
+    const double total_s = t_done - t0;
+    if (rc == 0) {
+        ds4_log(stderr,
+                DS4_LOG_TIMING,
+                "ds4: GLM-DSA preview prefill: %.2f t/s, generation: %.2f t/s, total: %.2f t/s\n",
+                prefill_s > 0.0 ? (double)prompt->len / prefill_s : 0.0,
+                decode_s > 0.0 ? (double)out.generated / decode_s : 0.0,
+                total_s > 0.0 ? (double)out.generated / total_s : 0.0);
+    }
+#ifndef DS4_NO_GPU
+    if (getenv("DS4_METAL_MEMORY_REPORT") != NULL ||
+        getenv("DS4_METAL_STREAMING_EXPERT_LAYER_STATS") != NULL ||
+        getenv("DS4_METAL_STREAMING_EXPERT_LAYER_STATS_DELTA") != NULL ||
+        getenv("DS4_METAL_STREAMING_EXPERT_TIMING_SUMMARY") != NULL) {
+        ds4_gpu_print_memory_report("after GLM-DSA preview");
+    }
+#endif
+    return rc;
+}
+
+static int run_glm_dsa_preview_capture(
+        ds4_engine       *engine,
+        const cli_config *cfg,
+        const ds4_tokens *prompt,
+        ds4_tokens       *capture) {
+    ds4_session *session = NULL;
+    if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
+        fprintf(stderr, "ds4: GLM-DSA preview requires a local session backend\n");
+        return 1;
+    }
+    int rc = run_glm_dsa_preview_session_capture(engine, cfg, session, prompt, capture);
+    ds4_session_free(session);
+    return rc;
+}
+
+static int run_glm_dsa_preview(ds4_engine *engine, const cli_config *cfg, const ds4_tokens *prompt) {
+    return run_glm_dsa_preview_capture(engine, cfg, prompt, NULL);
 }
 
 static bool json_utf8_valid(const char *s, size_t n) {
@@ -902,6 +1085,11 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
         ds4_tokens_free(&prompt);
         return rc;
     }
+    if (cfg->gen.glm_dsa_preview) {
+        rc = run_glm_dsa_preview(engine, cfg, &prompt);
+        ds4_tokens_free(&prompt);
+        return rc;
+    }
 
     const bool diagnostic = cfg->gen.dump_tokens ||
                             cfg->gen.head_test ||
@@ -927,9 +1115,16 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
     if (diagnostic) {
         if (rc == 0) {
             if (cfg->gen.glm_dsa_prompt_test || cfg->gen.glm_dsa_greedy_test) {
-                const bool cuda_output_head =
-                    cfg->engine.backend == DS4_BACKEND_CUDA &&
-                    getenv("DS4_GLM_DSA_DISABLE_CUDA_OUTPUT_HEAD") == NULL;
+                const bool backend_output_head =
+                    (cfg->engine.backend == DS4_BACKEND_CUDA &&
+                     getenv("DS4_GLM_DSA_DISABLE_CUDA_OUTPUT_HEAD") == NULL) ||
+                    (cfg->engine.backend == DS4_BACKEND_METAL &&
+                     getenv("DS4_GLM_DSA_DISABLE_METAL_OUTPUT_HEAD") == NULL);
+                const char *output_head_desc =
+                    cfg->engine.backend == DS4_BACKEND_CUDA && backend_output_head ?
+                    "the CUDA output head" :
+                    cfg->engine.backend == DS4_BACKEND_METAL && backend_output_head ?
+                    "the Metal output head" : "the CPU output head";
                 const char *cuda_3d_q8_env =
                     getenv("DS4_GLM_DSA_ENABLE_CUDA_3D_Q8");
                 const bool cuda_3d_q8 =
@@ -939,6 +1134,13 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
                     getenv("DS4_GLM_DSA_DISABLE_CUDA_3D_Q8") == NULL;
                 const char *cuda_3d_q8_v_env =
                     getenv("DS4_GLM_DSA_ENABLE_CUDA_3D_Q8_V");
+                const char *backend_q8_2d_env =
+                    getenv("DS4_GLM_DSA_ENABLE_BACKEND_Q8_2D");
+                const bool backend_q8_2d =
+                    cfg->engine.backend != DS4_BACKEND_CPU &&
+                    backend_q8_2d_env && backend_q8_2d_env[0] &&
+                    strcmp(backend_q8_2d_env, "0") != 0 &&
+                    getenv("DS4_GLM_DSA_DISABLE_BACKEND_Q8_2D") == NULL;
                 const bool cuda_3d_q8_k =
                     cuda_3d_q8 &&
                     getenv("DS4_GLM_DSA_DISABLE_CUDA_3D_Q8_K") == NULL;
@@ -955,13 +1157,17 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
                 } else if (cuda_3d_q8_v) {
                     cuda_3d_desc = "CUDA GLM Q8_0 3D V projection";
                 }
-                if (cuda_output_head || cuda_3d_q8_k || cuda_3d_q8_v) {
+                if (backend_output_head || cuda_3d_q8_k || cuda_3d_q8_v ||
+                    backend_q8_2d) {
                     fprintf(stderr,
-                            "ds4: GLM-DSA diagnostic run completed with CPU GLM driver, "
-                            "%s, and %s (engine backend: %s).\n",
+                            "ds4: GLM-DSA diagnostic run completed with %s, "
+                            "%s, %s, and %s (engine backend: %s).\n",
+                            backend_q8_2d ? "mixed CPU/backend GLM driver" :
+                                            "CPU GLM driver",
                             cuda_3d_desc,
-                            cuda_output_head ? "the CUDA output head" :
-                                               "the CPU output head",
+                            backend_q8_2d ? "backend GLM Q8_0 2D projections" :
+                                            "CPU GLM Q8_0 2D projections",
+                            output_head_desc,
                             ds4_backend_name(cfg->engine.backend));
                 } else {
                     fprintf(stderr,
@@ -974,7 +1180,8 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
                         ds4_backend_name(cfg->engine.backend));
             }
         }
-    } else if (cfg->engine.distributed.role == DS4_DISTRIBUTED_COORDINATOR ||
+    } else if (ds4_engine_is_glm_dsa(engine) ||
+               cfg->engine.distributed.role == DS4_DISTRIBUTED_COORDINATOR ||
                cfg->gen.temperature > 0.0f ||
                ds4_engine_mtp_draft_tokens(engine) > 1) {
         rc = run_sampled_generation(engine, cfg, &prompt);
@@ -1273,6 +1480,218 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat, c
     return 0;
 }
 
+typedef struct {
+    ds4_tokens transcript;
+    ds4_session *session;
+    int ctx_size;
+    int max_prefix_tokens;
+} glm_preview_repl;
+
+static void glm_preview_repl_apply_max_prefix(ds4_engine *engine, glm_preview_repl *chat, bool enable) {
+    if (enable && chat->max_prefix_tokens == 0) {
+        ds4_tokens prefix = {0};
+        ds4_chat_append_max_effort_prefix(engine, &prefix);
+        tokens_insert(&chat->transcript, 1, &prefix);
+        chat->max_prefix_tokens = prefix.len;
+        ds4_tokens_free(&prefix);
+    } else if (!enable && chat->max_prefix_tokens > 0) {
+        tokens_remove(&chat->transcript, 1, chat->max_prefix_tokens);
+        chat->max_prefix_tokens = 0;
+    }
+}
+
+static int glm_preview_repl_create_session(ds4_engine *engine, glm_preview_repl *chat, int ctx_size) {
+    ds4_session *session = NULL;
+    if (ds4_session_create(&session, engine, ctx_size) != 0) {
+        fprintf(stderr, "ds4: GLM-DSA preview requires a local session backend\n");
+        return 1;
+    }
+    ds4_session_set_cancel(session, cli_cancel_requested, NULL);
+    ds4_session_free(chat->session);
+    chat->session = session;
+    chat->ctx_size = ds4_session_ctx(session);
+    return 0;
+}
+
+static int glm_preview_repl_reset(ds4_engine *engine, glm_preview_repl *chat, const cli_config *cfg) {
+    ds4_tokens_free(&chat->transcript);
+    chat->max_prefix_tokens = 0;
+    if (glm_preview_repl_create_session(engine, chat, cfg->gen.ctx_size) != 0) {
+        return 1;
+    }
+    ds4_chat_begin(engine, &chat->transcript);
+    glm_preview_repl_apply_max_prefix(engine, chat,
+                                      cli_effective_think_mode(&cfg->gen) == DS4_THINK_MAX);
+    if (cfg->gen.system && cfg->gen.system[0]) {
+        ds4_chat_append_message(engine, &chat->transcript, "system", cfg->gen.system);
+    }
+    return 0;
+}
+
+static void glm_preview_repl_free(glm_preview_repl *chat) {
+    if (!chat) return;
+    ds4_session_free(chat->session);
+    ds4_tokens_free(&chat->transcript);
+    memset(chat, 0, sizeof(*chat));
+}
+
+static void print_glm_preview_repl_help(void) {
+    puts("Commands:");
+    puts("  /help          Show this help.");
+    puts("  /think         Use normal thinking mode.");
+    puts("  /think-max     Use Think Max only when context is at least 393216 tokens.");
+    puts("  /nothink       Disable thinking mode.");
+    puts("  /ctx N         Set the short-context token budget.");
+    puts("  /clear         Start a fresh local transcript.");
+    puts("  /read FILE     Read a prompt from FILE and run it.");
+    puts("  /quit, /exit   Leave the prompt.");
+}
+
+static int run_glm_preview_turn(ds4_engine *engine, cli_config *cfg, glm_preview_repl *chat, const char *user_text) {
+    ds4_think_mode think_mode = ds4_think_mode_for_context(cfg->gen.think_mode,
+                                                           chat->ctx_size);
+    glm_preview_repl_apply_max_prefix(engine, chat, think_mode == DS4_THINK_MAX);
+
+    const int rollback_len = chat->transcript.len;
+    ds4_chat_append_message(engine, &chat->transcript, "user", user_text);
+    ds4_chat_append_assistant_prefix(engine, &chat->transcript, think_mode);
+    if (chat->transcript.len >= chat->ctx_size) {
+        fprintf(stderr,
+                "ds4: GLM-DSA preview transcript has %d tokens, leaving no room in --ctx %d\n",
+                chat->transcript.len,
+                chat->ctx_size);
+        fprintf(stderr, "ds4: use /clear, /ctx N, or a shorter prompt\n");
+        chat->transcript.len = rollback_len;
+        return 1;
+    }
+
+    const int before_generation = chat->transcript.len;
+    int rc = run_glm_dsa_preview_session_capture(engine, cfg, chat->session,
+                                                 &chat->transcript,
+                                                 &chat->transcript);
+    if (rc != 0) {
+        chat->transcript.len = rollback_len;
+        ds4_session_invalidate(chat->session);
+        if (cli_interrupt_requested()) cli_interrupt_clear();
+        return rc;
+    }
+    if (chat->transcript.len > before_generation) {
+        ds4_tokens_push(&chat->transcript, ds4_token_eos(engine));
+    } else {
+        chat->transcript.len = rollback_len;
+    }
+    return 0;
+}
+
+static int run_glm_preview_repl(ds4_engine *engine, cli_config *cfg) {
+    glm_preview_repl chat = {0};
+    if (glm_preview_repl_reset(engine, &chat, cfg) != 0) return 1;
+    cfg->gen.ctx_size = chat.ctx_size;
+
+    struct sigaction old_int;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = cli_sigint_handler;
+    bool sigint_installed = sigaction(SIGINT, &sa, &old_int) == 0;
+    cli_interrupt_clear();
+
+    char hist[PATH_MAX];
+    history_file_path(hist, sizeof(hist));
+    linenoiseSetMultiLine(1);
+    linenoiseHistorySetMaxLen(512);
+    linenoiseHistoryLoad(hist);
+    print_glm_preview_repl_help();
+
+    int rc = 0;
+    for (;;) {
+        errno = 0;
+        char *line = linenoise("glm-dsa> ");
+        if (!line) {
+            if (errno == EAGAIN || cli_interrupt_requested()) {
+                cli_interrupt_clear();
+                continue;
+            }
+            break;
+        }
+        char *cmd = trim_inplace(line);
+        if (!cmd[0]) {
+            linenoiseFree(line);
+            continue;
+        }
+        linenoiseHistoryAdd(cmd);
+        linenoiseHistorySave(hist);
+
+        if (!strcmp(cmd, "/help")) {
+            print_glm_preview_repl_help();
+        } else if (!strcmp(cmd, "/think")) {
+            cfg->gen.think_mode = DS4_THINK_HIGH;
+            glm_preview_repl_apply_max_prefix(engine, &chat, false);
+            puts("Thinking mode: high.");
+        } else if (!strcmp(cmd, "/think-max")) {
+            cfg->gen.think_mode = DS4_THINK_MAX;
+            bool active = cli_effective_think_mode(&cfg->gen) == DS4_THINK_MAX;
+            glm_preview_repl_apply_max_prefix(engine, &chat, active);
+            cli_warn_think_max_downgraded(&cfg->gen, "/think-max");
+            printf("Thinking mode: %s.\n", active ? "max" : "high (ctx below 393216)");
+        } else if (!strcmp(cmd, "/nothink")) {
+            cfg->gen.think_mode = DS4_THINK_NONE;
+            glm_preview_repl_apply_max_prefix(engine, &chat, false);
+            puts("Thinking mode: none.");
+        } else if (!strncmp(cmd, "/ctx", 4) && (cmd[4] == '\0' || isspace((unsigned char)cmd[4]))) {
+            char *arg = trim_inplace(cmd + 4);
+            if (!arg[0]) {
+                fprintf(stderr, "ds4: /ctx needs a positive integer\n");
+            } else {
+                int requested_ctx = parse_int(arg, "/ctx");
+                if (glm_preview_repl_create_session(engine, &chat, requested_ctx) != 0) {
+                    rc = 1;
+                    linenoiseFree(line);
+                    break;
+                }
+                cfg->gen.ctx_size = chat.ctx_size;
+                bool active = cli_effective_think_mode(&cfg->gen) == DS4_THINK_MAX;
+                glm_preview_repl_apply_max_prefix(engine, &chat, active);
+                cli_warn_think_max_downgraded(&cfg->gen, "/ctx");
+                printf("Context: %d tokens.\n", chat.ctx_size);
+            }
+        } else if (!strcmp(cmd, "/clear")) {
+            if (glm_preview_repl_reset(engine, &chat, cfg) != 0) {
+                rc = 1;
+                linenoiseFree(line);
+                break;
+            }
+            cfg->gen.ctx_size = chat.ctx_size;
+            puts("Transcript cleared.");
+        } else if (!strcmp(cmd, "/quit") || !strcmp(cmd, "/exit")) {
+            linenoiseFree(line);
+            break;
+        } else if (!strncmp(cmd, "/read", 5) && (cmd[5] == '\0' || isspace((unsigned char)cmd[5]))) {
+            char *path = trim_inplace(cmd + 5);
+            if (!path[0]) {
+                fprintf(stderr, "ds4: /read needs a file path\n");
+            } else {
+                char *prompt = read_prompt_file(path, false);
+                if (prompt) {
+                    rc = run_glm_preview_turn(engine, cfg, &chat, prompt);
+                    free(prompt);
+                }
+            }
+        } else if (cmd[0] == '/') {
+            fprintf(stderr, "ds4: unknown command: %s\n", cmd);
+            fprintf(stderr, "ds4: type /help for commands\n");
+        } else {
+            rc = run_glm_preview_turn(engine, cfg, &chat, cmd);
+        }
+        linenoiseFree(line);
+        if (rc != 0) rc = 0;
+    }
+
+    if (sigint_installed) sigaction(SIGINT, &old_int, NULL);
+    glm_preview_repl_free(&chat);
+    return rc;
+}
+
 static int run_repl(ds4_engine *engine, cli_config *cfg) {
     repl_chat chat;
     if (repl_chat_init(engine, &chat, cfg) != 0) return 1;
@@ -1521,6 +1940,7 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.n_predict = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "-c") || !strcmp(arg, "--ctx")) {
             c.gen.ctx_size = parse_int(need_arg(&i, argc, argv, arg), arg);
+            c.gen.ctx_size_set = true;
         } else if (!strcmp(arg, "--temp")) {
             c.gen.temperature = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
         } else if (!strcmp(arg, "--top-p")) {
@@ -1619,10 +2039,13 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.imatrix_max_tokens = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--think")) {
             c.gen.think_mode = DS4_THINK_HIGH;
+            c.gen.think_mode_set = true;
         } else if (!strcmp(arg, "--think-max")) {
             c.gen.think_mode = DS4_THINK_MAX;
+            c.gen.think_mode_set = true;
         } else if (!strcmp(arg, "--nothink")) {
             c.gen.think_mode = DS4_THINK_NONE;
+            c.gen.think_mode_set = true;
         } else if (!strcmp(arg, "--head-test")) {
             c.gen.head_test = true;
         } else if (!strcmp(arg, "--first-token-test")) {
@@ -1631,6 +2054,8 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.glm_dsa_prompt_test = true;
         } else if (!strcmp(arg, "--glm-dsa-greedy-test")) {
             c.gen.glm_dsa_greedy_test = true;
+        } else if (!strcmp(arg, "--glm-dsa-preview")) {
+            c.gen.glm_dsa_preview = true;
         } else if (!strcmp(arg, "--metal-graph-test")) {
             c.gen.metal_graph_test = true;
 #ifdef DS4_ROCM_BUILD
@@ -1684,6 +2109,10 @@ static cli_config parse_options(int argc, char **argv) {
         fprintf(stderr, "ds4: --perplexity-file does not use -p/--prompt-file\n");
         exit(2);
     }
+    if (c.gen.glm_dsa_preview || cli_glm_dsa_strict_env_enabled()) {
+        if (!c.gen.think_mode_set) c.gen.think_mode = DS4_THINK_NONE;
+        if (!c.gen.ctx_size_set) c.gen.ctx_size = 64;
+    }
     char dist_err[256];
     if (ds4_dist_prepare_engine_options(c.dist, &c.engine, dist_err, sizeof(dist_err)) != 0) {
         fprintf(stderr, "ds4: %s\n", dist_err);
@@ -1712,6 +2141,7 @@ int main(int argc, char **argv) {
     cfg.engine.glm_dsa_single_token_test = cfg.gen.first_token_test;
     cfg.engine.glm_dsa_prompt_test = cfg.gen.glm_dsa_prompt_test;
     cfg.engine.glm_dsa_greedy_test = cfg.gen.glm_dsa_greedy_test;
+    cfg.engine.glm_dsa_preview = cfg.gen.glm_dsa_preview;
     ds4_engine *engine = NULL;
     if (ds4_engine_open(&engine, &cfg.engine) != 0) {
         ds4_dist_options_free(cfg.dist);
@@ -1740,10 +2170,14 @@ int main(int argc, char **argv) {
         return rc;
     }
     if (!cfg.inspect) {
-        log_context_memory(cfg.engine.backend,
-                           cfg.gen.ctx_size,
-                           cfg.engine.prefill_chunk);
-        cli_warn_think_max_downgraded(&cfg.gen, "--think-max");
+        if (cfg.gen.glm_dsa_preview) {
+            cli_warn_think_max_downgraded(&cfg.gen, "--think-max");
+        } else {
+            log_context_memory(cfg.engine.backend,
+                               cfg.gen.ctx_size,
+                               cfg.engine.prefill_chunk);
+            cli_warn_think_max_downgraded(&cfg.gen, "--think-max");
+        }
     }
     int rc = 0;
     if (cfg.inspect) {
@@ -1758,7 +2192,9 @@ int main(int argc, char **argv) {
     } else if (cfg.gen.perplexity_file_path) {
         rc = run_perplexity_file(engine, &cfg);
     } else if (cfg.gen.prompt == NULL) {
-        rc = run_repl(engine, &cfg);
+        rc = cfg.gen.glm_dsa_preview ?
+            run_glm_preview_repl(engine, &cfg) :
+            run_repl(engine, &cfg);
     } else {
         rc = run_generation(engine, &cfg);
     }

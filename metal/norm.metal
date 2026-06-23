@@ -158,3 +158,63 @@ kernel void kernel_dsv4_qkv_rms_norm_f32_4(
         y[i] = (x[i] * scale) * w[i];
     }
 }
+
+struct ds4_metal_args_glm_kv_norm_tail {
+    int32_t kv_lora_rank;
+    int32_t kv_lora_rank4;
+    int32_t n_rot;
+    int32_t kv_dim;
+    float   eps;
+};
+
+kernel void kernel_glm_kv_norm_copy_tail_f32_4(
+        constant ds4_metal_args_glm_kv_norm_tail & args,
+        device const float4 * kv_src4,
+        device const float4 * kv_weight4,
+        device       float4 * kv_norm4,
+        device const float  * kv_src,
+        device       float  * k_rot,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3 ntg[[threads_per_threadgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const uint row = tgpig.x;
+    const uint64_t kv_row4 = (uint64_t)row * ((uint64_t)args.kv_dim / 4u);
+    const uint64_t norm_row4 = (uint64_t)row * ((uint64_t)args.kv_lora_rank / 4u);
+
+    float sumf = 0.0f;
+    for (int i = tpitg.x; i < args.kv_lora_rank4; i += ntg.x) {
+        const float4 v = kv_src4[kv_row4 + (uint)i];
+        sumf += dot(v, v);
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float scale = 1.0f / sqrt(sumf / float(args.kv_lora_rank) + args.eps);
+    for (int i = tpitg.x; i < args.kv_lora_rank4; i += ntg.x) {
+        kv_norm4[norm_row4 + (uint)i] =
+            (kv_src4[kv_row4 + (uint)i] * scale) * kv_weight4[i];
+    }
+
+    device const float * tail = kv_src + (uint64_t)row * args.kv_dim + args.kv_lora_rank;
+    device       float * dst  = k_rot  + (uint64_t)row * args.n_rot;
+    for (int i = tpitg.x; i < args.n_rot; i += ntg.x) {
+        dst[i] = tail[i];
+    }
+}

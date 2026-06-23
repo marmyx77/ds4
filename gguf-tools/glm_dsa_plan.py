@@ -116,6 +116,7 @@ DS4_QUANTIZER_OUTPUT_TYPES = {
 RUNTIME_RECIPES = {
     "none",
     "ds4-native-64g",
+    "ds4-native-64g-iq2gateup",
     "ds4-native-64g-q4down",
 }
 
@@ -1066,6 +1067,8 @@ def recipe_type_for_hf_tensor(tensor: HFTensorSize, recipe: str) -> int:
 
     if family.endswith("routed_expert"):
         part = hf_routed_part(tensor.name)
+        if recipe == "ds4-native-64g-iq2gateup" and part in ("gate", "up"):
+            return 16  # iq2_xxs
         if recipe == "ds4-native-64g-q4down" and part == "down":
             return 12  # q4_k
         return 10  # q2_k
@@ -1391,14 +1394,10 @@ def load_hf_tensor_sizes(
 
 def compatibility_warnings(shape: GLMShape, gguf: GGUFMetadata | None) -> list[str]:
     warnings: list[str] = []
-    if shape.block_count_with_mtp > 61:
-        warnings.append("ds4 current DeepSeek profile caps DS4_MAX_LAYER at 61; GLM needs 79 blocks including MTP.")
-    if shape.vocab_size > 129280:
-        warnings.append("ds4 current DeepSeek profile caps DS4_MAX_VOCAB at 129280; GLM vocab is larger.")
     if shape.active_experts > 6:
-        warnings.append("ds4 Metal routed-MoE and streaming paths currently assume at most 6 selected experts; GLM uses top-8.")
+        warnings.append("ds4 release-backend routed-MoE and streaming fast paths still have top-6 selected-expert specializations; GLM uses top-8.")
     if shape.index_topk > 1024:
-        warnings.append("ds4 current indexer top-k cap is 1024; GLM metadata uses top-2048.")
+        warnings.append("GLM DSA indexer metadata uses top-2048; this branch parses it, but the long-context indexer graph remains future work.")
     if gguf:
         arch = gguf.values.get("general.architecture")
         if arch != "glm-dsa":

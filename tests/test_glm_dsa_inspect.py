@@ -17,6 +17,7 @@ GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 GGML_TYPE_Q8_0 = 8
 GGML_TYPE_Q2_K = 10
+GGML_TYPE_IQ2_XXS = 16
 
 
 def pack_string(value):
@@ -160,13 +161,13 @@ def main():
         inspect = run([str(ds4), "--inspect", "-m", str(model)], 0)
         require(inspect, "arch:  glm-dsa")
         require(inspect, "runtime compatibility:")
-        require(inspect, "GLM-DSA CPU diagnostics are implemented")
+        require(inspect, "GLM-DSA short-context strict Metal session and CPU diagnostics are implemented")
         require(inspect, "    none in inspected metadata")
         require(inspect, "next-token prediction layers: 1 are outside the diagnostic paths")
 
         reject = run([str(ds4), "-m", str(model), "-p", "test", "-n", "1", "--cpu"], 1)
-        require(reject, "GLM-DSA GGUFs are currently supported only by --inspect or GLM diagnostic tests")
-        require(reject, "normal generation still needs multi-token MLA/DSA KV cache")
+        require(reject, "GLM-DSA GGUFs are currently supported only by --inspect or explicit GLM session/diagnostic modes")
+        require(reject, "use DS4_GLM_DSA_REQUIRE_METAL_FULL_GRAPH=1 with --metal")
 
         tokenizer_model = Path(tmp) / "glm-dsa-tokenizer.gguf"
         write_minimal_glm_dsa(tokenizer_model, include_tokenizer=True)
@@ -199,6 +200,24 @@ def main():
         if "GLM-DSA GGUFs are currently supported only" in greedy_test:
             print(greedy_test, file=sys.stderr)
             raise AssertionError("GLM greedy test did not pass the GLM diagnostic load gate")
+
+        preview = run(
+            [str(ds4), "--cpu", "--glm-dsa-preview", "-n", "1", "-m", str(tokenizer_model), "-p", "test"],
+            1,
+        )
+        require(preview, "required tensor is missing: token_embd.weight")
+        if "GLM-DSA GGUFs are currently supported only" in preview:
+            print(preview, file=sys.stderr)
+            raise AssertionError("GLM preview did not pass the GLM load gate")
+
+        preview_repl = run(
+            [str(ds4), "--cpu", "--glm-dsa-preview", "-m", str(tokenizer_model)],
+            1,
+        )
+        require(preview_repl, "required tensor is missing: token_embd.weight")
+        if "--glm-dsa-preview requires -p" in preview_repl:
+            print(preview_repl, file=sys.stderr)
+            raise AssertionError("GLM preview REPL still requires a one-shot prompt")
 
         coverage_model = Path(tmp) / "glm-dsa-coverage.gguf"
         write_minimal_glm_dsa(
@@ -239,10 +258,7 @@ def main():
         require(coverage, "embed_or_lm_head: q2_k 1 /")
         require(coverage, "current ds4 resident kernel support: incomplete")
 
-        layout_model = Path(tmp) / "glm-dsa-layout.gguf"
-        write_minimal_glm_dsa(
-            layout_model,
-            tensor_names=(
+        layout_tensors = (
                 ("token_embd.weight", GGML_TYPE_F16, (6144, 154880)),
                 ("output_norm.weight", GGML_TYPE_F32, (6144,)),
                 ("output.weight", GGML_TYPE_Q8_0, (6144, 154880)),
@@ -277,11 +293,30 @@ def main():
                 ("blk.78.enorm.weight", GGML_TYPE_F32, (6144,)),
                 ("blk.78.hnorm.weight", GGML_TYPE_F32, (6144,)),
                 ("blk.78.shared_head.norm.weight", GGML_TYPE_F32, (6144,)),
-            ),
+        )
+        layout_model = Path(tmp) / "glm-dsa-layout.gguf"
+        write_minimal_glm_dsa(
+            layout_model,
+            tensor_names=layout_tensors,
         )
         layout = run([str(ds4), "--inspect", "-m", str(layout_model)], 0)
         require(layout, "glm-dsa ds4-native tensor layout:")
         require(layout, "status: recognized tensors match ds4-native layout")
+
+        iq2_layout_tensors = tuple(
+            (name, GGML_TYPE_IQ2_XXS, dims)
+            if name in ("blk.3.ffn_gate_exps.weight", "blk.3.ffn_up_exps.weight")
+            else (name, type_id, dims)
+            for name, type_id, dims in layout_tensors
+        )
+        iq2_layout_model = Path(tmp) / "glm-dsa-layout-iq2gateup.gguf"
+        write_minimal_glm_dsa(
+            iq2_layout_model,
+            tensor_names=iq2_layout_tensors,
+        )
+        iq2_layout = run([str(ds4), "--inspect", "-m", str(iq2_layout_model)], 0)
+        require(iq2_layout, "glm-dsa ds4-native tensor layout:")
+        require(iq2_layout, "status: recognized tensors match ds4-native layout")
 
     print("GLM-DSA inspect/reject test: PASS")
 

@@ -168,6 +168,9 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     opt(fp, c, "--ssd-streaming-preload-experts N", "SSD streaming: upfront popularity preload count. Default: auto hot seed capped at 4096; use --ssd-streaming-cold to skip.");
     opt(fp, c, "--simulate-used-memory NGB", "Diagnostic: lock N GiB before model load to simulate a smaller-memory machine.");
     opt(fp, c, "--prefill-chunk N", "Metal graph prefill chunk size. Default: auto (PRO long prompts use 8192; others use 4096).");
+    if (tool == DS4_HELP_SERVER) {
+        opt(fp, c, "--glm-dsa-preview", "Allow experimental GLM-DSA short-context server mode. No long-context KV disk or MTP yet.");
+    }
     if (full) {
         if (tool != DS4_HELP_BENCH) {
             opt(fp, c, "--mtp FILE", "Optional MTP support GGUF used for draft-token probes.");
@@ -179,7 +182,7 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
         opt(fp, c, "--quality", "Prefer exact kernels where faster approximate paths exist.");
         opt(fp, c, "--warm-weights", "Touch mapped tensor pages at startup to reduce first-use stalls.");
         if (tool == DS4_HELP_DS4 || tool == DS4_HELP_BENCH) {
-            opt(fp, c, "--expert-profile FILE", "Write routed expert locality/cache simulation JSON for Metal decode or GLM diagnostics.");
+            opt(fp, c, "--expert-profile FILE", "Write routed expert locality/cache simulation JSON for Metal decode or GLM session/diagnostics.");
         }
     }
     fputc('\n', fp);
@@ -235,6 +238,7 @@ static void print_cli_specific(FILE *fp, const help_colors *c, bool full) {
     opt(fp, c, "ds4", "Start the interactive prompt.");
     opt(fp, c, "ds4 -p TEXT", "Run one prompt and exit.");
     opt(fp, c, "ds4 --prompt-file FILE", "Run a long prompt from a file and exit.");
+    opt(fp, c, "ds4 --glm-dsa-preview", "Start the experimental GLM-DSA short-context prompt.");
     fputc('\n', fp);
     if (full) {
         print_cli_diagnostics(fp, c);
@@ -248,7 +252,7 @@ static void print_cli_diagnostics(FILE *fp, const help_colors *c) {
     opt(fp, c, "--dump-logits FILE", "Write full next-token logits as JSON.");
     opt(fp, c, "--dump-logprobs FILE", "Write greedy continuation top-logprobs as JSON.");
     opt(fp, c, "--logprobs-top-k N", "Alternatives stored by --dump-logprobs. Default: 20");
-    opt(fp, c, "--expert-profile FILE", "Write routed expert locality/cache simulation JSON for Metal decode or GLM diagnostics.");
+    opt(fp, c, "--expert-profile FILE", "Write routed expert locality/cache simulation JSON for Metal decode or GLM session/diagnostics.");
     opt(fp, c, "--perplexity-file FILE", "Score raw text with teacher-forced NLL.");
     opt(fp, c, "--imatrix-dataset FILE", "Rendered prompt dataset for imatrix collection.");
     opt(fp, c, "--imatrix-out FILE", "Write llama-compatible routed-MoE imatrix .dat.");
@@ -258,6 +262,7 @@ static void print_cli_diagnostics(FILE *fp, const help_colors *c) {
     opt(fp, c, "--first-token-test", "Run exact CPU whole-model pass for the first prompt token; also enables the GLM-DSA diagnostic.");
     opt(fp, c, "--glm-dsa-prompt-test", "Run the GLM-DSA short-prompt CPU prefill diagnostic.");
     opt(fp, c, "--glm-dsa-greedy-test", "Run the GLM-DSA cached greedy short-prompt diagnostic.");
+    opt(fp, c, "--glm-dsa-preview", "Generate or chat from a GLM-DSA GGUF with the experimental short-context preview path.");
     opt(fp, c, "--metal-graph-test", "Compare first GPU-resident graph stages with CPU.");
     opt(fp, c, "--metal-graph-full-test", "Run the GPU-resident self-token graph across all layers.");
     opt(fp, c, "--metal-graph-prompt-test", "Compare CPU and GPU graph logits for the full prompt.");

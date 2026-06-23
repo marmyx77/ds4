@@ -38,6 +38,8 @@ enum {
     DS4_METAL_TENSOR_Q3_K    = 11,
     DS4_METAL_TENSOR_Q4_K    = 12,
     DS4_METAL_TENSOR_IQ2_XXS = 16,
+    DS4_METAL_MAX_EXPERT_USED = 8,
+    DS4_METAL_MAX_LAYER = 79,
 };
 
 @class DS4MetalQ4ExpertTable;
@@ -104,6 +106,8 @@ static id<MTLComputePipelineState> g_moe_mul_mv_slots6_q2_k_sum6_pipeline;
 static id<MTLComputePipelineState> g_moe_mul_mv_slots6_q4_k_pair_swiglu_pipeline;
 static id<MTLComputePipelineState> g_moe_mul_mv_slots6_q4_k_sum6_pipeline;
 static id<MTLComputePipelineState> g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_pipeline;
+static id<MTLComputePipelineState> g_moe_mul_mv_addr_q2_k_pair_swiglu_pipeline;
+static id<MTLComputePipelineState> g_moe_mul_mv_addr_q2_k_pair_swiglu_masked_pipeline;
 static id<MTLComputePipelineState> g_moe_mul_mv_addr_q2_k_sum6_pipeline;
 static id<MTLComputePipelineState> g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_masked_pipeline;
 static id<MTLComputePipelineState> g_moe_mul_mv_addr_q2_k_sum6_masked_pipeline;
@@ -172,6 +176,10 @@ static id<MTLBuffer> g_moe_id_map_buffer;
 static id<MTLBuffer> g_moe_q4_gate_slots_buffer;
 static id<MTLBuffer> g_moe_q4_up_slots_buffer;
 static id<MTLBuffer> g_moe_q4_down_slots_buffer;
+static id<MTLBuffer> g_moe_compact_gate_slots_buffer;
+static id<MTLBuffer> g_moe_compact_up_slots_buffer;
+static id<MTLBuffer> g_moe_compact_down_slots_buffer;
+static id<MTLBuffer> g_moe_compact_selected_buffer;
 static id<MTLBuffer> g_attn_out_group_ids_buffer;
 static int g_model_fd = -1;
 static const void *g_model_map_ptr;
@@ -198,6 +206,8 @@ static uint32_t g_stream_expert_cache_entry_count;
 static uint32_t g_stream_expert_cache_budget_override;
 static uint32_t g_stream_expert_cache_mlock_budget_cap;
 static uint8_t g_stream_expert_cache_mlock_relief_applied;
+static int g_stream_expert_cache_pageable_allowed;
+static int g_stream_expert_cache_pageable_warned;
 static uint64_t g_stream_expert_cache_hits;
 static uint64_t g_stream_expert_cache_misses;
 static uint64_t g_stream_expert_cache_evictions;
@@ -215,10 +225,24 @@ static int g_stream_expert_cache_mlock_warned;
 static uint64_t g_stream_expert_cache_buffer_allocs;
 static uint64_t g_stream_expert_cache_buffer_reuses;
 static uint64_t g_stream_expert_cache_decode_tokens;
+static uint32_t g_stream_expert_cache_last_token_layer;
+static int g_stream_expert_cache_decode_layer_seen;
 static uint64_t g_stream_expert_cache_hotness_decay_token;
+static int g_stream_expert_split_auto_enabled;
+static uint32_t g_stream_expert_cache_layer_floor_default;
 static uint64_t g_stream_expert_timing_selected_calls;
 static double g_stream_expert_timing_selected_read_ms;
 static double g_stream_expert_timing_selected_bind_ms;
+static double g_stream_expert_timing_selected_read_wait_ms;
+static double g_stream_expert_timing_selected_read_copy_ms;
+static double g_stream_expert_timing_selected_read_restart_ms;
+static double g_stream_expert_timing_selected_bind_ids_ms;
+static double g_stream_expert_timing_selected_bind_begin_load_ms;
+static double g_stream_expert_timing_selected_bind_missing_load_ms;
+static double g_stream_expert_timing_selected_bind_missing_slot_ms;
+static double g_stream_expert_timing_selected_bind_prune_ms;
+static double g_stream_expert_timing_selected_bind_addr_ms;
+static double g_stream_expert_timing_selected_bind_exec_ids_ms;
 static uint64_t g_stream_expert_timing_split_layers;
 static uint64_t g_stream_expert_timing_split_resident_experts;
 static uint64_t g_stream_expert_timing_split_missing_experts;
@@ -239,10 +263,22 @@ static uint64_t g_stream_expert_timing_cache_all_missing_layers;
 static uint64_t g_stream_expert_timing_cache_mixed_layers;
 static uint64_t g_stream_expert_timing_cache_resident_experts;
 static uint64_t g_stream_expert_timing_cache_missing_experts;
+static uint64_t g_stream_expert_timing_speculative_pair_layers;
+static uint64_t g_stream_expert_timing_speculative_down_layers;
 typedef struct {
     uint64_t selected_calls;
     double selected_read_ms;
     double selected_bind_ms;
+    double selected_read_wait_ms;
+    double selected_read_copy_ms;
+    double selected_read_restart_ms;
+    double selected_bind_ids_ms;
+    double selected_bind_begin_load_ms;
+    double selected_bind_missing_load_ms;
+    double selected_bind_missing_slot_ms;
+    double selected_bind_prune_ms;
+    double selected_bind_addr_ms;
+    double selected_bind_exec_ids_ms;
     uint64_t split_layers;
     uint64_t split_resident_experts;
     uint64_t split_missing_experts;
@@ -263,6 +299,8 @@ typedef struct {
     uint64_t cache_mixed_layers;
     uint64_t cache_resident_experts;
     uint64_t cache_missing_experts;
+    uint64_t speculative_pair_layers;
+    uint64_t speculative_down_layers;
 } ds4_gpu_stream_expert_timing_snapshot;
 static ds4_gpu_stream_expert_timing_snapshot g_stream_expert_timing_last_report;
 static int g_stream_prefill_batch_selected_addr_building;
@@ -318,11 +356,16 @@ static NSUInteger g_moe_id_map_bytes;
 static NSUInteger g_moe_q4_gate_slots_bytes;
 static NSUInteger g_moe_q4_up_slots_bytes;
 static NSUInteger g_moe_q4_down_slots_bytes;
+static NSUInteger g_moe_compact_gate_slots_bytes;
+static NSUInteger g_moe_compact_up_slots_bytes;
+static NSUInteger g_moe_compact_down_slots_bytes;
+static NSUInteger g_moe_compact_selected_bytes;
+static id<MTLBuffer> g_moe_zero_selected_id_buffer;
 static NSUInteger g_attn_out_group_ids_bytes;
 static int g_initialized;
 static int g_quality_mode;
 static int g_mpp_invalid_env_reported;
-static int32_t g_routed_moe_selected_override[6];
+static int32_t g_routed_moe_selected_override[DS4_METAL_MAX_EXPERT_USED];
 static uint32_t g_routed_moe_selected_override_n;
 static int g_moe_selected_trace_record_initialized;
 static FILE *g_moe_selected_trace_record_fp;
@@ -369,7 +412,7 @@ static ds4_gpu_model_view g_model_views[DS4_METAL_MAX_MODEL_VIEWS];
 static uint32_t g_model_view_count;
 
 enum {
-    DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER = 61,
+    DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER = DS4_METAL_MAX_LAYER,
     DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT = 384,
     DS4_METAL_STREAM_EXPERT_CACHE_MAX_ENTRIES =
         DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER *
@@ -385,9 +428,16 @@ typedef struct {
     uint64_t hits;
 } ds4_gpu_moe_selected_hotlist_entry;
 
+typedef struct {
+    uint32_t expert;
+    uint32_t cooc;
+    uint64_t hits;
+} ds4_gpu_moe_selected_neighbor_entry;
+
 static int g_moe_selected_hotlist_initialized;
 static uint64_t
     g_moe_selected_hotlist_counts[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER][DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
+static uint32_t *g_moe_selected_hotlist_cooc;
 static uint64_t g_moe_selected_hotlist_records;
 static uint64_t g_moe_selected_hotlist_selections;
 
@@ -440,6 +490,10 @@ static uint64_t g_stream_expert_cache_layer_last_pread_bytes[DS4_METAL_STREAM_EX
 static double g_stream_expert_cache_layer_last_pread_ms[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
 static uint32_t
     g_stream_expert_cache_route_hotness[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER][DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
+static uint32_t
+    g_stream_expert_cache_hotlist_priority[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER][DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
+static uint64_t
+    g_stream_expert_cache_route_last_selected[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER][DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
 static id<MTLBuffer> g_stream_expert_cache_gate_addr_buffers[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
 static id<MTLBuffer> g_stream_expert_cache_up_addr_buffers[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
 static id<MTLBuffer> g_stream_expert_cache_down_addr_buffers[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
@@ -1001,6 +1055,28 @@ static int ds4_gpu_ensure_scratch_buffer(
     return 1;
 }
 
+static int ds4_gpu_ensure_shared_buffer(
+        id<MTLBuffer> __strong *buffer,
+        NSUInteger    *capacity,
+        NSUInteger     bytes,
+        const char    *label) {
+    if (*buffer && *capacity >= bytes) return 1;
+    if (bytes == 0) bytes = 1;
+    if (bytes > NSUIntegerMax) return 0;
+
+    *buffer = [g_device newBufferWithLength:bytes
+                                    options:MTLResourceStorageModeShared];
+    if (!*buffer) {
+        fprintf(stderr, "ds4: failed to allocate Metal shared buffer %s (%llu bytes)\n",
+                label, (unsigned long long)bytes);
+        *capacity = 0;
+        return 0;
+    }
+    (*buffer).label = [NSString stringWithUTF8String:label];
+    *capacity = bytes;
+    return 1;
+}
+
 static uint64_t round_up_u64(uint64_t v, uint64_t align) {
     return (v + align - 1) & ~(align - 1);
 }
@@ -1029,6 +1105,42 @@ static int ds4_gpu_moe_selected_hotlist_cmp(const void *a, const void *b) {
     if (ea->layer != eb->layer) return ea->layer < eb->layer ? -1 : 1;
     if (ea->expert != eb->expert) return ea->expert < eb->expert ? -1 : 1;
     return 0;
+}
+
+static int ds4_gpu_moe_selected_neighbor_cmp(const void *a, const void *b) {
+    const ds4_gpu_moe_selected_neighbor_entry *ea = a;
+    const ds4_gpu_moe_selected_neighbor_entry *eb = b;
+    if (ea->cooc < eb->cooc) return 1;
+    if (ea->cooc > eb->cooc) return -1;
+    if (ea->hits < eb->hits) return 1;
+    if (ea->hits > eb->hits) return -1;
+    if (ea->expert != eb->expert) return ea->expert < eb->expert ? -1 : 1;
+    return 0;
+}
+
+static uint32_t ds4_gpu_moe_selected_grouped_hotlist_neighbors(void) {
+    const char *env = getenv("DS4_MOE_RECORD_SELECTED_GROUPED_HOTLIST_NEIGHBORS");
+    const uint32_t def = 2;
+    if (!env || !env[0]) return def;
+    char *end = NULL;
+    unsigned long v = strtoul(env, &end, 10);
+    if (end == env || *end != '\0') return def;
+    return v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
+}
+
+static uint32_t *ds4_gpu_moe_selected_hotlist_cooc_cell(
+        uint32_t layer,
+        uint32_t anchor,
+        uint32_t expert) {
+    if (!g_moe_selected_hotlist_cooc ||
+        layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
+        anchor >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT ||
+        expert >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) {
+        return NULL;
+    }
+    return g_moe_selected_hotlist_cooc +
+        (((size_t)layer * DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT + anchor) *
+         DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT + expert);
 }
 
 static int ds4_gpu_moe_selected_hotlist_merge_requested(void) {
@@ -1133,7 +1245,9 @@ bad_line:
 
 static void ds4_gpu_moe_selected_hotlist_close(void) {
     const char *path = getenv("DS4_MOE_RECORD_SELECTED_HOTLIST");
-    if (!g_moe_selected_hotlist_initialized || !path || !path[0]) return;
+    const char *grouped_path = getenv("DS4_MOE_RECORD_SELECTED_GROUPED_HOTLIST");
+    if (!g_moe_selected_hotlist_initialized) return;
+    if ((!path || !path[0]) && (!grouped_path || !grouped_path[0])) return;
 
     const size_t cap =
         (size_t)DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER *
@@ -1164,56 +1278,197 @@ static void ds4_gpu_moe_selected_hotlist_close(void) {
     }
     qsort(entries, n, sizeof(entries[0]), ds4_gpu_moe_selected_hotlist_cmp);
 
-    FILE *fp = fopen(path, "wb");
-    if (!fp) {
-        fprintf(stderr, "ds4: failed to open selected hotlist file %s\n", path);
-        free(entries);
-        return;
+    if (path && path[0]) {
+        FILE *fp = fopen(path, "wb");
+        if (!fp) {
+            fprintf(stderr, "ds4: failed to open selected hotlist file %s\n", path);
+        } else {
+            fprintf(fp,
+                    "# ds4 selected-id hotlist v1\n"
+                    "# layer_records %" PRIu64 "\n"
+                    "# selections %" PRIu64 "\n"
+                    "# columns: layer expert hits weight\n",
+                    g_moe_selected_hotlist_records,
+                    g_moe_selected_hotlist_selections);
+            for (size_t i = 0; i < n; i++) {
+                fprintf(fp,
+                        "%u %u %" PRIu64 " 0\n",
+                        entries[i].layer,
+                        entries[i].expert,
+                        entries[i].hits);
+            }
+            if (fclose(fp) != 0) {
+                fprintf(stderr, "ds4: failed to close selected hotlist file %s\n", path);
+            } else {
+                fprintf(stderr,
+                        "ds4: wrote selected-id hotlist to %s "
+                        "(%" PRIu64 " layer records, %" PRIu64 " selections)\n",
+                        path,
+                        g_moe_selected_hotlist_records,
+                        g_moe_selected_hotlist_selections);
+            }
+        }
     }
-    fprintf(fp,
-            "# ds4 selected-id hotlist v1\n"
-            "# layer_records %" PRIu64 "\n"
-            "# selections %" PRIu64 "\n"
-            "# columns: layer expert hits weight\n",
-            g_moe_selected_hotlist_records,
-            g_moe_selected_hotlist_selections);
-    for (size_t i = 0; i < n; i++) {
-        fprintf(fp,
-                "%u %u %" PRIu64 " 0\n",
-                entries[i].layer,
-                entries[i].expert,
-                entries[i].hits);
-    }
-    free(entries);
 
-    if (fclose(fp) != 0) {
-        fprintf(stderr, "ds4: failed to close selected hotlist file %s\n", path);
-    } else {
-        fprintf(stderr,
-                "ds4: wrote selected-id hotlist to %s "
-                "(%" PRIu64 " layer records, %" PRIu64 " selections)\n",
-                path,
+    if (grouped_path && grouped_path[0] && g_moe_selected_hotlist_cooc) {
+        FILE *fp = fopen(grouped_path, "wb");
+        if (!fp) {
+            fprintf(stderr,
+                    "ds4: failed to open grouped selected hotlist file %s\n",
+                    grouped_path);
+            free(entries);
+            free(g_moe_selected_hotlist_cooc);
+            g_moe_selected_hotlist_cooc = NULL;
+            return;
+        }
+        const uint32_t neighbor_limit =
+            ds4_gpu_moe_selected_grouped_hotlist_neighbors();
+        fprintf(fp,
+                "# ds4 selected-id grouped hotlist v1\n"
+                "# layer_records %" PRIu64 "\n"
+                "# selections %" PRIu64 "\n"
+                "# neighbors_per_anchor %u\n"
+                "# columns: layer expert hits weight\n",
                 g_moe_selected_hotlist_records,
-                g_moe_selected_hotlist_selections);
+                g_moe_selected_hotlist_selections,
+                neighbor_limit);
+
+        bool written[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER]
+                    [DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
+        memset(written, 0, sizeof(written));
+        ds4_gpu_moe_selected_neighbor_entry
+            neighbors[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
+        uint64_t emitted = 0;
+        for (size_t i = 0; i < n; i++) {
+            const uint32_t layer = entries[i].layer;
+            const uint32_t anchor = entries[i].expert;
+            if (entries[i].hits == 0 || written[layer][anchor]) continue;
+
+            fprintf(fp,
+                    "%u %u %" PRIu64 " 0\n",
+                    layer,
+                    anchor,
+                    entries[i].hits);
+            written[layer][anchor] = true;
+            emitted++;
+
+            uint32_t neighbor_count = 0;
+            for (uint32_t expert = 0;
+                 expert < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
+                 expert++) {
+                if (expert == anchor || written[layer][expert]) continue;
+                uint32_t *cell =
+                    ds4_gpu_moe_selected_hotlist_cooc_cell(layer,
+                                                           anchor,
+                                                           expert);
+                if (!cell || *cell == 0) continue;
+                const uint64_t hits =
+                    g_moe_selected_hotlist_counts[layer][expert];
+                if (hits == 0) continue;
+                neighbors[neighbor_count++] =
+                    (ds4_gpu_moe_selected_neighbor_entry) {
+                        .expert = expert,
+                        .cooc = *cell,
+                        .hits = hits,
+                    };
+            }
+            qsort(neighbors,
+                  neighbor_count,
+                  sizeof(neighbors[0]),
+                  ds4_gpu_moe_selected_neighbor_cmp);
+            uint32_t emitted_neighbors = 0;
+            for (uint32_t j = 0; j < neighbor_count; j++) {
+                if (neighbor_limit != 0 &&
+                    emitted_neighbors >= neighbor_limit) {
+                    break;
+                }
+                const uint32_t expert = neighbors[j].expert;
+                if (written[layer][expert]) continue;
+                fprintf(fp,
+                        "%u %u %" PRIu64 " 0\n",
+                        layer,
+                        expert,
+                        neighbors[j].hits);
+                written[layer][expert] = true;
+                emitted++;
+                emitted_neighbors++;
+            }
+        }
+
+        if (fclose(fp) != 0) {
+            fprintf(stderr,
+                    "ds4: failed to close grouped selected hotlist file %s\n",
+                    grouped_path);
+        } else {
+            fprintf(stderr,
+                    "ds4: wrote grouped selected-id hotlist to %s "
+                    "(%" PRIu64 " entries, %" PRIu64 " layer records)\n",
+                    grouped_path,
+                    emitted,
+                    g_moe_selected_hotlist_records);
+        }
     }
+
+    free(entries);
+    free(g_moe_selected_hotlist_cooc);
+    g_moe_selected_hotlist_cooc = NULL;
 }
 
 static int ds4_gpu_moe_selected_hotlist_record(
         uint32_t       layer,
-        const int32_t  selected_ids[6],
+        const int32_t *selected_ids,
         uint32_t       n_selected,
         uint32_t       n_total_expert) {
     const char *path = getenv("DS4_MOE_RECORD_SELECTED_HOTLIST");
-    if (!path || !path[0]) return 1;
-    if (!selected_ids || n_selected == 0 || n_selected > 6) return 0;
+    const char *grouped_path = getenv("DS4_MOE_RECORD_SELECTED_GROUPED_HOTLIST");
+    if ((!path || !path[0]) && (!grouped_path || !grouped_path[0])) return 1;
+    if (!selected_ids || n_selected == 0 ||
+        n_selected > DS4_METAL_MAX_EXPERT_USED) return 0;
     if (!g_moe_selected_hotlist_initialized) {
         g_moe_selected_hotlist_initialized = 1;
-        if (!ds4_gpu_moe_selected_hotlist_load_existing(path)) return 0;
+        if (path && path[0] &&
+            !ds4_gpu_moe_selected_hotlist_load_existing(path)) {
+            return 0;
+        }
+        if (grouped_path && grouped_path[0]) {
+            const size_t cooc_n =
+                (size_t)DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER *
+                DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT *
+                DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
+            g_moe_selected_hotlist_cooc =
+                calloc(cooc_n, sizeof(g_moe_selected_hotlist_cooc[0]));
+            if (!g_moe_selected_hotlist_cooc) {
+                fprintf(stderr,
+                        "ds4: failed to allocate grouped selected hotlist co-occurrence table\n");
+                return 0;
+            }
+        }
         atexit(ds4_gpu_moe_selected_hotlist_close);
     }
     if (layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER) return 1;
 
     g_moe_selected_hotlist_records++;
+    if (g_moe_selected_hotlist_cooc) {
+        for (uint32_t a = 0; a < n_selected; a++) {
+            if (selected_ids[a] < 0) continue;
+            const uint32_t ea = (uint32_t)selected_ids[a];
+            if (ea >= n_total_expert ||
+                ea >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) {
+                continue;
+            }
+            for (uint32_t b = 0; b < n_selected; b++) {
+                if (a == b || selected_ids[b] < 0) continue;
+                const uint32_t eb = (uint32_t)selected_ids[b];
+                if (eb >= n_total_expert ||
+                    eb >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) {
+                    continue;
+                }
+                uint32_t *cell =
+                    ds4_gpu_moe_selected_hotlist_cooc_cell(layer, ea, eb);
+                if (cell && *cell != UINT32_MAX) (*cell)++;
+            }
+        }
+    }
     for (uint32_t i = 0; i < n_selected; i++) {
         if (selected_ids[i] < 0) continue;
         const uint32_t expert = (uint32_t)selected_ids[i];
@@ -1240,12 +1495,13 @@ static void ds4_gpu_moe_selected_trace_record_close(void) {
 }
 
 static int ds4_gpu_moe_selected_trace_record(
-        const int32_t selected_ids[6],
+        const int32_t *selected_ids,
         uint32_t      n_selected) {
     const char *path = getenv("DS4_MOE_RECORD_SELECTED_IDS");
     if (!path || !path[0]) return 1;
-    if (n_selected != 6) {
-        fprintf(stderr, "ds4: selected-id recording expects exactly 6 selected experts\n");
+    if (!selected_ids || n_selected == 0 ||
+        n_selected > DS4_METAL_MAX_EXPERT_USED) {
+        fprintf(stderr, "ds4: selected-id recording received invalid selected expert count\n");
         return 0;
     }
 
@@ -1273,12 +1529,13 @@ static int ds4_gpu_moe_selected_trace_record(
 }
 
 static int ds4_gpu_moe_selected_trace_replay(
-        int32_t  selected_ids[6],
+        int32_t *selected_ids,
         uint32_t n_selected) {
     const char *path = getenv("DS4_MOE_REPLAY_SELECTED_IDS");
     if (!path || !path[0]) return 0;
-    if (n_selected != 6) {
-        fprintf(stderr, "ds4: selected-id replay expects exactly 6 selected experts\n");
+    if (!selected_ids || n_selected == 0 ||
+        n_selected > DS4_METAL_MAX_EXPERT_USED) {
+        fprintf(stderr, "ds4: selected-id replay received invalid selected expert count\n");
         return -1;
     }
 
@@ -1407,9 +1664,35 @@ static void ds4_gpu_model_residency_clear(void) {
     g_model_residency_added_to_queue = 0;
 }
 
-static int ds4_gpu_model_residency_request_views(void) {
+static uint64_t ds4_gpu_streaming_model_residency_default_cap(void) {
+    uint64_t cap = 32ull * 1024ull * 1024ull * 1024ull;
+    const char *env = getenv("DS4_METAL_STREAMING_MODEL_RESIDENCY_MAX_GIB");
+    if (env && env[0]) {
+        char *end = NULL;
+        unsigned long long gib = strtoull(env, &end, 10);
+        if (end != env && *end == '\0' && gib > 0) {
+            cap = gib > UINT64_MAX / (1024ull * 1024ull * 1024ull) ?
+                  UINT64_MAX :
+                  gib * 1024ull * 1024ull * 1024ull;
+        }
+    }
+    return cap;
+}
+
+static int ds4_gpu_streaming_model_residency_enabled(uint64_t mapped_model_size) {
+    if (!g_ssd_streaming_mode ||
+        getenv("DS4_METAL_NO_RESIDENCY") != NULL ||
+        getenv("DS4_METAL_DISABLE_STREAMING_MODEL_RESIDENCY") != NULL) {
+        return 0;
+    }
+    if (getenv("DS4_METAL_STREAMING_MODEL_RESIDENCY") != NULL) return 1;
+    const uint64_t cap = ds4_gpu_streaming_model_residency_default_cap();
+    return cap != 0 && mapped_model_size <= cap;
+}
+
+static int ds4_gpu_model_residency_request_views(int allow_streaming) {
     if (g_model_view_count == 0 ||
-        g_ssd_streaming_mode ||
+        (g_ssd_streaming_mode && !allow_streaming) ||
         getenv("DS4_METAL_NO_RESIDENCY") != NULL) {
         return 1;
     }
@@ -1441,7 +1724,12 @@ static int ds4_gpu_model_residency_request_views(void) {
         }
         [g_model_residency_set commit];
         [g_model_residency_set requestResidency];
-        if (getenv("DS4_METAL_USE_QUEUE_RESIDENCY_SET") != NULL &&
+        const int use_queue_residency =
+            getenv("DS4_METAL_USE_QUEUE_RESIDENCY_SET") != NULL ||
+            (g_ssd_streaming_mode &&
+             allow_streaming &&
+             getenv("DS4_METAL_DISABLE_STREAMING_QUEUE_RESIDENCY_SET") == NULL);
+        if (use_queue_residency &&
             g_queue &&
             [g_queue respondsToSelector:@selector(addResidencySet:)]) {
             [g_queue addResidencySet:g_model_residency_set];
@@ -1604,11 +1892,17 @@ static int ds4_gpu_finish_model_views(
         uint64_t mapped_model_size,
         uint64_t display_offset) {
     const double t_mapped = ds4_gpu_now_ms();
+    const int streaming_residency =
+        ds4_gpu_streaming_model_residency_enabled(mapped_model_size);
+    const int streaming_warmup =
+        g_ssd_streaming_mode &&
+        getenv("DS4_METAL_STREAMING_MODEL_WARMUP") != NULL &&
+        getenv("DS4_METAL_DISABLE_STREAMING_MODEL_WARMUP") == NULL;
     const int request_residency =
-        !g_ssd_streaming_mode &&
+        (!g_ssd_streaming_mode || streaming_residency) &&
         getenv("DS4_METAL_NO_RESIDENCY") == NULL;
     if (request_residency) ds4_gpu_progress_begin("requesting Metal residency (may take tens of seconds)");
-    if (!ds4_gpu_model_residency_request_views()) {
+    if (!ds4_gpu_model_residency_request_views(streaming_residency)) {
         if (request_residency) ds4_gpu_progress_failed();
         return 0;
     }
@@ -1616,8 +1910,7 @@ static int ds4_gpu_finish_model_views(
     const double t_resident = ds4_gpu_now_ms();
     int warmed = 1;
     const double t_warm0 = ds4_gpu_now_ms();
-    const int warm_model_views = !g_ssd_streaming_mode &&
-                                 getenv("DS4_METAL_NO_RESIDENCY") == NULL &&
+    const int warm_model_views = (!g_ssd_streaming_mode || streaming_warmup) &&
                                  getenv("DS4_METAL_NO_MODEL_WARMUP") == NULL;
     if (warm_model_views) {
         /*
@@ -2411,6 +2704,26 @@ ds4_gpu_stream_expert_timing_current(void) {
         .selected_calls = g_stream_expert_timing_selected_calls,
         .selected_read_ms = g_stream_expert_timing_selected_read_ms,
         .selected_bind_ms = g_stream_expert_timing_selected_bind_ms,
+        .selected_read_wait_ms =
+            g_stream_expert_timing_selected_read_wait_ms,
+        .selected_read_copy_ms =
+            g_stream_expert_timing_selected_read_copy_ms,
+        .selected_read_restart_ms =
+            g_stream_expert_timing_selected_read_restart_ms,
+        .selected_bind_ids_ms =
+            g_stream_expert_timing_selected_bind_ids_ms,
+        .selected_bind_begin_load_ms =
+            g_stream_expert_timing_selected_bind_begin_load_ms,
+        .selected_bind_missing_load_ms =
+            g_stream_expert_timing_selected_bind_missing_load_ms,
+        .selected_bind_missing_slot_ms =
+            g_stream_expert_timing_selected_bind_missing_slot_ms,
+        .selected_bind_prune_ms =
+            g_stream_expert_timing_selected_bind_prune_ms,
+        .selected_bind_addr_ms =
+            g_stream_expert_timing_selected_bind_addr_ms,
+        .selected_bind_exec_ids_ms =
+            g_stream_expert_timing_selected_bind_exec_ids_ms,
         .split_layers = g_stream_expert_timing_split_layers,
         .split_resident_experts = g_stream_expert_timing_split_resident_experts,
         .split_missing_experts = g_stream_expert_timing_split_missing_experts,
@@ -2440,6 +2753,10 @@ ds4_gpu_stream_expert_timing_current(void) {
             g_stream_expert_timing_cache_resident_experts,
         .cache_missing_experts =
             g_stream_expert_timing_cache_missing_experts,
+        .speculative_pair_layers =
+            g_stream_expert_timing_speculative_pair_layers,
+        .speculative_down_layers =
+            g_stream_expert_timing_speculative_down_layers,
     };
 }
 
@@ -2469,6 +2786,46 @@ ds4_gpu_stream_expert_timing_delta(
         .selected_bind_ms =
             ds4_gpu_stream_expert_timing_delta_f64(current.selected_bind_ms,
                                                    previous.selected_bind_ms),
+        .selected_read_wait_ms =
+            ds4_gpu_stream_expert_timing_delta_f64(
+                    current.selected_read_wait_ms,
+                    previous.selected_read_wait_ms),
+        .selected_read_copy_ms =
+            ds4_gpu_stream_expert_timing_delta_f64(
+                    current.selected_read_copy_ms,
+                    previous.selected_read_copy_ms),
+        .selected_read_restart_ms =
+            ds4_gpu_stream_expert_timing_delta_f64(
+                    current.selected_read_restart_ms,
+                    previous.selected_read_restart_ms),
+        .selected_bind_ids_ms =
+            ds4_gpu_stream_expert_timing_delta_f64(
+                    current.selected_bind_ids_ms,
+                    previous.selected_bind_ids_ms),
+        .selected_bind_begin_load_ms =
+            ds4_gpu_stream_expert_timing_delta_f64(
+                    current.selected_bind_begin_load_ms,
+                    previous.selected_bind_begin_load_ms),
+        .selected_bind_missing_load_ms =
+            ds4_gpu_stream_expert_timing_delta_f64(
+                    current.selected_bind_missing_load_ms,
+                    previous.selected_bind_missing_load_ms),
+        .selected_bind_missing_slot_ms =
+            ds4_gpu_stream_expert_timing_delta_f64(
+                    current.selected_bind_missing_slot_ms,
+                    previous.selected_bind_missing_slot_ms),
+        .selected_bind_prune_ms =
+            ds4_gpu_stream_expert_timing_delta_f64(
+                    current.selected_bind_prune_ms,
+                    previous.selected_bind_prune_ms),
+        .selected_bind_addr_ms =
+            ds4_gpu_stream_expert_timing_delta_f64(
+                    current.selected_bind_addr_ms,
+                    previous.selected_bind_addr_ms),
+        .selected_bind_exec_ids_ms =
+            ds4_gpu_stream_expert_timing_delta_f64(
+                    current.selected_bind_exec_ids_ms,
+                    previous.selected_bind_exec_ids_ms),
         .split_layers =
             ds4_gpu_stream_expert_timing_delta_u64(current.split_layers,
                                                    previous.split_layers),
@@ -2538,6 +2895,14 @@ ds4_gpu_stream_expert_timing_delta(
             ds4_gpu_stream_expert_timing_delta_u64(
                     current.cache_missing_experts,
                     previous.cache_missing_experts),
+        .speculative_pair_layers =
+            ds4_gpu_stream_expert_timing_delta_u64(
+                    current.speculative_pair_layers,
+                    previous.speculative_pair_layers),
+        .speculative_down_layers =
+            ds4_gpu_stream_expert_timing_delta_u64(
+                    current.speculative_down_layers,
+                    previous.speculative_down_layers),
     };
 }
 
@@ -2548,7 +2913,9 @@ static int ds4_gpu_stream_expert_timing_has_data(
            s.load_calls != 0 ||
            s.cache_all_resident_layers != 0 ||
            s.cache_all_missing_layers != 0 ||
-           s.cache_mixed_layers != 0;
+           s.cache_mixed_layers != 0 ||
+           s.speculative_pair_layers != 0 ||
+           s.speculative_down_layers != 0;
 }
 
 static void ds4_gpu_stream_expert_timing_print(
@@ -2607,7 +2974,7 @@ static void ds4_gpu_stream_expert_timing_print(
         cache_layer_count != 0.0 ?
             (double)s.cache_missing_experts / cache_layer_count : 0.0;
     fprintf(stderr,
-            "ds4:   streaming expert timing %s selected_calls=%llu read_avg=%.3f ms bind_avg=%.3f ms read_total=%.3f ms bind_total=%.3f ms split_layers=%llu resident_experts_avg=%.2f missing_experts_avg=%.2f resident_submit_avg=%.3f ms missing_bind_avg=%.3f ms resident_submit_total=%.3f ms missing_bind_total=%.3f ms missing_load_avg=%.3f ms missing_slot_avg=%.3f ms missing_prune_avg=%.3f ms missing_addr_avg=%.3f ms missing_wait_avg=%.3f ms missing_wait_total=%.3f ms load_calls=%llu load_prepare_avg=%.3f ms load_pread_avg=%.3f ms load_modify_avg=%.3f ms load_install_avg=%.3f ms cache_all_resident=%llu cache_all_missing=%llu cache_mixed=%llu cache_resident_avg=%.2f cache_missing_avg=%.2f\n",
+            "ds4:   streaming expert timing %s selected_calls=%llu read_avg=%.3f ms bind_avg=%.3f ms read_total=%.3f ms bind_total=%.3f ms split_layers=%llu resident_experts_avg=%.2f missing_experts_avg=%.2f resident_submit_avg=%.3f ms missing_bind_avg=%.3f ms resident_submit_total=%.3f ms missing_bind_total=%.3f ms missing_load_avg=%.3f ms missing_slot_avg=%.3f ms missing_prune_avg=%.3f ms missing_addr_avg=%.3f ms missing_wait_avg=%.3f ms missing_wait_total=%.3f ms load_calls=%llu load_prepare_avg=%.3f ms load_pread_avg=%.3f ms load_modify_avg=%.3f ms load_install_avg=%.3f ms cache_all_resident=%llu cache_all_missing=%llu cache_mixed=%llu cache_resident_avg=%.2f cache_missing_avg=%.2f spec_pair=%llu spec_down=%llu\n",
             scope ? scope : "total",
             (unsigned long long)s.selected_calls,
             selected_read_avg,
@@ -2636,7 +3003,34 @@ static void ds4_gpu_stream_expert_timing_print(
             (unsigned long long)s.cache_all_missing_layers,
             (unsigned long long)s.cache_mixed_layers,
             cache_resident_experts_avg,
-            cache_missing_experts_avg);
+            cache_missing_experts_avg,
+            (unsigned long long)s.speculative_pair_layers,
+            (unsigned long long)s.speculative_down_layers);
+    if (selected_calls != 0.0) {
+        fprintf(stderr,
+                "ds4:   streaming expert selected detail %s read_wait_avg=%.3f ms read_copy_avg=%.3f ms read_restart_avg=%.3f ms bind_ids_avg=%.3f ms begin_load_avg=%.3f ms missing_load_avg=%.3f ms missing_slot_avg=%.3f ms prune_avg=%.3f ms addr_avg=%.3f ms exec_ids_avg=%.3f ms read_wait_total=%.3f ms read_copy_total=%.3f ms read_restart_total=%.3f ms bind_ids_total=%.3f ms begin_load_total=%.3f ms missing_load_total=%.3f ms missing_slot_total=%.3f ms prune_total=%.3f ms addr_total=%.3f ms exec_ids_total=%.3f ms\n",
+                scope ? scope : "total",
+                s.selected_read_wait_ms / selected_calls,
+                s.selected_read_copy_ms / selected_calls,
+                s.selected_read_restart_ms / selected_calls,
+                s.selected_bind_ids_ms / selected_calls,
+                s.selected_bind_begin_load_ms / selected_calls,
+                s.selected_bind_missing_load_ms / selected_calls,
+                s.selected_bind_missing_slot_ms / selected_calls,
+                s.selected_bind_prune_ms / selected_calls,
+                s.selected_bind_addr_ms / selected_calls,
+                s.selected_bind_exec_ids_ms / selected_calls,
+                s.selected_read_wait_ms,
+                s.selected_read_copy_ms,
+                s.selected_read_restart_ms,
+                s.selected_bind_ids_ms,
+                s.selected_bind_begin_load_ms,
+                s.selected_bind_missing_load_ms,
+                s.selected_bind_missing_slot_ms,
+                s.selected_bind_prune_ms,
+                s.selected_bind_addr_ms,
+                s.selected_bind_exec_ids_ms);
+    }
 }
 
 static void ds4_gpu_print_task_memory_report(void) {
@@ -2941,13 +3335,59 @@ void ds4_gpu_set_quality(bool quality) {
     g_quality_mode = quality ? 1 : 0;
 }
 
+static int ds4_gpu_stream_expert_cache_pageable_enabled(void) {
+    if (g_stream_expert_cache_pageable_allowed) return 1;
+    const char *v = getenv("DS4_METAL_STREAMING_EXPERT_PAGEABLE_CACHE");
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+static void ds4_gpu_stream_expert_cache_warn_pageable(
+        uint64_t failed_len,
+        int      err) {
+    if (g_stream_expert_cache_pageable_warned) return;
+    g_stream_expert_cache_pageable_warned = 1;
+    fprintf(stderr,
+            "ds4: warning: streaming expert cache mlock failed; "
+            "continuing with pageable RAM cache\n");
+    fprintf(stderr,
+            "ds4:   failed buffer: %.2f MiB (%s)\n",
+            ds4_gpu_mib(failed_len),
+            err != 0 ? strerror(err) : "mlock unavailable");
+    fprintf(stderr,
+            "ds4:   pageable cache can use more unified memory but may page "
+            "under memory pressure\n");
+}
+
 void ds4_gpu_set_ssd_streaming(bool enabled) {
     g_ssd_streaming_mode = enabled ? 1 : 0;
     ds4_gpu_stream_expert_cache_clear_all(1);
     if (g_ssd_streaming_mode) {
         fprintf(stderr,
-                "ds4: Metal SSD streaming mode enabled; full model residency and warmup are skipped\n");
+                "ds4: Metal SSD streaming mode enabled; dense model residency is enabled under cap, warmup is opt-in\n");
+        if (ds4_gpu_stream_expert_cache_pageable_enabled()) {
+            fprintf(stderr,
+                    "ds4: Metal streaming expert pageable RAM cache enabled; "
+                    "mlock cap is disabled\n");
+        }
     }
+}
+
+void ds4_gpu_set_streaming_expert_cache_pageable(bool enabled) {
+    const int next = enabled ? 1 : 0;
+    if (g_stream_expert_cache_pageable_allowed == next) return;
+    g_stream_expert_cache_pageable_allowed = next;
+    ds4_gpu_stream_expert_cache_clear_all(1);
+}
+
+void ds4_gpu_set_streaming_expert_split(bool enabled) {
+    g_stream_expert_split_auto_enabled = enabled ? 1 : 0;
+}
+
+void ds4_gpu_set_streaming_expert_cache_layer_floor(uint32_t experts) {
+    if (experts > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) {
+        experts = DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
+    }
+    g_stream_expert_cache_layer_floor_default = experts;
 }
 
 void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts) {
@@ -3577,6 +4017,26 @@ typedef struct {
     int16_t  r3;
 } ds4_gpu_mul_mv_ext_args;
 
+typedef struct {
+    uint32_t in_dim;
+    uint32_t out_dim;
+    uint32_t n_head;
+    uint32_t blocks;
+    uint64_t row_bytes;
+    uint64_t head_bytes;
+    uint32_t n_tok;
+} ds4_gpu_glm_q8_0_3d_args;
+
+typedef struct {
+    uint32_t n_ctx;
+    uint32_t cap;
+    uint32_t n_head;
+    uint32_t head_dim;
+    uint32_t n_rot;
+    uint32_t value_dim;
+    float    scale;
+} ds4_gpu_glm_attention_args;
+
 typedef ds4_gpu_q8_0_matvec_args ds4_gpu_f16_matvec_args;
 
 static ds4_gpu_q8_0_matvec_args ds4_gpu_make_q8_0_mv_args(uint64_t in_dim, uint64_t out_dim) {
@@ -3671,6 +4131,51 @@ static ds4_gpu_mv_dispatch ds4_gpu_make_q8_0_mv_dispatch(void) {
         .nr0 = 2,
         .smem = 32u * 2u * sizeof(float),
     };
+}
+
+static int ds4_gpu_q8_0_mv_auto_nr0(uint64_t in_dim, uint64_t out_dim) {
+    (void)in_dim;
+    (void)out_dim;
+    return 2;
+}
+
+static ds4_gpu_mv_dispatch ds4_gpu_make_q8_0_mv_dispatch_for_dims(
+        uint64_t in_dim,
+        uint64_t out_dim) {
+    ds4_gpu_mv_dispatch dispatch = ds4_gpu_make_q8_0_mv_dispatch();
+
+    int nr0 = ds4_gpu_q8_0_mv_auto_nr0(in_dim, out_dim);
+    const char *env = getenv("DS4_METAL_Q8_MV_NR0");
+    if (env && env[0]) {
+        char *end = NULL;
+        long v = strtol(env, &end, 10);
+        if (end != env && *end == '\0') {
+            if (v == 2 || v == 4 || v == 8) nr0 = (int)v;
+        }
+    }
+
+    if (nr0 == 8) {
+        dispatch.function_name = "kernel_mul_mv_q8_0_f32_nr8";
+        dispatch.nr0 = 8;
+    } else if (nr0 == 4) {
+        dispatch.function_name = "kernel_mul_mv_q8_0_f32_nr4";
+        dispatch.nr0 = 4;
+    } else {
+        dispatch.function_name = "kernel_mul_mv_q8_0_f32";
+        dispatch.nr0 = 2;
+    }
+    dispatch.smem = 32u * (NSUInteger)dispatch.nr0 * sizeof(float);
+
+    const char *nsg_env = getenv("DS4_METAL_Q8_MV_NSG");
+    if (nsg_env && nsg_env[0]) {
+        char *end = NULL;
+        long v = strtol(nsg_env, &end, 10);
+        if (end != nsg_env && *end == '\0' &&
+            (v == 1 || v == 2 || v == 4 || v == 8)) {
+            dispatch.nsg = (int16_t)v;
+        }
+    }
+    return dispatch;
 }
 
 static ds4_gpu_mv_dispatch ds4_gpu_make_plain_mv_dispatch(
@@ -3811,6 +4316,14 @@ typedef struct {
     uint64_t kv_row_stride;
     float    eps;
 } ds4_gpu_qkv_rms_norm_args;
+
+typedef struct {
+    int32_t kv_lora_rank;
+    int32_t kv_lora_rank4;
+    int32_t n_rot;
+    int32_t kv_dim;
+    float   eps;
+} ds4_gpu_glm_kv_norm_tail_args;
 
 static ds4_gpu_rms_norm_args ds4_gpu_make_rms_norm_args(uint32_t n, uint32_t rows, float eps) {
     const uint64_t row_bytes = (uint64_t)n * sizeof(float);
@@ -5274,6 +5787,47 @@ int ds4_gpu_init(void) {
         }
 
         error = nil;
+        fn = [library newFunctionWithName:@"kernel_mul_mv_addr_q2_K_pair_swiglu_f32"
+                           constantValues:moe_mv_id_constants
+                                    error:&error];
+        if (!fn) {
+            fprintf(stderr, "ds4: Metal kernel_mul_mv_addr_q2_K_pair_swiglu_f32 function not found: %s\n",
+                    [[error localizedDescription] UTF8String]);
+            g_queue = nil;
+            g_device = nil;
+            return 0;
+        }
+        g_moe_mul_mv_addr_q2_k_pair_swiglu_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if (!g_moe_mul_mv_addr_q2_k_pair_swiglu_pipeline) {
+            fprintf(stderr, "ds4: Metal kernel_mul_mv_addr_q2_K_pair_swiglu_f32 pipeline failed: %s\n",
+                    [[error localizedDescription] UTF8String]);
+            g_queue = nil;
+            g_device = nil;
+            return 0;
+        }
+
+        error = nil;
+        fn = [library newFunctionWithName:@"kernel_mul_mv_addr_q2_K_pair_swiglu_masked_f32"
+                           constantValues:moe_mv_id_constants
+                                    error:&error];
+        if (!fn) {
+            fprintf(stderr, "ds4: Metal kernel_mul_mv_addr_q2_K_pair_swiglu_masked_f32 function not found: %s\n",
+                    [[error localizedDescription] UTF8String]);
+            g_queue = nil;
+            g_device = nil;
+            return 0;
+        }
+        g_moe_mul_mv_addr_q2_k_pair_swiglu_masked_pipeline =
+            [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if (!g_moe_mul_mv_addr_q2_k_pair_swiglu_masked_pipeline) {
+            fprintf(stderr, "ds4: Metal kernel_mul_mv_addr_q2_K_pair_swiglu_masked_f32 pipeline failed: %s\n",
+                    [[error localizedDescription] UTF8String]);
+            g_queue = nil;
+            g_device = nil;
+            return 0;
+        }
+
+        error = nil;
         fn = [library newFunctionWithName:@"kernel_mul_mv_addr_q2_K_sum6_f32"
                            constantValues:moe_mv_id_constants
                                     error:&error];
@@ -6441,6 +6995,10 @@ int ds4_gpu_begin_commands(void) {
     return g_batch_cb != nil;
 }
 
+int ds4_gpu_commands_active(void) {
+    return g_batch_cb != nil;
+}
+
 int ds4_gpu_flush_commands(void) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!g_batch_cb) return 0;
@@ -6777,6 +7335,8 @@ void ds4_gpu_cleanup(void) {
         g_moe_mul_mv_slots6_q4_k_pair_swiglu_pipeline = nil;
         g_moe_mul_mv_slots6_q4_k_sum6_pipeline = nil;
         g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_pipeline = nil;
+        g_moe_mul_mv_addr_q2_k_pair_swiglu_pipeline = nil;
+        g_moe_mul_mv_addr_q2_k_pair_swiglu_masked_pipeline = nil;
         g_moe_mul_mv_addr_q2_k_sum6_pipeline = nil;
         g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_masked_pipeline = nil;
         g_moe_mul_mv_addr_q2_k_sum6_masked_pipeline = nil;
@@ -6840,6 +7400,10 @@ void ds4_gpu_cleanup(void) {
         g_moe_q4_gate_slots_buffer = nil;
         g_moe_q4_up_slots_buffer = nil;
         g_moe_q4_down_slots_buffer = nil;
+        g_moe_compact_gate_slots_buffer = nil;
+        g_moe_compact_up_slots_buffer = nil;
+        g_moe_compact_down_slots_buffer = nil;
+        g_moe_compact_selected_buffer = nil;
         g_attn_out_group_ids_buffer = nil;
         g_model_fd = -1;
         g_model_map_ptr = NULL;
@@ -6875,6 +7439,10 @@ void ds4_gpu_cleanup(void) {
         g_moe_q4_gate_slots_bytes = 0;
         g_moe_q4_up_slots_bytes = 0;
         g_moe_q4_down_slots_bytes = 0;
+        g_moe_compact_gate_slots_bytes = 0;
+        g_moe_compact_up_slots_bytes = 0;
+        g_moe_compact_down_slots_bytes = 0;
+        g_moe_compact_selected_bytes = 0;
         g_attn_out_group_ids_bytes = 0;
         g_model_wrap_count = 0;
         g_model_wrap_bytes = 0;
@@ -7339,8 +7907,10 @@ static int ds4_gpu_model_views_cover_spans(
 }
 
 int ds4_gpu_set_model_fd_for_map(int fd, const void *model_map) {
-    (void)fd;
-    (void)model_map;
+    if (model_map && g_model_map_ptr && model_map != g_model_map_ptr) {
+        return 0;
+    }
+    g_model_fd = fd;
     return 1;
 }
 
@@ -7518,6 +8088,33 @@ uint32_t ds4_gpu_stream_expert_cache_current_count(void) {
     return g_stream_expert_cache_entry_count;
 }
 
+int ds4_gpu_stream_expert_cache_get_stats(
+        ds4_gpu_stream_expert_cache_stats *stats) {
+    if (!stats) return 0;
+    memset(stats, 0, sizeof(*stats));
+    const uint32_t budget = ds4_gpu_stream_expert_cache_configured_count();
+    stats->configured_count = budget;
+    stats->current_count = g_stream_expert_cache_entry_count;
+    stats->expert_bytes = g_stream_expert_cache_expert_bytes;
+    if (budget != 0 && g_stream_expert_cache_expert_bytes != 0) {
+        stats->target_bytes =
+            budget > UINT64_MAX / g_stream_expert_cache_expert_bytes ?
+                UINT64_MAX :
+                (uint64_t)budget * g_stream_expert_cache_expert_bytes;
+    }
+    stats->live_bytes = g_stream_expert_cache_bytes;
+    stats->hits = g_stream_expert_cache_hits;
+    stats->misses = g_stream_expert_cache_misses;
+    stats->wraps = g_stream_expert_cache_wraps;
+    stats->evictions = g_stream_expert_cache_evictions;
+    stats->pread_bytes = g_stream_expert_cache_pread_bytes;
+    stats->pread_ms = g_stream_expert_cache_pread_ms;
+    stats->buffer_allocs = g_stream_expert_cache_buffer_allocs;
+    stats->buffer_reuses = g_stream_expert_cache_buffer_reuses;
+    stats->decode_tokens = g_stream_expert_cache_decode_tokens;
+    return 1;
+}
+
 uint32_t ds4_gpu_stream_expert_cache_budget_for_expert_size(
         uint64_t gate_expert_bytes,
         uint64_t down_expert_bytes) {
@@ -7562,6 +8159,7 @@ static uint32_t ds4_gpu_stream_expert_cache_requested_budget(void) {
 
 static uint32_t ds4_gpu_stream_expert_cache_configured_budget(void) {
     uint32_t budget = ds4_gpu_stream_expert_cache_requested_budget();
+    if (ds4_gpu_stream_expert_cache_pageable_enabled()) return budget;
     if (budget != 0 &&
         g_stream_expert_cache_mlock_budget_cap != 0 &&
         budget > g_stream_expert_cache_mlock_budget_cap) {
@@ -7591,6 +8189,104 @@ static uint32_t ds4_gpu_stream_expert_cache_effective_cap(
     return cap;
 }
 
+static uint32_t ds4_gpu_stream_expert_cache_parse_layer_floor(
+        uint32_t n_protect,
+        int     *manual) {
+    const char *env = getenv("DS4_METAL_STREAMING_EXPERT_LAYER_FLOOR");
+    if (manual) *manual = env && env[0];
+    if (!env || !env[0]) {
+        uint32_t v = g_stream_expert_cache_layer_floor_default;
+        if (v == 0) return 0;
+        if (n_protect != 0 && v < n_protect) v = n_protect;
+        if (v > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) {
+            v = DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
+        }
+        return v;
+    }
+
+    char *end = NULL;
+    errno = 0;
+    unsigned long v = strtoul(env, &end, 10);
+    if (end == env || *end != '\0' || errno != 0) {
+        static int warned;
+        if (!warned) {
+            fprintf(stderr,
+                    "ds4: warning: invalid DS4_METAL_STREAMING_EXPERT_LAYER_FLOOR=%s\n",
+                    env);
+            warned = 1;
+        }
+        return 0;
+    }
+    if (v == 0) return 0;
+    if (n_protect != 0 && v < n_protect) v = n_protect;
+    if (v > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) {
+        v = DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
+    }
+    return (uint32_t)v;
+}
+
+static uint32_t ds4_gpu_stream_expert_cache_biased_layer_floor(
+        uint32_t layer,
+        uint32_t base_floor) {
+    if (base_floor == 0 ||
+        getenv("DS4_METAL_ENABLE_STREAMING_EXPERT_LAYER_BIASED_FLOOR") == NULL ||
+        getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_LAYER_BIASED_FLOOR") != NULL) {
+        return base_floor;
+    }
+
+    uint32_t floor = base_floor > 8u ? base_floor - 8u : base_floor;
+    const uint32_t warm_floor =
+        base_floor > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT / 2u ?
+            DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT :
+            base_floor * 2u;
+    uint32_t mid_floor =
+        base_floor > UINT32_MAX - base_floor / 2u ?
+            UINT32_MAX :
+            base_floor + base_floor / 2u;
+    if (mid_floor > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) {
+        mid_floor = DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
+    }
+
+    if (layer >= 3u && layer <= 9u) {
+        floor = warm_floor;
+    } else if ((layer >= 10u && layer <= 11u) ||
+               (layer >= 23u && layer <= 24u) ||
+               (layer >= 64u && layer <= 66u) ||
+               (layer >= 75u && layer <= 76u)) {
+        floor = mid_floor;
+    }
+    if (floor > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) {
+        floor = DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
+    }
+    return floor;
+}
+
+static void ds4_gpu_stream_expert_cache_layer_floors(
+        uint32_t n_protect,
+        uint32_t floors[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER],
+        int     *any_floor) {
+    if (!floors) return;
+    int manual = 0;
+    const uint32_t base =
+        ds4_gpu_stream_expert_cache_parse_layer_floor(n_protect, &manual);
+    const int biased = base != 0 && !manual;
+    int any = 0;
+    for (uint32_t layer = 0;
+         layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER;
+         layer++) {
+        uint32_t v = biased ?
+            ds4_gpu_stream_expert_cache_biased_layer_floor(layer, base) :
+            base;
+        if (n_protect != 0 && v < n_protect) v = n_protect;
+        if (v > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) {
+            v = DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
+        }
+        floors[layer] = v;
+        if (v != 0) any = 1;
+    }
+    if (any_floor) *any_floor = any;
+}
+
 static int ds4_gpu_stream_expert_timing_summary_enabled(void) {
     static int checked = 0;
     static int enabled = 0;
@@ -7605,7 +8301,15 @@ static int ds4_gpu_stream_expert_timing_summary_enabled(void) {
 }
 
 static uint32_t ds4_gpu_stream_expert_popcount6(uint32_t mask) {
-    return (uint32_t)__builtin_popcount(mask & 0x3fu);
+    const uint32_t selected_mask =
+        DS4_METAL_MAX_EXPERT_USED >= 32 ?
+        UINT32_MAX : ((1u << DS4_METAL_MAX_EXPERT_USED) - 1u);
+    return (uint32_t)__builtin_popcount(mask & selected_mask);
+}
+
+static uint32_t ds4_gpu_selected_expert_mask(uint32_t n_expert) {
+    if (n_expert >= 32) return UINT32_MAX;
+    return n_expert == 0 ? 0 : ((1u << n_expert) - 1u);
 }
 
 static void ds4_gpu_stream_expert_timing_note_selected(
@@ -7615,6 +8319,32 @@ static void ds4_gpu_stream_expert_timing_note_selected(
     g_stream_expert_timing_selected_calls++;
     g_stream_expert_timing_selected_read_ms += read_ms;
     g_stream_expert_timing_selected_bind_ms += bind_ms;
+}
+
+static void ds4_gpu_stream_expert_timing_note_selected_detail(
+        double read_wait_ms,
+        double read_copy_ms,
+        double read_restart_ms,
+        double bind_ids_ms,
+        double bind_begin_load_ms,
+        double bind_missing_load_ms,
+        double bind_missing_slot_ms,
+        double bind_prune_ms,
+        double bind_addr_ms,
+        double bind_exec_ids_ms) {
+    if (!ds4_gpu_stream_expert_timing_summary_enabled()) return;
+    g_stream_expert_timing_selected_read_wait_ms += read_wait_ms;
+    g_stream_expert_timing_selected_read_copy_ms += read_copy_ms;
+    g_stream_expert_timing_selected_read_restart_ms += read_restart_ms;
+    g_stream_expert_timing_selected_bind_ids_ms += bind_ids_ms;
+    g_stream_expert_timing_selected_bind_begin_load_ms += bind_begin_load_ms;
+    g_stream_expert_timing_selected_bind_missing_load_ms +=
+        bind_missing_load_ms;
+    g_stream_expert_timing_selected_bind_missing_slot_ms +=
+        bind_missing_slot_ms;
+    g_stream_expert_timing_selected_bind_prune_ms += bind_prune_ms;
+    g_stream_expert_timing_selected_bind_addr_ms += bind_addr_ms;
+    g_stream_expert_timing_selected_bind_exec_ids_ms += bind_exec_ids_ms;
 }
 
 static void ds4_gpu_stream_expert_timing_note_split(
@@ -7725,23 +8455,23 @@ typedef struct {
     uint32_t n_total_expert;
     uint32_t n_selected;
     uint32_t missing_mask;
-    uint32_t load_slots[6];
-    uint32_t source_slots[6];
+    uint32_t load_slots[DS4_METAL_MAX_EXPERT_USED];
+    uint32_t source_slots[DS4_METAL_MAX_EXPERT_USED];
     uint32_t n_loads;
     uint32_t n_tasks;
     uint64_t gate_expert_bytes;
     uint64_t down_expert_bytes;
-    int32_t selected_ids[6];
-    uint64_t gate_abs_offsets[6];
-    uint64_t up_abs_offsets[6];
-    uint64_t down_abs_offsets[6];
-    __strong id<MTLBuffer> gate_bufs[6];
-    __strong id<MTLBuffer> up_bufs[6];
-    __strong id<MTLBuffer> down_bufs[6];
-    NSUInteger gate_inners[6];
-    NSUInteger up_inners[6];
-    NSUInteger down_inners[6];
-    ds4_gpu_stream_expert_pread_task tasks[18];
+    int32_t selected_ids[DS4_METAL_MAX_EXPERT_USED];
+    uint64_t gate_abs_offsets[DS4_METAL_MAX_EXPERT_USED];
+    uint64_t up_abs_offsets[DS4_METAL_MAX_EXPERT_USED];
+    uint64_t down_abs_offsets[DS4_METAL_MAX_EXPERT_USED];
+    __strong id<MTLBuffer> gate_bufs[DS4_METAL_MAX_EXPERT_USED];
+    __strong id<MTLBuffer> up_bufs[DS4_METAL_MAX_EXPERT_USED];
+    __strong id<MTLBuffer> down_bufs[DS4_METAL_MAX_EXPERT_USED];
+    NSUInteger gate_inners[DS4_METAL_MAX_EXPERT_USED];
+    NSUInteger up_inners[DS4_METAL_MAX_EXPERT_USED];
+    NSUInteger down_inners[DS4_METAL_MAX_EXPERT_USED];
+    ds4_gpu_stream_expert_pread_task tasks[DS4_METAL_MAX_EXPERT_USED * 3u];
     double start_ms;
 } ds4_gpu_stream_expert_pending_load;
 
@@ -8204,6 +8934,7 @@ static uint32_t ds4_gpu_stream_expert_slab_locked_slot_count(void) {
 }
 
 static void ds4_gpu_stream_expert_cache_cap_budget_to_locked(void) {
+    if (ds4_gpu_stream_expert_cache_pageable_enabled()) return;
     uint32_t cap = g_stream_expert_cache_entry_count;
     const uint32_t locked_slots = ds4_gpu_stream_expert_slab_locked_slot_count();
     if (locked_slots != 0 && locked_slots < cap) cap = locked_slots;
@@ -8267,8 +8998,12 @@ static id<MTLBuffer> ds4_gpu_stream_expert_alloc_buffer(
                 g_stream_expert_cache_mlock_fail_bytes += (uint64_t)n;
             }
             const int err = ptr && n != 0 ? errno : 0;
-            ds4_gpu_stream_expert_cache_cap_budget_to_locked();
-            ds4_gpu_stream_expert_cache_warn_mlock_failure((uint64_t)n, err);
+            if (ds4_gpu_stream_expert_cache_pageable_enabled()) {
+                ds4_gpu_stream_expert_cache_warn_pageable((uint64_t)n, err);
+            } else {
+                ds4_gpu_stream_expert_cache_cap_budget_to_locked();
+                ds4_gpu_stream_expert_cache_warn_mlock_failure((uint64_t)n, err);
+            }
             if (getenv("DS4_METAL_STREAMING_EXPERT_BUFFER_MLOCK_PROFILE") != NULL) {
                 fprintf(stderr,
                         "ds4: Metal streaming expert buffer mlock failed len=%.2f MiB: %s\n",
@@ -8424,6 +9159,12 @@ static int ds4_gpu_stream_expert_slab_lock_slot(uint32_t slot) {
     } else {
         g_stream_expert_cache_mlock_fail_bytes +=
             g_stream_expert_cache_slab_slot_bytes;
+    }
+    if (ds4_gpu_stream_expert_cache_pageable_enabled()) {
+        ds4_gpu_stream_expert_cache_warn_pageable(
+                g_stream_expert_cache_slab_slot_bytes,
+                errno);
+        return 1;
     }
     ds4_gpu_stream_expert_cache_cap_budget_to_locked();
     ds4_gpu_stream_expert_cache_warn_mlock_failure(
@@ -8672,7 +9413,10 @@ static void ds4_gpu_stream_expert_evict_dontneed_range(
 }
 
 static int ds4_gpu_stream_expert_split_requested(void) {
-    return g_ssd_streaming_mode;
+    return g_ssd_streaming_mode &&
+           (g_stream_expert_split_auto_enabled ||
+            getenv("DS4_METAL_ENABLE_STREAMING_EXPERT_SPLIT") != NULL) &&
+           getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_SPLIT") == NULL;
 }
 
 static uint32_t ds4_gpu_stream_expert_split_min_decode_tokens(void) {
@@ -8714,6 +9458,9 @@ void ds4_gpu_stream_expert_cache_reset_route_hotness(void) {
     memset(g_stream_expert_cache_route_hotness,
            0,
            sizeof(g_stream_expert_cache_route_hotness));
+    memset(g_stream_expert_cache_route_last_selected,
+           0,
+           sizeof(g_stream_expert_cache_route_last_selected));
     g_stream_expert_cache_hotness_decay_token =
         g_stream_expert_cache_decode_tokens;
 }
@@ -8751,6 +9498,155 @@ static void ds4_gpu_stream_expert_cache_note_route_hotness(
     }
 }
 
+static void ds4_gpu_stream_expert_cache_note_hotlist_priority(
+        uint32_t layer,
+        uint32_t expert,
+        uint32_t priority) {
+    if (layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
+        expert >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT ||
+        priority == 0) {
+        return;
+    }
+    uint32_t *dst = &g_stream_expert_cache_hotlist_priority[layer][expert];
+    if (*dst < priority) *dst = priority;
+}
+
+static int ds4_gpu_stream_expert_hotlist_eviction_bias_enabled(void) {
+    static int checked = 0;
+    static int enabled = 0;
+    if (!checked) {
+        enabled =
+            (getenv("DS4_METAL_ENABLE_STREAMING_EXPERT_HOTLIST_EVICTION_BIAS") != NULL ||
+             getenv("DS4_GLM_DSA_ENABLE_STREAMING_EXPERT_HOTLIST_EVICTION_BIAS") != NULL) &&
+            getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_HOTLIST_EVICTION_BIAS") == NULL &&
+            getenv("DS4_GLM_DSA_DISABLE_STREAMING_EXPERT_HOTLIST_EVICTION_BIAS") == NULL;
+        checked = 1;
+    }
+    return g_ssd_streaming_mode && enabled;
+}
+
+static uint32_t ds4_gpu_stream_expert_hotlist_eviction_bias_scale(void) {
+    static int checked = 0;
+    static uint32_t scale = 1024u;
+    if (checked) return scale;
+    checked = 1;
+
+    const char *env = getenv("DS4_METAL_STREAMING_EXPERT_HOTLIST_EVICTION_BIAS_SCALE");
+    if (!env || !env[0]) {
+        env = getenv("DS4_GLM_DSA_STREAMING_EXPERT_HOTLIST_EVICTION_BIAS_SCALE");
+    }
+    if (env && env[0]) {
+        char *end = NULL;
+        errno = 0;
+        unsigned long v = strtoul(env, &end, 10);
+        if (end != env && *end == '\0' && errno == 0) {
+            if (v == 0) {
+                scale = 1;
+            } else {
+                scale = v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
+            }
+            return scale;
+        }
+        static int warned;
+        if (!warned) {
+            fprintf(stderr,
+                    "ds4: warning: invalid streaming expert hotlist eviction bias scale=%s\n",
+                    env);
+            warned = 1;
+        }
+    }
+    return scale;
+}
+
+static uint64_t ds4_gpu_stream_expert_cache_eviction_score(
+        uint32_t layer,
+        uint32_t expert) {
+    if (layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
+        expert >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) {
+        return UINT64_MAX;
+    }
+    uint64_t score = g_stream_expert_cache_route_hotness[layer][expert];
+    if (ds4_gpu_stream_expert_hotlist_eviction_bias_enabled()) {
+        const uint32_t priority =
+            g_stream_expert_cache_hotlist_priority[layer][expert];
+        if (priority != 0) {
+            score += (uint64_t)priority *
+                     ds4_gpu_stream_expert_hotlist_eviction_bias_scale();
+        }
+    }
+    return score;
+}
+
+static uint32_t ds4_gpu_stream_expert_decode_hotness_amount(void) {
+    if (g_stream_expert_cache_decode_tokens == 0) return 1;
+
+    const char *env = getenv("DS4_METAL_STREAMING_EXPERT_DECODE_HOTNESS_BOOST");
+    if (env && env[0]) {
+        char *end = NULL;
+        errno = 0;
+        unsigned long v = strtoul(env, &end, 10);
+        if (end != env && *end == '\0' && errno == 0) {
+            if (v == 0) return 1;
+            return v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
+        }
+        static int warned;
+        if (!warned) {
+            fprintf(stderr,
+                    "ds4: warning: invalid DS4_METAL_STREAMING_EXPERT_DECODE_HOTNESS_BOOST=%s\n",
+                    env);
+            warned = 1;
+        }
+    }
+    return 1u;
+}
+
+static uint32_t ds4_gpu_stream_expert_recent_protect_tokens(void) {
+    if (!g_ssd_streaming_mode ||
+        getenv("DS4_METAL_ENABLE_STREAMING_EXPERT_RECENT_PROTECT") == NULL ||
+        getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_RECENT_PROTECT") != NULL) {
+        return 0;
+    }
+
+    uint32_t tokens = 2;
+    const char *env = getenv("DS4_METAL_STREAMING_EXPERT_RECENT_PROTECT_TOKENS");
+    if (env && env[0]) {
+        char *end = NULL;
+        errno = 0;
+        unsigned long v = strtoul(env, &end, 10);
+        if (end != env && *end == '\0' && errno == 0) {
+            tokens = v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
+        } else {
+            static int warned;
+            if (!warned) {
+                fprintf(stderr,
+                        "ds4: warning: invalid DS4_METAL_STREAMING_EXPERT_RECENT_PROTECT_TOKENS=%s\n",
+                        env);
+                warned = 1;
+            }
+        }
+    }
+    return tokens;
+}
+
+static int ds4_gpu_stream_expert_cache_recently_selected(
+        uint32_t layer,
+        uint32_t expert) {
+    const uint32_t tokens =
+        ds4_gpu_stream_expert_recent_protect_tokens();
+    if (tokens == 0 ||
+        g_stream_expert_cache_decode_tokens == 0 ||
+        layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
+        expert >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) {
+        return 0;
+    }
+    const uint64_t last =
+        g_stream_expert_cache_route_last_selected[layer][expert];
+    if (last == 0 || last > g_stream_expert_cache_decode_tokens) {
+        return 0;
+    }
+    return g_stream_expert_cache_decode_tokens - last <= (uint64_t)tokens;
+}
+
 static void ds4_gpu_stream_expert_cache_note_selected_hotness(
         uint32_t       layer,
         const int32_t *selected_ids,
@@ -8770,7 +9666,11 @@ static void ds4_gpu_stream_expert_cache_note_selected_hotness(
         ds4_gpu_stream_expert_cache_note_route_hotness(
                 layer,
                 (uint32_t)selected_ids[i],
-                1);
+                ds4_gpu_stream_expert_decode_hotness_amount());
+        if (g_stream_expert_cache_decode_tokens != 0) {
+            g_stream_expert_cache_route_last_selected[layer][(uint32_t)selected_ids[i]] =
+                g_stream_expert_cache_decode_tokens;
+        }
     }
 }
 
@@ -8793,12 +9693,27 @@ static void ds4_gpu_stream_expert_cache_note_frequency_hotness(
 }
 
 static void ds4_gpu_stream_expert_cache_note_token(uint32_t layer_index) {
-    if (!g_ssd_streaming_mode || layer_index != 0 ||
+    if (!g_ssd_streaming_mode ||
+        !ds4_gpu_stream_expert_split_requested() ||
         g_stream_expert_cache_decode_tokens == UINT64_MAX) {
         return;
     }
-    g_stream_expert_cache_decode_tokens++;
-    ds4_gpu_stream_expert_cache_maybe_decay_route_hotness();
+    if (!g_stream_expert_cache_decode_layer_seen ||
+        layer_index <= g_stream_expert_cache_last_token_layer) {
+        g_stream_expert_cache_decode_tokens++;
+        ds4_gpu_stream_expert_cache_maybe_decay_route_hotness();
+    }
+    g_stream_expert_cache_last_token_layer = layer_index;
+    g_stream_expert_cache_decode_layer_seen = 1;
+}
+
+static int ds4_gpu_stream_expert_cache_decode_window_evict_enabled(
+        uint32_t protect_layer) {
+    return g_ssd_streaming_mode &&
+           g_stream_expert_cache_decode_tokens != 0 &&
+           protect_layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER &&
+           getenv("DS4_METAL_ENABLE_STREAMING_EXPERT_DECODE_WINDOW_EVICT") != NULL &&
+           getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_DECODE_WINDOW_EVICT") == NULL;
 }
 
 static int ds4_gpu_stream_compact_addr_requested(void) {
@@ -8829,6 +9744,19 @@ static int ds4_gpu_stream_expert_addr_table_kernel_requested(void) {
            getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_ADDR_TABLE") == NULL;
 }
 
+static int ds4_gpu_selected_speculative_addr_requested(void) {
+    return g_ssd_streaming_mode &&
+           getenv("DS4_METAL_ENABLE_SELECTED_SPECULATIVE_ADDR") != NULL &&
+           getenv("DS4_METAL_DISABLE_SELECTED_SPECULATIVE_ADDR") == NULL &&
+           getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_ADDR_TABLE") == NULL;
+}
+
+static int ds4_gpu_stream_expert_resident_partial_down_requested(void) {
+    return ds4_gpu_selected_speculative_addr_requested() &&
+           getenv("DS4_METAL_ENABLE_STREAMING_EXPERT_RESIDENT_PARTIAL_DOWN") != NULL &&
+           getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_RESIDENT_PARTIAL_DOWN") == NULL;
+}
+
 static int ds4_gpu_stream_expert_masked_addr_requested(void) {
     return g_ssd_streaming_mode &&
            (getenv("DS4_METAL_ENABLE_STREAMING_EXPERT_MASKED_ADDR") != NULL ||
@@ -8840,6 +9768,20 @@ static int ds4_gpu_stream_expert_hit_validator_requested(void) {
     return g_ssd_streaming_mode &&
            getenv("DS4_METAL_ENABLE_STREAMING_EXPERT_HIT_VALIDATOR") != NULL &&
            getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_HIT_VALIDATOR") == NULL;
+}
+
+static int ds4_gpu_stream_expert_validator_gpu_addr_requested(void) {
+    return g_ssd_streaming_mode &&
+           getenv("DS4_METAL_ENABLE_STREAMING_EXPERT_VALIDATOR_GPU_ADDR") != NULL &&
+           getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_VALIDATOR_GPU_ADDR") == NULL &&
+           getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_ADDR_TABLE") == NULL;
+}
+
+static int ds4_gpu_stream_expert_validator_speculative_addr_requested(void) {
+    return g_ssd_streaming_mode &&
+           getenv("DS4_METAL_ENABLE_STREAMING_EXPERT_VALIDATOR_SPECULATIVE_ADDR") != NULL &&
+           getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_VALIDATOR_SPECULATIVE_ADDR") == NULL &&
+           getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_ADDR_TABLE") == NULL;
 }
 
 static uint32_t ds4_gpu_stream_prefill_batch_selected_addr_auto_max(
@@ -8884,8 +9826,10 @@ static int ds4_gpu_stream_prefill_batch_selected_addr_enabled(
     if (!g_ssd_streaming_mode ||
         n_tokens <= 1 ||
         n_total_expert == 0 ||
-        n_expert != 6 ||
-        gate_type != DS4_METAL_TENSOR_IQ2_XXS ||
+        n_expert == 0 ||
+        n_expert > DS4_METAL_MAX_EXPERT_USED ||
+        (gate_type != DS4_METAL_TENSOR_IQ2_XXS &&
+         gate_type != DS4_METAL_TENSOR_Q2_K) ||
         down_type != DS4_METAL_TENSOR_Q2_K ||
         g_quality_mode ||
         getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_BATCH_SELECTED_ADDR") != NULL ||
@@ -8926,8 +9870,10 @@ static uint64_t ds4_gpu_buffer_address(id<MTLBuffer> buffer, NSUInteger inner) {
 static int ds4_gpu_stream_compact_addr_ensure_buffers(uint32_t layer) {
     if (!g_device || layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER) return 0;
 
-    const NSUInteger addr_bytes = 6u * sizeof(uint64_t);
-    const NSUInteger ids_bytes = 6u * sizeof(int32_t);
+    const NSUInteger addr_bytes =
+        (NSUInteger)DS4_METAL_MAX_EXPERT_USED * sizeof(uint64_t);
+    const NSUInteger ids_bytes =
+        (NSUInteger)DS4_METAL_MAX_EXPERT_USED * sizeof(int32_t);
     for (uint32_t i = 0; i < 4; i++) {
         id<MTLBuffer> current = nil;
         NSUInteger bytes = addr_bytes;
@@ -8981,7 +9927,7 @@ static int ds4_gpu_stream_compact_addr_ensure_buffers(uint32_t layer) {
 
 static int ds4_gpu_stream_compact_addr_prepare(
         uint32_t layer,
-        ds4_gpu_stream_expert_cache_entry * const entries[6],
+        ds4_gpu_stream_expert_cache_entry * const *entries,
         uint32_t n_entries,
         id<MTLBuffer> *gate_addrs,
         id<MTLBuffer> *up_addrs,
@@ -8989,15 +9935,15 @@ static int ds4_gpu_stream_compact_addr_prepare(
         id<MTLBuffer> *selected_ids) {
     if (layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
         !entries || !gate_addrs || !up_addrs || !down_addrs || !selected_ids ||
-        n_entries == 0 || n_entries > 6) {
+        n_entries == 0 || n_entries > DS4_METAL_MAX_EXPERT_USED) {
         return 0;
     }
     if (!ds4_gpu_stream_compact_addr_ensure_buffers(layer)) return 0;
 
-    uint64_t gate_values[6] = {0, 0, 0, 0, 0, 0};
-    uint64_t up_values[6] = {0, 0, 0, 0, 0, 0};
-    uint64_t down_values[6] = {0, 0, 0, 0, 0, 0};
-    int32_t slot_ids[6] = {0, 1, 2, 3, 4, 5};
+    uint64_t gate_values[DS4_METAL_MAX_EXPERT_USED] = {0};
+    uint64_t up_values[DS4_METAL_MAX_EXPERT_USED] = {0};
+    uint64_t down_values[DS4_METAL_MAX_EXPERT_USED] = {0};
+    int32_t slot_ids[DS4_METAL_MAX_EXPERT_USED] = {0};
 
     for (uint32_t i = 0; i < n_entries; i++) {
         ds4_gpu_stream_expert_cache_entry *e = entries[i];
@@ -9011,10 +9957,13 @@ static int ds4_gpu_stream_compact_addr_prepare(
             fprintf(stderr, "ds4: Metal streaming compact address path requires GPU addresses\n");
             return 0;
         }
+        slot_ids[i] = (int32_t)i;
     }
 
-    const NSUInteger addr_bytes = 6u * sizeof(uint64_t);
-    const NSUInteger ids_bytes = 6u * sizeof(int32_t);
+    const NSUInteger addr_bytes =
+        (NSUInteger)DS4_METAL_MAX_EXPERT_USED * sizeof(uint64_t);
+    const NSUInteger ids_bytes =
+        (NSUInteger)DS4_METAL_MAX_EXPERT_USED * sizeof(int32_t);
     id<MTLBuffer> gb = g_stream_compact_gate_addr_buffers[layer];
     id<MTLBuffer> ub = g_stream_compact_up_addr_buffers[layer];
     id<MTLBuffer> db = g_stream_compact_down_addr_buffers[layer];
@@ -9047,11 +9996,12 @@ static int ds4_gpu_stream_selected_ids_prepare(
         !selected_off ||
         layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
         n_selected == 0 ||
-        n_selected > 6) {
+        n_selected > DS4_METAL_MAX_EXPERT_USED) {
         return 0;
     }
 
-    const NSUInteger bytes = 6u * sizeof(int32_t);
+    const NSUInteger bytes =
+        (NSUInteger)DS4_METAL_MAX_EXPERT_USED * sizeof(int32_t);
     id<MTLBuffer> b = g_stream_selected_id_buffers[layer];
     if (!b) {
         b = [g_device newBufferWithLength:bytes
@@ -9064,7 +10014,7 @@ static int ds4_gpu_stream_selected_ids_prepare(
         g_stream_selected_id_buffers[layer] = b;
     }
 
-    int32_t ids[6] = {0, 0, 0, 0, 0, 0};
+    int32_t ids[DS4_METAL_MAX_EXPERT_USED] = {0};
     memcpy(ids, selected_ids, (size_t)n_selected * sizeof(ids[0]));
     memcpy([b contents], ids, bytes);
     [b didModifyRange:NSMakeRange(0, bytes)];
@@ -9384,12 +10334,12 @@ static int ds4_gpu_encode_stream_expert_cache_validate(
         id<MTLBuffer> up_addrs,
         id<MTLBuffer> down_addrs,
         id<MTLBuffer> status) {
-    if (!cb || !args || !selected || !gate_addrs || !up_addrs || !down_addrs ||
-        !status || !g_moe_stream_expert_cache_validate_pipeline ||
-        args->n_total_expert == 0 || args->n_total_expert > 384 ||
-        args->n_expert == 0 || args->n_expert > 6) {
-        return 0;
-    }
+	    if (!cb || !args || !selected || !gate_addrs || !up_addrs || !down_addrs ||
+	        !status || !g_moe_stream_expert_cache_validate_pipeline ||
+	        args->n_total_expert == 0 || args->n_total_expert > 384 ||
+	        args->n_expert == 0 || args->n_expert > DS4_METAL_MAX_EXPERT_USED) {
+	        return 0;
+	    }
 
     id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
     [enc setComputePipelineState:g_moe_stream_expert_cache_validate_pipeline];
@@ -9412,7 +10362,7 @@ static int ds4_gpu_stream_expert_cache_validate_selected(
         id<MTLBuffer> down_addrs,
         uint32_t n_total_expert,
         uint32_t n_expert,
-        int32_t selected_ids[6],
+        int32_t *selected_ids,
         uint32_t *all_cached,
         uint32_t *miss_mask,
         uint32_t *invalid_mask) {
@@ -9459,7 +10409,8 @@ static int ds4_gpu_stream_expert_cache_validate_selected(
     *all_cached = words[0];
     *miss_mask = words[1];
     *invalid_mask = words[2];
-    for (uint32_t i = 0; i < 6; i++) {
+    if (n_expert > DS4_METAL_MAX_EXPERT_USED) return 0;
+    for (uint32_t i = 0; i < n_expert; i++) {
         selected_ids[i] = (int32_t)words[4 + i];
     }
 
@@ -9621,18 +10572,37 @@ static void ds4_gpu_stream_expert_cache_clear_all(int reset_stats) {
         g_stream_expert_cache_mlock_failures = 0;
         g_stream_expert_cache_mlock_ms = 0.0;
         g_stream_expert_cache_mlock_warned = 0;
+        g_stream_expert_cache_pageable_warned = 0;
         g_stream_expert_cache_mlock_budget_cap = 0;
         g_stream_expert_cache_mlock_relief_applied = 0;
         g_stream_expert_cache_buffer_allocs = 0;
         g_stream_expert_cache_buffer_reuses = 0;
         g_stream_expert_cache_decode_tokens = 0;
+        g_stream_expert_cache_last_token_layer = 0;
+        g_stream_expert_cache_decode_layer_seen = 0;
         g_stream_expert_cache_hotness_decay_token = 0;
         memset(g_stream_expert_cache_route_hotness,
                0,
                sizeof(g_stream_expert_cache_route_hotness));
+        memset(g_stream_expert_cache_hotlist_priority,
+               0,
+               sizeof(g_stream_expert_cache_hotlist_priority));
+        memset(g_stream_expert_cache_route_last_selected,
+               0,
+               sizeof(g_stream_expert_cache_route_last_selected));
         g_stream_expert_timing_selected_calls = 0;
         g_stream_expert_timing_selected_read_ms = 0.0;
         g_stream_expert_timing_selected_bind_ms = 0.0;
+        g_stream_expert_timing_selected_read_wait_ms = 0.0;
+        g_stream_expert_timing_selected_read_copy_ms = 0.0;
+        g_stream_expert_timing_selected_read_restart_ms = 0.0;
+        g_stream_expert_timing_selected_bind_ids_ms = 0.0;
+        g_stream_expert_timing_selected_bind_begin_load_ms = 0.0;
+        g_stream_expert_timing_selected_bind_missing_load_ms = 0.0;
+        g_stream_expert_timing_selected_bind_missing_slot_ms = 0.0;
+        g_stream_expert_timing_selected_bind_prune_ms = 0.0;
+        g_stream_expert_timing_selected_bind_addr_ms = 0.0;
+        g_stream_expert_timing_selected_bind_exec_ids_ms = 0.0;
         g_stream_expert_timing_split_layers = 0;
         g_stream_expert_timing_split_resident_experts = 0;
         g_stream_expert_timing_split_missing_experts = 0;
@@ -9653,6 +10623,8 @@ static void ds4_gpu_stream_expert_cache_clear_all(int reset_stats) {
         g_stream_expert_timing_cache_mixed_layers = 0;
         g_stream_expert_timing_cache_resident_experts = 0;
         g_stream_expert_timing_cache_missing_experts = 0;
+        g_stream_expert_timing_speculative_pair_layers = 0;
+        g_stream_expert_timing_speculative_down_layers = 0;
         g_stream_expert_timing_last_report =
             (ds4_gpu_stream_expert_timing_snapshot){0};
         memset(g_stream_expert_cache_layer_hits,
@@ -9705,8 +10677,10 @@ static void ds4_gpu_stream_expert_cache_prune_layer(
      */
     while (g_stream_expert_cache_layer_count[layer] > cap) {
         uint32_t victim = UINT32_MAX;
-        uint32_t lowest_hotness = UINT32_MAX;
+        uint64_t lowest_score = UINT64_MAX;
         uint64_t oldest = UINT64_MAX;
+        int recent_relaxed = 0;
+retry:
         for (uint32_t expert = 0; expert < n_total_expert; expert++) {
             ds4_gpu_stream_expert_cache_entry *e =
                 &g_stream_expert_cache[layer][expert];
@@ -9715,14 +10689,22 @@ static void ds4_gpu_stream_expert_cache_prune_layer(
                 ds4_gpu_stream_expert_cache_is_protected(expert, protect_ids, n_protect)) {
                 continue;
             }
-            const uint32_t hotness =
-                g_stream_expert_cache_route_hotness[layer][expert];
-            if (hotness < lowest_hotness ||
-                (hotness == lowest_hotness && e->last_used < oldest)) {
-                lowest_hotness = hotness;
+            if (!recent_relaxed &&
+                ds4_gpu_stream_expert_cache_recently_selected(layer, expert)) {
+                continue;
+            }
+            const uint64_t score =
+                ds4_gpu_stream_expert_cache_eviction_score(layer, expert);
+            if (score < lowest_score ||
+                (score == lowest_score && e->last_used < oldest)) {
+                lowest_score = score;
                 oldest = e->last_used;
                 victim = expert;
             }
+        }
+        if (victim == UINT32_MAX && !recent_relaxed) {
+            recent_relaxed = 1;
+            goto retry;
         }
         if (victim == UINT32_MAX) break;
         ds4_gpu_stream_expert_cache_clear_entry(layer, victim, 1);
@@ -9782,17 +10764,30 @@ static int ds4_gpu_stream_expert_cache_take_reusable(
         return 0;
     }
 
+    uint32_t layer_floors[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
+    int any_layer_floor = 0;
+    ds4_gpu_stream_expert_cache_layer_floors(n_protect,
+                                             layer_floors,
+                                             &any_layer_floor);
+    const int decode_window =
+        ds4_gpu_stream_expert_cache_decode_window_evict_enabled(protect_layer);
     int waited_inflight = 0;
+    int floor_relaxed = 0;
+    int window_relaxed = !decode_window;
+    int recent_relaxed = 0;
 retry:
     ;
     uint32_t victim_layer = UINT32_MAX;
     uint32_t victim_expert = UINT32_MAX;
-    uint32_t lowest_hotness = UINT32_MAX;
+    uint64_t lowest_score = UINT64_MAX;
     uint64_t oldest = UINT64_MAX;
     int skipped_inflight = 0;
     for (uint32_t layer = 0;
          layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER;
          layer++) {
+        if (!window_relaxed && layer > protect_layer) {
+            continue;
+        }
         for (uint32_t expert = 0;
              expert < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
              expert++) {
@@ -9814,11 +10809,21 @@ retry:
                                                             n_protect)) {
                 continue;
             }
-            const uint32_t hotness =
-                g_stream_expert_cache_route_hotness[layer][expert];
-            if (hotness < lowest_hotness ||
-                (hotness == lowest_hotness && e->last_used < oldest)) {
-                lowest_hotness = hotness;
+            if (!recent_relaxed &&
+                ds4_gpu_stream_expert_cache_recently_selected(layer, expert)) {
+                continue;
+            }
+            if (!floor_relaxed &&
+                layer_floors[layer] != 0 &&
+                g_stream_expert_cache_layer_count[layer] <=
+                    layer_floors[layer]) {
+                continue;
+            }
+            const uint64_t score =
+                ds4_gpu_stream_expert_cache_eviction_score(layer, expert);
+            if (score < lowest_score ||
+                (score == lowest_score && e->last_used < oldest)) {
+                lowest_score = score;
                 oldest = e->last_used;
                 victim_layer = layer;
                 victim_expert = expert;
@@ -9827,6 +10832,19 @@ retry:
     }
 
     if (victim_layer == UINT32_MAX || victim_expert == UINT32_MAX) {
+        if (!floor_relaxed && any_layer_floor) {
+            floor_relaxed = 1;
+            goto retry;
+        }
+        if (!window_relaxed) {
+            window_relaxed = 1;
+            goto retry;
+        }
+        if (!recent_relaxed &&
+            ds4_gpu_stream_expert_recent_protect_tokens() != 0) {
+            recent_relaxed = 1;
+            goto retry;
+        }
         if (skipped_inflight && !waited_inflight) {
             waited_inflight = 1;
             if (!ds4_gpu_stream_expert_cache_wait_inflight(
@@ -9877,7 +10895,7 @@ static uint32_t ds4_gpu_stream_expert_cache_release_mlock_margin(
         uint32_t victim_layer = UINT32_MAX;
         uint32_t victim_expert = UINT32_MAX;
         uint32_t victim_slot = UINT32_MAX;
-        uint32_t lowest_hotness = UINT32_MAX;
+        uint64_t lowest_score = UINT64_MAX;
         uint64_t oldest = UINT64_MAX;
 
         for (uint32_t layer = 0;
@@ -9899,11 +10917,11 @@ static uint32_t ds4_gpu_stream_expert_cache_release_mlock_margin(
                                                                 n_protect)) {
                     continue;
                 }
-                const uint32_t hotness =
-                    g_stream_expert_cache_route_hotness[layer][expert];
-                if (hotness < lowest_hotness ||
-                    (hotness == lowest_hotness && e->last_used < oldest)) {
-                    lowest_hotness = hotness;
+                const uint64_t score =
+                    ds4_gpu_stream_expert_cache_eviction_score(layer, expert);
+                if (score < lowest_score ||
+                    (score == lowest_score && e->last_used < oldest)) {
+                    lowest_score = score;
                     oldest = e->last_used;
                     victim_layer = layer;
                     victim_expert = expert;
@@ -10042,7 +11060,8 @@ static int ds4_gpu_stream_expert_cache_prepare_load_buffers(
                 (uint64_t)NSUIntegerMax) {
             return 0;
         }
-        if (g_stream_expert_cache_mlock_budget_cap != 0) {
+        if (!ds4_gpu_stream_expert_cache_pageable_enabled() &&
+            g_stream_expert_cache_mlock_budget_cap != 0) {
             ds4_gpu_stream_expert_cache_release_mlock_margin(protect_layer,
                                                              protect_ids,
                                                              n_protect);
@@ -10073,7 +11092,8 @@ static int ds4_gpu_stream_expert_cache_prepare_load_buffers(
                                                   down_inner)) {
             return 1;
         }
-        if (g_stream_expert_cache_mlock_budget_cap != 0) {
+        if (!ds4_gpu_stream_expert_cache_pageable_enabled() &&
+            g_stream_expert_cache_mlock_budget_cap != 0) {
             ds4_gpu_stream_expert_cache_release_mlock_margin(protect_layer,
                                                              protect_ids,
                                                              n_protect);
@@ -10125,15 +11145,28 @@ static void ds4_gpu_stream_expert_cache_prune_global(
         uint32_t n_protect) {
     const uint32_t budget = ds4_gpu_stream_expert_cache_configured_budget();
     if (budget == 0 || g_stream_expert_cache_entry_count <= budget) return;
+    uint32_t layer_floors[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
+    int any_layer_floor = 0;
+    ds4_gpu_stream_expert_cache_layer_floors(n_protect,
+                                             layer_floors,
+                                             &any_layer_floor);
+    const int decode_window =
+        ds4_gpu_stream_expert_cache_decode_window_evict_enabled(protect_layer);
+    int floor_relaxed = 0;
+    int window_relaxed = !decode_window;
+    int recent_relaxed = 0;
 
     while (g_stream_expert_cache_entry_count > budget) {
         uint32_t victim_layer = UINT32_MAX;
         uint32_t victim_expert = UINT32_MAX;
-        uint32_t lowest_hotness = UINT32_MAX;
+        uint64_t lowest_score = UINT64_MAX;
         uint64_t oldest = UINT64_MAX;
         for (uint32_t layer = 0;
              layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER;
              layer++) {
+            if (!window_relaxed && layer > protect_layer) {
+                continue;
+            }
             for (uint32_t expert = 0;
                  expert < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
                  expert++) {
@@ -10147,18 +11180,43 @@ static void ds4_gpu_stream_expert_cache_prune_global(
                                                                 n_protect)) {
                     continue;
                 }
-                const uint32_t hotness =
-                    g_stream_expert_cache_route_hotness[layer][expert];
-                if (hotness < lowest_hotness ||
-                    (hotness == lowest_hotness && e->last_used < oldest)) {
-                    lowest_hotness = hotness;
+                if (!recent_relaxed &&
+                    ds4_gpu_stream_expert_cache_recently_selected(layer, expert)) {
+                    continue;
+                }
+                if (!floor_relaxed &&
+                    layer_floors[layer] != 0 &&
+                    g_stream_expert_cache_layer_count[layer] <=
+                        layer_floors[layer]) {
+                    continue;
+                }
+                const uint64_t score =
+                    ds4_gpu_stream_expert_cache_eviction_score(layer, expert);
+                if (score < lowest_score ||
+                    (score == lowest_score && e->last_used < oldest)) {
+                    lowest_score = score;
                     oldest = e->last_used;
                     victim_layer = layer;
                     victim_expert = expert;
                 }
             }
         }
-        if (victim_layer == UINT32_MAX || victim_expert == UINT32_MAX) break;
+        if (victim_layer == UINT32_MAX || victim_expert == UINT32_MAX) {
+            if (!floor_relaxed && any_layer_floor) {
+                floor_relaxed = 1;
+                continue;
+            }
+            if (!window_relaxed) {
+                window_relaxed = 1;
+                continue;
+            }
+            if (!recent_relaxed &&
+                ds4_gpu_stream_expert_recent_protect_tokens() != 0) {
+                recent_relaxed = 1;
+                continue;
+            }
+            break;
+        }
         ds4_gpu_stream_expert_cache_clear_entry(victim_layer, victim_expert, 1);
     }
 }
@@ -10226,6 +11284,40 @@ static ds4_gpu_stream_expert_cache_entry *ds4_gpu_stream_expert_cache_peek(
     g_stream_expert_cache_hits++;
     g_stream_expert_cache_layer_hits[layer]++;
     return e;
+}
+
+static uint32_t ds4_gpu_stream_expert_cache_collect_layer_entries(
+        const void *model_map,
+        uint64_t model_size,
+        uint32_t layer,
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes,
+        ds4_gpu_stream_expert_cache_entry **entries,
+        uint32_t max_entries) {
+    if (!entries ||
+        max_entries == 0 ||
+        layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER) {
+        return 0;
+    }
+
+    uint32_t n = 0;
+    for (uint32_t expert = 0;
+         expert < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT && n < max_entries;
+         expert++) {
+        ds4_gpu_stream_expert_cache_entry *e =
+            &g_stream_expert_cache[layer][expert];
+        if (!e->valid || !e->gate_buffer || !e->up_buffer || !e->down_buffer) {
+            continue;
+        }
+        if (e->model_map != model_map ||
+            e->model_size != model_size ||
+            e->gate_expert_bytes != gate_expert_bytes ||
+            e->down_expert_bytes != down_expert_bytes) {
+            continue;
+        }
+        entries[n++] = e;
+    }
+    return n;
 }
 
 static ds4_gpu_stream_expert_cache_entry *
@@ -10497,7 +11589,7 @@ static int ds4_gpu_stream_expert_pending_load_profile_enabled(void) {
 static void ds4_gpu_stream_expert_pending_load_release_buffers(
         ds4_gpu_stream_expert_pending_load *p) {
     if (!p) return;
-    for (uint32_t i = 0; i < 6; i++) {
+    for (uint32_t i = 0; i < DS4_METAL_MAX_EXPERT_USED; i++) {
         p->gate_bufs[i] = nil;
         p->up_bufs[i] = nil;
         p->down_bufs[i] = nil;
@@ -10509,7 +11601,7 @@ static void ds4_gpu_stream_expert_pending_load_release_buffers(
 
 static int ds4_gpu_stream_expert_pending_load_install(
         ds4_gpu_stream_expert_pending_load *p,
-        ds4_gpu_stream_expert_cache_entry *entries[6],
+        ds4_gpu_stream_expert_cache_entry **entries,
         double elapsed_ms) {
     if (!p || p->n_loads == 0) return 1;
 
@@ -10532,9 +11624,8 @@ static int ds4_gpu_stream_expert_pending_load_install(
         [p->down_bufs[load_i] didModifyRange:NSMakeRange(p->down_inners[load_i], (NSUInteger)p->down_expert_bytes)];
     }
 
-    ds4_gpu_stream_expert_cache_entry *loaded_entries[6] = {
-        NULL, NULL, NULL, NULL, NULL, NULL
-    };
+    ds4_gpu_stream_expert_cache_entry
+        *loaded_entries[DS4_METAL_MAX_EXPERT_USED] = { NULL };
     for (uint32_t load_i = 0; load_i < p->n_loads; load_i++) {
         const uint32_t slot = p->load_slots[load_i];
         const uint32_t expert = (uint32_t)p->selected_ids[slot];
@@ -10582,7 +11673,7 @@ static int ds4_gpu_stream_expert_pending_load_install(
 }
 
 static int ds4_gpu_stream_expert_pending_load_finish(
-        ds4_gpu_stream_expert_cache_entry *entries[6]) {
+        ds4_gpu_stream_expert_cache_entry **entries) {
     ds4_gpu_stream_expert_pending_load *p = &g_stream_expert_pending_load;
     if (!p->active) return 1;
 
@@ -10616,7 +11707,7 @@ static int ds4_gpu_stream_expert_pending_load_matches(
         const void   *model_map,
         uint64_t      model_size,
         uint32_t      layer,
-        const int32_t selected_ids[6],
+        const int32_t *selected_ids,
         uint32_t      n_total_expert,
         uint32_t      n_selected,
         uint64_t      gate_expert_bytes,
@@ -10659,7 +11750,7 @@ int ds4_gpu_stream_expert_cache_begin_selected_load(
     if (!model_map || !selected_ids ||
         layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
         n_selected == 0 ||
-        n_selected > 6 ||
+        n_selected > DS4_METAL_MAX_EXPERT_USED ||
         n_total_expert == 0 ||
         n_total_expert > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT ||
         !ds4_gpu_stream_expert_cache_note_expert_size(gate_expert_bytes,
@@ -10695,7 +11786,7 @@ int ds4_gpu_stream_expert_cache_begin_selected_load(
     p->n_tasks = 0;
     p->gate_expert_bytes = gate_expert_bytes;
     p->down_expert_bytes = down_expert_bytes;
-    for (uint32_t i = 0; i < 6; i++) {
+    for (uint32_t i = 0; i < DS4_METAL_MAX_EXPERT_USED; i++) {
         p->selected_ids[i] = -1;
         p->load_slots[i] = 0;
         p->source_slots[i] = UINT32_MAX;
@@ -10879,16 +11970,17 @@ static int ds4_gpu_stream_expert_cache_load_selected_missing(
         const void    *model_map,
         uint64_t       model_size,
         uint32_t       layer,
-        const int32_t  selected_ids[6],
+        const int32_t *selected_ids,
         uint32_t       n_total_expert,
         uint32_t       n_selected,
-        const uint64_t gate_abs_offsets[6],
-        const uint64_t up_abs_offsets[6],
-        const uint64_t down_abs_offsets[6],
+        const uint64_t *gate_abs_offsets,
+        const uint64_t *up_abs_offsets,
+        const uint64_t *down_abs_offsets,
         uint64_t       gate_expert_bytes,
         uint64_t       down_expert_bytes,
         uint32_t       missing_mask,
-        ds4_gpu_stream_expert_cache_entry *entries[6]) {
+        ds4_gpu_stream_expert_cache_entry **entries) {
+    const int profile = getenv("DS4_METAL_STREAMING_EXPERT_PREAD_PROFILE") != NULL;
     if (!g_ssd_streaming_mode ||
         !model_map ||
         !selected_ids ||
@@ -10898,7 +11990,7 @@ static int ds4_gpu_stream_expert_cache_load_selected_missing(
         !entries ||
         layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
         n_selected == 0 ||
-        n_selected > 6 ||
+        n_selected > DS4_METAL_MAX_EXPERT_USED ||
         n_total_expert == 0 ||
         n_total_expert > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT ||
         !ds4_gpu_stream_expert_cache_note_expert_size(gate_expert_bytes,
@@ -10906,6 +11998,25 @@ static int ds4_gpu_stream_expert_cache_load_selected_missing(
         ds4_gpu_stream_expert_cache_effective_cap(layer,
                                                   n_total_expert,
                                                   n_selected) == 0) {
+        if (profile) {
+            fprintf(stderr,
+                    "ds4: Metal streaming selected load rejected layer=%u "
+                    "stream=%d map=%d selected=%d offsets=%d/%d/%d entries=%d "
+                    "n_total=%u n_selected=%u gate=%.2f MiB down=%.2f MiB budget=%u\n",
+                    layer,
+                    g_ssd_streaming_mode,
+                    model_map != NULL,
+                    selected_ids != NULL,
+                    gate_abs_offsets != NULL,
+                    up_abs_offsets != NULL,
+                    down_abs_offsets != NULL,
+                    entries != NULL,
+                    n_total_expert,
+                    n_selected,
+                    ds4_gpu_mib(gate_expert_bytes),
+                    ds4_gpu_mib(down_expert_bytes),
+                    ds4_gpu_stream_expert_cache_configured_budget());
+        }
         return 0;
     }
     missing_mask &= (1u << n_selected) - 1u;
@@ -10937,11 +12048,11 @@ static int ds4_gpu_stream_expert_cache_load_selected_missing(
     double load_modify_ms = 0.0;
     double load_install_ms = 0.0;
 
-    uint32_t load_slots[6] = { 0, 0, 0, 0, 0, 0 };
-    uint32_t source_slots[6] = {
-        UINT32_MAX, UINT32_MAX, UINT32_MAX,
-        UINT32_MAX, UINT32_MAX, UINT32_MAX
-    };
+    uint32_t load_slots[DS4_METAL_MAX_EXPERT_USED] = { 0 };
+    uint32_t source_slots[DS4_METAL_MAX_EXPERT_USED];
+    for (uint32_t i = 0; i < DS4_METAL_MAX_EXPERT_USED; i++) {
+        source_slots[i] = UINT32_MAX;
+    }
     uint32_t n_loads = 0;
     for (uint32_t i = 0; i < n_selected; i++) {
         if ((missing_mask & (1u << i)) == 0) continue;
@@ -10986,13 +12097,13 @@ static int ds4_gpu_stream_expert_cache_load_selected_missing(
         return 1;
     }
 
-    __strong id<MTLBuffer> gate_bufs[6] = { nil, nil, nil, nil, nil, nil };
-    __strong id<MTLBuffer> up_bufs[6] = { nil, nil, nil, nil, nil, nil };
-    __strong id<MTLBuffer> down_bufs[6] = { nil, nil, nil, nil, nil, nil };
-    NSUInteger gate_inners[6] = { 0, 0, 0, 0, 0, 0 };
-    NSUInteger up_inners[6] = { 0, 0, 0, 0, 0, 0 };
-    NSUInteger down_inners[6] = { 0, 0, 0, 0, 0, 0 };
-    ds4_gpu_stream_expert_pread_task tasks[18];
+    __strong id<MTLBuffer> gate_bufs[DS4_METAL_MAX_EXPERT_USED] = { nil };
+    __strong id<MTLBuffer> up_bufs[DS4_METAL_MAX_EXPERT_USED] = { nil };
+    __strong id<MTLBuffer> down_bufs[DS4_METAL_MAX_EXPERT_USED] = { nil };
+    NSUInteger gate_inners[DS4_METAL_MAX_EXPERT_USED] = { 0 };
+    NSUInteger up_inners[DS4_METAL_MAX_EXPERT_USED] = { 0 };
+    NSUInteger down_inners[DS4_METAL_MAX_EXPERT_USED] = { 0 };
+    ds4_gpu_stream_expert_pread_task tasks[DS4_METAL_MAX_EXPERT_USED * 3u];
     memset(tasks, 0, sizeof(tasks));
     uint32_t n_tasks = 0;
     const uint32_t cache_budget =
@@ -11026,6 +12137,17 @@ static int ds4_gpu_stream_expert_cache_load_selected_missing(
                                                               &gate_inners[load_i],
                                                               &up_inners[load_i],
                                                               &down_inners[load_i])) {
+            if (profile) {
+                fprintf(stderr,
+                        "ds4: Metal streaming selected load buffer prepare failed "
+                        "layer=%u expert=%u slot=%u force_reuse=%d entries=%u budget=%u\n",
+                        layer,
+                        expert,
+                        slot,
+                        force_reuse,
+                        g_stream_expert_cache_entry_count,
+                        cache_budget);
+            }
             return 0;
         }
         if (!force_reuse && reserved_entries < UINT32_MAX) {
@@ -11041,7 +12163,17 @@ static int ds4_gpu_stream_expert_cache_load_selected_missing(
                            up_inners[load_i];
         uint8_t *down_dst = (uint8_t *)[down_bufs[load_i] contents] +
                              down_inners[load_i];
-        if (!gate_dst || !up_dst || !down_dst) return 0;
+        if (!gate_dst || !up_dst || !down_dst) {
+            if (profile) {
+                fprintf(stderr,
+                        "ds4: Metal streaming selected load buffer contents failed "
+                        "layer=%u expert=%u slot=%u\n",
+                        layer,
+                        expert,
+                        slot);
+            }
+            return 0;
+        }
 
         tasks[n_tasks++] = (ds4_gpu_stream_expert_pread_task) {
             .offset = gate_abs_offsets[slot],
@@ -11072,7 +12204,15 @@ static int ds4_gpu_stream_expert_cache_load_selected_missing(
                                                      n_tasks,
                                                      &read_bytes,
                                                      &read_ms);
-    if (!ok) return 0;
+    if (!ok) {
+        if (profile) {
+            fprintf(stderr,
+                    "ds4: Metal streaming selected pread failed layer=%u tasks=%u\n",
+                    layer,
+                    n_tasks);
+        }
+        return 0;
+    }
     if (load_timing) {
         load_t0 = ds4_gpu_now_ms();
     }
@@ -11119,7 +12259,17 @@ static int ds4_gpu_stream_expert_cache_load_selected_missing(
                                                        gate_inners[load_i],
                                                        up_inners[load_i],
                                                        down_inners[load_i]);
-        if (!entry) return 0;
+        if (!entry) {
+            if (profile) {
+                fprintf(stderr,
+                        "ds4: Metal streaming selected install failed "
+                        "layer=%u expert=%u slot=%u\n",
+                        layer,
+                        expert,
+                        slot);
+            }
+            return 0;
+        }
         entries[slot] = entry;
     }
 
@@ -11184,7 +12334,7 @@ static int ds4_gpu_stream_expert_cache_prepare_selected_batch(
         layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
         n_tokens == 0 ||
         n_selected == 0 ||
-        n_selected > 6 ||
+        n_selected > DS4_METAL_MAX_EXPERT_USED ||
         n_total_expert == 0 ||
         n_total_expert > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT ||
         gate_expert_bytes == 0 ||
@@ -11380,7 +12530,7 @@ int ds4_gpu_stream_expert_cache_seed_selected(
     if (!model_map || !selected_ids ||
         layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
         n_selected == 0 ||
-        n_selected > 6 ||
+        n_selected > DS4_METAL_MAX_EXPERT_USED ||
         n_total_expert == 0 ||
         n_total_expert > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT ||
         !ds4_gpu_stream_expert_cache_note_expert_size(gate_expert_bytes,
@@ -11477,16 +12627,16 @@ int ds4_gpu_stream_expert_cache_seed_experts(
     uint32_t remaining = n_experts;
     while (remaining != 0) {
         const uint32_t batch =
-            remaining > 6u ? 6u : remaining;
+            remaining > DS4_METAL_MAX_EXPERT_USED ?
+            DS4_METAL_MAX_EXPERT_USED : remaining;
         remaining -= batch;
 
-        int32_t selected_ids[6] = { -1, -1, -1, -1, -1, -1 };
-        uint64_t gate_abs_offsets[6] = { 0, 0, 0, 0, 0, 0 };
-        uint64_t up_abs_offsets[6] = { 0, 0, 0, 0, 0, 0 };
-        uint64_t down_abs_offsets[6] = { 0, 0, 0, 0, 0, 0 };
-        ds4_gpu_stream_expert_cache_entry *entries[6] = {
-            NULL, NULL, NULL, NULL, NULL, NULL
-        };
+        int32_t selected_ids[DS4_METAL_MAX_EXPERT_USED] = { -1 };
+        uint64_t gate_abs_offsets[DS4_METAL_MAX_EXPERT_USED] = { 0 };
+        uint64_t up_abs_offsets[DS4_METAL_MAX_EXPERT_USED] = { 0 };
+        uint64_t down_abs_offsets[DS4_METAL_MAX_EXPERT_USED] = { 0 };
+        ds4_gpu_stream_expert_cache_entry
+            *entries[DS4_METAL_MAX_EXPERT_USED] = { NULL };
         uint32_t missing_mask = 0;
 
         for (uint32_t i = 0; i < batch; i++) {
@@ -11519,6 +12669,10 @@ int ds4_gpu_stream_expert_cache_seed_experts(
                     layer,
                     (uint32_t)expert,
                     priority != 0 ? priority : 1u);
+            ds4_gpu_stream_expert_cache_note_hotlist_priority(
+                    layer,
+                    (uint32_t)expert,
+                    priority);
             selected_ids[i] = expert;
             gate_abs_offsets[i] = gate_offset + gate_rel;
             up_abs_offsets[i] = up_offset + gate_rel;
@@ -11568,7 +12722,9 @@ int ds4_gpu_stream_expert_cache_seed_experts(
         }
     }
 
-    const uint32_t protect_n = n_experts < 6u ? n_experts : 6u;
+    const uint32_t protect_n =
+        n_experts < DS4_METAL_MAX_EXPERT_USED ?
+        n_experts : DS4_METAL_MAX_EXPERT_USED;
     ds4_gpu_stream_expert_cache_prune_layer(layer,
                                             n_total_expert,
                                             1,
@@ -12789,7 +13945,8 @@ static int ds4_gpu_matmul_q8_0_legacy_tensor(
 
         if (n_tok == 1) {
             ds4_gpu_q8_0_matvec_args mv_args = ds4_gpu_make_q8_0_mv_args(in_dim, out_dim);
-            ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_q8_0_mv_dispatch();
+            ds4_gpu_mv_dispatch mv_dispatch =
+                ds4_gpu_make_q8_0_mv_dispatch_for_dims(in_dim, out_dim);
             if (out_dim > 65536u) mv_dispatch.nsg = 8;
             mv_args.nr0 = mv_dispatch.nr0;
             id<MTLComputePipelineState> pipeline =
@@ -12920,6 +14077,474 @@ static int ds4_gpu_matmul_q8_0_legacy_tensor(
 
         if (!ds4_gpu_finish_command_buffer(cb, owned, "Q8_0 tensor matmul")) {
             return 0;
+        }
+    }
+
+    return 1;
+}
+
+int ds4_gpu_glm_matmul_q8_0_3d_heads_tensor(
+        ds4_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        uint64_t                n_head,
+        const ds4_gpu_tensor *x,
+        bool                    transposed) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!out || !x || !model_map || in_dim == 0 || out_dim == 0 || n_head == 0) {
+        return 0;
+    }
+    if (in_dim > UINT32_MAX || out_dim > UINT32_MAX || n_head > UINT32_MAX) {
+        return 0;
+    }
+
+    const uint64_t q_dim = transposed ? out_dim : in_dim;
+    const uint64_t weight_rows = transposed ? in_dim : out_dim;
+    const uint64_t blocks = (q_dim + 31u) / 32u;
+    if (blocks == 0 || blocks > UINT32_MAX ||
+        blocks > UINT64_MAX / 34u) {
+        return 0;
+    }
+    const uint64_t row_bytes = blocks * 34u;
+    if (weight_rows > UINT64_MAX / row_bytes) return 0;
+    const uint64_t head_bytes = weight_rows * row_bytes;
+    if (n_head > UINT64_MAX / head_bytes) return 0;
+    const uint64_t weight_bytes = n_head * head_bytes;
+    if (weight_offset > model_size || weight_bytes > model_size - weight_offset) {
+        fprintf(stderr, "ds4: Metal GLM 3D Q8_0 range is outside the mapped model\n");
+        return 0;
+    }
+
+    if (in_dim > UINT64_MAX / sizeof(float) ||
+        out_dim > UINT64_MAX / n_head) {
+        return 0;
+    }
+    const uint64_t out_count = out_dim * n_head;
+    if (out_count > UINT64_MAX / sizeof(float)) return 0;
+    const uint64_t x_bytes = in_dim * sizeof(float);
+    const uint64_t out_bytes = out_count * sizeof(float);
+
+    @autoreleasepool {
+        id<MTLBuffer> xbuf = ds4_gpu_tensor_buffer(x);
+        id<MTLBuffer> outbuf = ds4_gpu_tensor_buffer(out);
+        if (!xbuf || !outbuf ||
+            ds4_gpu_tensor_bytes(x) < x_bytes ||
+            ds4_gpu_tensor_bytes(out) < out_bytes) {
+            fprintf(stderr, "ds4: Metal GLM 3D Q8_0 received undersized activation buffers\n");
+            return 0;
+        }
+
+        uint64_t inner_offset = 0;
+        id<MTLBuffer> wbuf = ds4_gpu_wrap_model_range(model_map,
+                                                       model_size,
+                                                       weight_offset,
+                                                       weight_bytes,
+                                                       &inner_offset);
+        if (!wbuf) return 0;
+
+        id<MTLComputePipelineState> pipeline =
+            ds4_gpu_get_pipeline(transposed ?
+                                 "kernel_glm_q8_0_3d_heads_transposed_f32" :
+                                 "kernel_glm_q8_0_3d_heads_f32");
+        if (!pipeline) return 0;
+
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+
+        ds4_gpu_glm_q8_0_3d_args args = {
+            .in_dim = (uint32_t)in_dim,
+            .out_dim = (uint32_t)out_dim,
+            .n_head = (uint32_t)n_head,
+            .blocks = (uint32_t)blocks,
+            .row_bytes = row_bytes,
+            .head_bytes = head_bytes,
+        };
+
+        const int profile = ds4_gpu_env_bool("DS4_METAL_GLM_3D_PROFILE") > 0;
+        const double t0 = profile ? ds4_gpu_now_ms() : 0.0;
+
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:pipeline];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:wbuf offset:(NSUInteger)inner_offset atIndex:1];
+        [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:2];
+        [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_count + 255u) / 256u, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+
+        if (!ds4_gpu_finish_command_buffer(cb, owned,
+                                           transposed ? "GLM Q8_0 3D transposed" :
+                                                        "GLM Q8_0 3D")) {
+            return 0;
+        }
+
+        if (profile) {
+            fprintf(stderr,
+                    "ds4: Metal GLM 3D Q8_0 %sprofile in=%llu out=%llu heads=%llu %.3f ms\n",
+                    transposed ? "transposed " : "",
+                    (unsigned long long)in_dim,
+                    (unsigned long long)out_dim,
+                    (unsigned long long)n_head,
+                    ds4_gpu_now_ms() - t0);
+        }
+    }
+
+    return 1;
+}
+
+int ds4_gpu_glm_matmul_q8_0_3d_heads_batch_tensor(
+        ds4_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        uint64_t                n_head,
+        const ds4_gpu_tensor *x,
+        uint64_t                n_tok,
+        bool                    transposed) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!out || !x || !model_map || in_dim == 0 || out_dim == 0 ||
+        n_head == 0 || n_tok == 0) {
+        return 0;
+    }
+    if (in_dim > UINT32_MAX || out_dim > UINT32_MAX ||
+        n_head > UINT32_MAX || n_tok > UINT32_MAX) {
+        return 0;
+    }
+
+    const uint64_t q_dim = transposed ? out_dim : in_dim;
+    const uint64_t weight_rows = transposed ? in_dim : out_dim;
+    const uint64_t blocks = (q_dim + 31u) / 32u;
+    if (blocks == 0 || blocks > UINT32_MAX ||
+        blocks > UINT64_MAX / 34u) {
+        return 0;
+    }
+    const uint64_t row_bytes = blocks * 34u;
+    if (weight_rows > UINT64_MAX / row_bytes) return 0;
+    const uint64_t head_bytes = weight_rows * row_bytes;
+    if (n_head > UINT64_MAX / head_bytes) return 0;
+    const uint64_t weight_bytes = n_head * head_bytes;
+    if (weight_offset > model_size || weight_bytes > model_size - weight_offset) {
+        fprintf(stderr, "ds4: Metal GLM 3D Q8_0 batch range is outside the mapped model\n");
+        return 0;
+    }
+
+    if (in_dim > UINT64_MAX / n_tok ||
+        out_dim > UINT64_MAX / n_head ||
+        n_tok > UINT64_MAX / (n_head * out_dim)) {
+        return 0;
+    }
+    const uint64_t x_count = n_tok * in_dim;
+    const uint64_t out_count = n_tok * n_head * out_dim;
+    if (out_count > UINT32_MAX ||
+        x_count > UINT64_MAX / sizeof(float) ||
+        out_count > UINT64_MAX / sizeof(float)) {
+        return 0;
+    }
+    const uint64_t x_bytes = x_count * sizeof(float);
+    const uint64_t out_bytes = out_count * sizeof(float);
+
+    @autoreleasepool {
+        id<MTLBuffer> xbuf = ds4_gpu_tensor_buffer(x);
+        id<MTLBuffer> outbuf = ds4_gpu_tensor_buffer(out);
+        if (!xbuf || !outbuf ||
+            ds4_gpu_tensor_bytes(x) < x_bytes ||
+            ds4_gpu_tensor_bytes(out) < out_bytes) {
+            fprintf(stderr, "ds4: Metal GLM 3D Q8_0 batch received undersized activation buffers\n");
+            return 0;
+        }
+
+        uint64_t inner_offset = 0;
+        id<MTLBuffer> wbuf = ds4_gpu_wrap_model_range(model_map,
+                                                       model_size,
+                                                       weight_offset,
+                                                       weight_bytes,
+                                                       &inner_offset);
+        if (!wbuf) return 0;
+
+        id<MTLComputePipelineState> pipeline =
+            ds4_gpu_get_pipeline(transposed ?
+                                 "kernel_glm_q8_0_3d_heads_transposed_batch_f32" :
+                                 "kernel_glm_q8_0_3d_heads_batch_f32");
+        if (!pipeline) return 0;
+
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+
+        ds4_gpu_glm_q8_0_3d_args args = {
+            .in_dim = (uint32_t)in_dim,
+            .out_dim = (uint32_t)out_dim,
+            .n_head = (uint32_t)n_head,
+            .blocks = (uint32_t)blocks,
+            .row_bytes = row_bytes,
+            .head_bytes = head_bytes,
+            .n_tok = (uint32_t)n_tok,
+        };
+
+        const int profile = ds4_gpu_env_bool("DS4_METAL_GLM_3D_PROFILE") > 0;
+        const double t0 = profile ? ds4_gpu_now_ms() : 0.0;
+
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:pipeline];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:wbuf offset:(NSUInteger)inner_offset atIndex:1];
+        [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:2];
+        [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_count + 255u) / 256u, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+
+        if (!ds4_gpu_finish_command_buffer(cb, owned,
+                                           transposed ? "GLM Q8_0 3D batch transposed" :
+                                                        "GLM Q8_0 3D batch")) {
+            return 0;
+        }
+
+        if (profile) {
+            fprintf(stderr,
+                    "ds4: Metal GLM 3D Q8_0 %sbatch profile in=%llu out=%llu heads=%llu tok=%llu %.3f ms\n",
+                    transposed ? "transposed " : "",
+                    (unsigned long long)in_dim,
+                    (unsigned long long)out_dim,
+                    (unsigned long long)n_head,
+                    (unsigned long long)n_tok,
+                    ds4_gpu_now_ms() - t0);
+        }
+    }
+
+    return 1;
+}
+
+int ds4_gpu_glm_attention_decode_heads_tensor(
+        ds4_gpu_tensor       *heads,
+        const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *k_nope_cache,
+        const ds4_gpu_tensor *k_rot_cache,
+        const ds4_gpu_tensor *v_cache,
+        uint32_t              n_ctx,
+        uint32_t              cap,
+        uint32_t              n_head,
+        uint32_t              head_dim,
+        uint32_t              n_rot,
+        uint32_t              value_dim) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!heads || !q || !k_nope_cache || !k_rot_cache || !v_cache ||
+        n_ctx == 0 || cap == 0 || n_head == 0 || head_dim == 0 ||
+        value_dim == 0 || n_ctx > cap || n_rot >= head_dim) {
+        return 0;
+    }
+
+    const uint64_t k_nope_dim = (uint64_t)head_dim - n_rot;
+    if ((uint64_t)n_head > UINT64_MAX / head_dim ||
+        (uint64_t)n_head > UINT64_MAX / k_nope_dim ||
+        (uint64_t)n_head > UINT64_MAX / value_dim ||
+        (uint64_t)cap > UINT64_MAX / n_head) {
+        return 0;
+    }
+
+    const uint64_t q_count = (uint64_t)n_head * head_dim;
+    const uint64_t heads_count = (uint64_t)n_head * value_dim;
+    const uint64_t k_nope_count = (uint64_t)cap * n_head * k_nope_dim;
+    const uint64_t k_rot_count = (uint64_t)cap * n_rot;
+    const uint64_t v_count = (uint64_t)cap * n_head * value_dim;
+    if (q_count > UINT64_MAX / sizeof(float) ||
+        heads_count > UINT64_MAX / sizeof(float) ||
+        k_nope_count > UINT64_MAX / sizeof(float) ||
+        k_rot_count > UINT64_MAX / sizeof(float) ||
+        v_count > UINT64_MAX / sizeof(float)) {
+        return 0;
+    }
+
+    const uint64_t q_bytes = q_count * sizeof(float);
+    const uint64_t heads_bytes = heads_count * sizeof(float);
+    const uint64_t k_nope_bytes = k_nope_count * sizeof(float);
+    const uint64_t k_rot_bytes = k_rot_count * sizeof(float);
+    const uint64_t v_bytes = v_count * sizeof(float);
+
+    @autoreleasepool {
+        id<MTLBuffer> qbuf = ds4_gpu_tensor_buffer(q);
+        id<MTLBuffer> k_nope_buf = ds4_gpu_tensor_buffer(k_nope_cache);
+        id<MTLBuffer> k_rot_buf = ds4_gpu_tensor_buffer(k_rot_cache);
+        id<MTLBuffer> vbuf = ds4_gpu_tensor_buffer(v_cache);
+        id<MTLBuffer> heads_buf = ds4_gpu_tensor_buffer(heads);
+        if (!qbuf || !k_nope_buf || !k_rot_buf || !vbuf || !heads_buf ||
+            ds4_gpu_tensor_bytes(q) < q_bytes ||
+            ds4_gpu_tensor_bytes(k_nope_cache) < k_nope_bytes ||
+            ds4_gpu_tensor_bytes(k_rot_cache) < k_rot_bytes ||
+            ds4_gpu_tensor_bytes(v_cache) < v_bytes ||
+            ds4_gpu_tensor_bytes(heads) < heads_bytes) {
+            fprintf(stderr, "ds4: Metal GLM attention received undersized buffers\n");
+            return 0;
+        }
+
+        id<MTLComputePipelineState> pipeline =
+            ds4_gpu_get_pipeline("kernel_glm_attention_decode_heads_f32");
+        if (!pipeline) return 0;
+
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+
+        ds4_gpu_glm_attention_args args = {
+            .n_ctx = n_ctx,
+            .cap = cap,
+            .n_head = n_head,
+            .head_dim = head_dim,
+            .n_rot = n_rot,
+            .value_dim = value_dim,
+            .scale = 1.0f / sqrtf((float)head_dim),
+        };
+
+        const int profile = ds4_gpu_env_bool("DS4_METAL_GLM_ATTENTION_PROFILE") > 0;
+        const double t0 = profile ? ds4_gpu_now_ms() : 0.0;
+
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:pipeline];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:qbuf offset:ds4_gpu_tensor_offset(q) atIndex:1];
+        [enc setBuffer:k_nope_buf offset:ds4_gpu_tensor_offset(k_nope_cache) atIndex:2];
+        [enc setBuffer:k_rot_buf offset:ds4_gpu_tensor_offset(k_rot_cache) atIndex:3];
+        [enc setBuffer:vbuf offset:ds4_gpu_tensor_offset(v_cache) atIndex:4];
+        [enc setBuffer:heads_buf offset:ds4_gpu_tensor_offset(heads) atIndex:5];
+        [enc setThreadgroupMemoryLength:((NSUInteger)n_ctx + 32u) * sizeof(float)
+                                atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_head, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+
+        if (!ds4_gpu_finish_command_buffer(cb, owned, "GLM attention decode heads")) {
+            return 0;
+        }
+
+        if (profile) {
+            fprintf(stderr,
+                    "ds4: Metal GLM attention decode profile ctx=%u heads=%u dim=%u %.3f ms\n",
+                    n_ctx,
+                    n_head,
+                    head_dim,
+                    ds4_gpu_now_ms() - t0);
+        }
+    }
+
+    return 1;
+}
+
+int ds4_gpu_glm_attention_prefill_heads_tensor(
+        ds4_gpu_tensor       *heads,
+        const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *k_nope_cache,
+        const ds4_gpu_tensor *k_rot_cache,
+        const ds4_gpu_tensor *v_cache,
+        uint32_t              n_ctx,
+        uint32_t              cap,
+        uint32_t              n_head,
+        uint32_t              head_dim,
+        uint32_t              n_rot,
+        uint32_t              value_dim) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!heads || !q || !k_nope_cache || !k_rot_cache || !v_cache ||
+        n_ctx == 0 || cap == 0 || n_head == 0 || head_dim == 0 ||
+        value_dim == 0 || n_ctx > cap || n_rot >= head_dim) {
+        return 0;
+    }
+
+    const uint64_t k_nope_dim = (uint64_t)head_dim - n_rot;
+    if ((uint64_t)n_head > UINT64_MAX / head_dim ||
+        (uint64_t)n_head > UINT64_MAX / k_nope_dim ||
+        (uint64_t)n_head > UINT64_MAX / value_dim ||
+        (uint64_t)n_ctx > UINT64_MAX / n_head ||
+        (uint64_t)cap > UINT64_MAX / n_head) {
+        return 0;
+    }
+
+    const uint64_t q_count = (uint64_t)n_ctx * n_head * head_dim;
+    const uint64_t heads_count = (uint64_t)n_ctx * n_head * value_dim;
+    const uint64_t k_nope_count = (uint64_t)cap * n_head * k_nope_dim;
+    const uint64_t k_rot_count = (uint64_t)cap * n_rot;
+    const uint64_t v_count = (uint64_t)cap * n_head * value_dim;
+    if (q_count > UINT64_MAX / sizeof(float) ||
+        heads_count > UINT64_MAX / sizeof(float) ||
+        k_nope_count > UINT64_MAX / sizeof(float) ||
+        k_rot_count > UINT64_MAX / sizeof(float) ||
+        v_count > UINT64_MAX / sizeof(float)) {
+        return 0;
+    }
+
+    const uint64_t q_bytes = q_count * sizeof(float);
+    const uint64_t heads_bytes = heads_count * sizeof(float);
+    const uint64_t k_nope_bytes = k_nope_count * sizeof(float);
+    const uint64_t k_rot_bytes = k_rot_count * sizeof(float);
+    const uint64_t v_bytes = v_count * sizeof(float);
+
+    @autoreleasepool {
+        id<MTLBuffer> qbuf = ds4_gpu_tensor_buffer(q);
+        id<MTLBuffer> k_nope_buf = ds4_gpu_tensor_buffer(k_nope_cache);
+        id<MTLBuffer> k_rot_buf = ds4_gpu_tensor_buffer(k_rot_cache);
+        id<MTLBuffer> vbuf = ds4_gpu_tensor_buffer(v_cache);
+        id<MTLBuffer> heads_buf = ds4_gpu_tensor_buffer(heads);
+        if (!qbuf || !k_nope_buf || !k_rot_buf || !vbuf || !heads_buf ||
+            ds4_gpu_tensor_bytes(q) < q_bytes ||
+            ds4_gpu_tensor_bytes(k_nope_cache) < k_nope_bytes ||
+            ds4_gpu_tensor_bytes(k_rot_cache) < k_rot_bytes ||
+            ds4_gpu_tensor_bytes(v_cache) < v_bytes ||
+            ds4_gpu_tensor_bytes(heads) < heads_bytes) {
+            fprintf(stderr, "ds4: Metal GLM prefill attention received undersized buffers\n");
+            return 0;
+        }
+
+        id<MTLComputePipelineState> pipeline =
+            ds4_gpu_get_pipeline("kernel_glm_attention_prefill_heads_f32");
+        if (!pipeline) return 0;
+
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+
+        ds4_gpu_glm_attention_args args = {
+            .n_ctx = n_ctx,
+            .cap = cap,
+            .n_head = n_head,
+            .head_dim = head_dim,
+            .n_rot = n_rot,
+            .value_dim = value_dim,
+            .scale = 1.0f / sqrtf((float)head_dim),
+        };
+
+        const int profile = ds4_gpu_env_bool("DS4_METAL_GLM_ATTENTION_PROFILE") > 0;
+        const double t0 = profile ? ds4_gpu_now_ms() : 0.0;
+
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:pipeline];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:qbuf offset:ds4_gpu_tensor_offset(q) atIndex:1];
+        [enc setBuffer:k_nope_buf offset:ds4_gpu_tensor_offset(k_nope_cache) atIndex:2];
+        [enc setBuffer:k_rot_buf offset:ds4_gpu_tensor_offset(k_rot_cache) atIndex:3];
+        [enc setBuffer:vbuf offset:ds4_gpu_tensor_offset(v_cache) atIndex:4];
+        [enc setBuffer:heads_buf offset:ds4_gpu_tensor_offset(heads) atIndex:5];
+        [enc setThreadgroupMemoryLength:((NSUInteger)n_ctx + 32u) * sizeof(float)
+                                atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_head, (NSUInteger)n_ctx, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+
+        if (!ds4_gpu_finish_command_buffer(cb, owned, "GLM attention prefill heads")) {
+            return 0;
+        }
+
+        if (profile) {
+            fprintf(stderr,
+                    "ds4: Metal GLM attention prefill profile ctx=%u heads=%u dim=%u %.3f ms\n",
+                    n_ctx,
+                    n_head,
+                    head_dim,
+                    ds4_gpu_now_ms() - t0);
         }
     }
 
@@ -13682,6 +15307,110 @@ int ds4_gpu_dsv4_qkv_rms_norm_rows_tensor(
         ds4_gpu_end_compute_encoder(cb, enc);
 
         if (!ds4_gpu_finish_command_buffer(cb, owned, "fused q/kv RMS norm")) return 0;
+    }
+
+    return 1;
+}
+
+int ds4_gpu_glm_kv_norm_copy_tail_rows_tensor(
+        ds4_gpu_tensor       *kv_norm_out,
+        ds4_gpu_tensor       *k_rot_out,
+        const ds4_gpu_tensor *kv,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint32_t                kv_lora_rank,
+        uint32_t                n_rot,
+        uint32_t                rows,
+        float                   eps) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!kv_norm_out || !k_rot_out || !kv || !model_map ||
+        kv_lora_rank == 0 || n_rot == 0 || rows == 0 ||
+        (kv_lora_rank & 3u) != 0) {
+        return 0;
+    }
+
+    const uint64_t kv_dim = (uint64_t)kv_lora_rank + n_rot;
+    if (kv_dim > UINT32_MAX ||
+        (uint64_t)rows > UINT64_MAX / kv_dim ||
+        (uint64_t)rows > UINT64_MAX / kv_lora_rank ||
+        (uint64_t)rows > UINT64_MAX / n_rot) {
+        return 0;
+    }
+
+    const uint64_t kv_count = (uint64_t)rows * kv_dim;
+    const uint64_t kv_norm_count = (uint64_t)rows * kv_lora_rank;
+    const uint64_t k_rot_count = (uint64_t)rows * n_rot;
+    if (kv_count > UINT64_MAX / sizeof(float) ||
+        kv_norm_count > UINT64_MAX / sizeof(float) ||
+        k_rot_count > UINT64_MAX / sizeof(float)) {
+        return 0;
+    }
+
+    const uint64_t kv_bytes = kv_count * sizeof(float);
+    const uint64_t kv_norm_bytes = kv_norm_count * sizeof(float);
+    const uint64_t k_rot_bytes = k_rot_count * sizeof(float);
+    const uint64_t weight_bytes = (uint64_t)kv_lora_rank * sizeof(float);
+    if (weight_offset > model_size || weight_bytes > model_size - weight_offset) {
+        fprintf(stderr, "ds4: Metal GLM KV norm/tail weight range is outside the mapped model\n");
+        return 0;
+    }
+
+    @autoreleasepool {
+        id<MTLBuffer> kvbuf = ds4_gpu_tensor_buffer(kv);
+        id<MTLBuffer> normbuf = ds4_gpu_tensor_buffer(kv_norm_out);
+        id<MTLBuffer> krotbuf = ds4_gpu_tensor_buffer(k_rot_out);
+        if (!kvbuf || !normbuf || !krotbuf ||
+            ds4_gpu_tensor_bytes(kv) < kv_bytes ||
+            ds4_gpu_tensor_bytes(kv_norm_out) < kv_norm_bytes ||
+            ds4_gpu_tensor_bytes(k_rot_out) < k_rot_bytes) {
+            fprintf(stderr, "ds4: Metal GLM KV norm/tail received undersized buffers\n");
+            return 0;
+        }
+
+        uint64_t weight_inner = 0;
+        id<MTLBuffer> wbuf = ds4_gpu_wrap_model_range(model_map,
+                                                       model_size,
+                                                       weight_offset,
+                                                       weight_bytes,
+                                                       &weight_inner);
+        if (!wbuf) return 0;
+
+        id<MTLComputePipelineState> pipeline =
+            ds4_gpu_get_pipeline("kernel_glm_kv_norm_copy_tail_f32_4");
+        if (!pipeline) return 0;
+
+        NSUInteger nth = ds4_gpu_rms_norm_pipeline_threads(kv_lora_rank, pipeline);
+        const NSUInteger max_threads = [pipeline maxTotalThreadsPerThreadgroup];
+        while (nth < n_rot && nth < max_threads) nth *= 2u;
+        if (nth > max_threads) nth = max_threads;
+
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+
+        ds4_gpu_glm_kv_norm_tail_args args = {
+            .kv_lora_rank = (int32_t)kv_lora_rank,
+            .kv_lora_rank4 = (int32_t)(kv_lora_rank / 4u),
+            .n_rot = (int32_t)n_rot,
+            .kv_dim = (int32_t)kv_dim,
+            .eps = eps,
+        };
+
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:pipeline];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:kvbuf offset:ds4_gpu_tensor_offset(kv) atIndex:1];
+        [enc setBuffer:wbuf offset:(NSUInteger)weight_inner atIndex:2];
+        [enc setBuffer:normbuf offset:ds4_gpu_tensor_offset(kv_norm_out) atIndex:3];
+        [enc setBuffer:kvbuf offset:ds4_gpu_tensor_offset(kv) atIndex:4];
+        [enc setBuffer:krotbuf offset:ds4_gpu_tensor_offset(k_rot_out) atIndex:5];
+        [enc setThreadgroupMemoryLength:32u * sizeof(float) atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(nth, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+
+        if (!ds4_gpu_finish_command_buffer(cb, owned, "GLM KV norm/tail")) return 0;
     }
 
     return 1;
@@ -20093,6 +21822,79 @@ static int ds4_gpu_encode_mul_mv_id(
     return 1;
 }
 
+static id<MTLBuffer> ds4_gpu_zero_selected_id_buffer(void) {
+    if (!g_device) return nil;
+    if (!g_moe_zero_selected_id_buffer) {
+        g_moe_zero_selected_id_buffer =
+            [g_device newBufferWithLength:sizeof(int32_t)
+                                  options:MTLResourceStorageModeShared];
+        if (!g_moe_zero_selected_id_buffer) {
+            fprintf(stderr, "ds4: Metal zero selected-id buffer allocation failed\n");
+            return nil;
+        }
+        g_moe_zero_selected_id_buffer.label = @"ds4_moe_zero_selected_id";
+        int32_t *p = (int32_t *)[g_moe_zero_selected_id_buffer contents];
+        if (!p) return nil;
+        *p = 0;
+        [g_moe_zero_selected_id_buffer didModifyRange:NSMakeRange(0, sizeof(int32_t))];
+    }
+    return g_moe_zero_selected_id_buffer;
+}
+
+static int ds4_gpu_encode_mul_mv_selected_slots(
+        id<MTLCommandBuffer>        cb,
+        id<MTLComputePipelineState> pipeline,
+        const ds4_gpu_mul_mv_id_args *args,
+        __unsafe_unretained id<MTLBuffer> src0[DS4_METAL_MAX_EXPERT_USED],
+        const NSUInteger            src0_off[DS4_METAL_MAX_EXPERT_USED],
+        id<MTLBuffer>               src1,
+        NSUInteger                  src1_off,
+        uint64_t                    src1_slot_stride,
+        id<MTLBuffer>               dst,
+        NSUInteger                  dst_off,
+        uint64_t                    dst_slot_stride,
+        uint32_t                    n_slots,
+        NSUInteger                  threadgroup_bytes,
+        NSUInteger                  nsg,
+        bool                        rows_per_group_is_nr0) {
+    if (!cb || !pipeline || !args || !src0 || !src0_off || !src1 || !dst ||
+        n_slots == 0 || n_slots > DS4_METAL_MAX_EXPERT_USED ||
+        args->ne00 <= 0 || args->ne01 <= 0 ||
+        args->nei0 != 1 || args->nei1 != 1 || args->ne02 != 1) {
+        return 0;
+    }
+    id<MTLBuffer> zero_ids = ds4_gpu_zero_selected_id_buffer();
+    if (!zero_ids) return 0;
+    for (uint32_t i = 0; i < n_slots; i++) {
+        if (!src0[i]) return 0;
+        if ((src1_slot_stride != 0 && i > (UINT64_MAX - src1_off) / src1_slot_stride) ||
+            (dst_slot_stride != 0 && i > (UINT64_MAX - dst_off) / dst_slot_stride)) {
+            return 0;
+        }
+        const NSUInteger src1_i =
+            src1_off + (NSUInteger)((uint64_t)i * src1_slot_stride);
+        const NSUInteger dst_i =
+            dst_off + (NSUInteger)((uint64_t)i * dst_slot_stride);
+        if (!ds4_gpu_encode_mul_mv_id(cb,
+                                      pipeline,
+                                      args,
+                                      src0[i],
+                                      src0_off[i],
+                                      src1,
+                                      src1_i,
+                                      dst,
+                                      dst_i,
+                                      zero_ids,
+                                      0,
+                                      threadgroup_bytes,
+                                      nsg,
+                                      rows_per_group_is_nr0)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int ds4_gpu_encode_attn_out_low_q8_direct(
         id<MTLCommandBuffer>        cb,
         id<MTLComputePipelineState> pipeline,
@@ -20879,8 +22681,13 @@ static int ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu(
     if (!cb || !pipeline || !args || !act || !entries || n_entries == 0 ||
         !gate_addrs || !up_addrs ||
         !src1 || !dst_a || !dst_b || !dst_mid || !ids || !weights ||
-        args->ne00 <= 0 || args->ne01 <= 0 || args->nei0 != 6 || args->nei1 <= 0 ||
+        args->ne00 <= 0 || args->ne01 <= 0 ||
+        args->nei0 <= 0 || args->nei0 > DS4_METAL_MAX_EXPERT_USED ||
+        args->nei1 <= 0 ||
         args->ne02 <= 0 || args->ne02 > 384) {
+        return 0;
+    }
+    if (n_entries < (uint32_t)args->nei0) {
         return 0;
     }
     for (uint32_t i = 0; i < n_entries; i++) {
@@ -20939,8 +22746,13 @@ static int ds4_gpu_encode_mul_mv_addr_q2_sum6(
         NSUInteger                  nsg) {
     if (!cb || !pipeline || !args || !entries || n_entries == 0 ||
         !addrs || !src1 || !dst || !ids ||
-        args->ne00 <= 0 || args->ne01 <= 0 || args->nei0 != 6 || args->nei1 <= 0 ||
+        args->ne00 <= 0 || args->ne01 <= 0 ||
+        args->nei0 <= 0 || args->nei0 > DS4_METAL_MAX_EXPERT_USED ||
+        args->nei1 <= 0 ||
         args->ne02 <= 0 || args->ne02 > 384) {
+        return 0;
+    }
+    if (n_entries < (uint32_t)args->nei0) {
         return 0;
     }
     for (uint32_t i = 0; i < n_entries; i++) {
@@ -20980,7 +22792,7 @@ static int ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(
         const ds4_gpu_mul_mv_id_args *args,
         const ds4_gpu_dsv4_moe_swiglu_weight_args *act,
         const ds4_gpu_stream_expert_split_args *split,
-        ds4_gpu_stream_expert_cache_entry * const entries[6],
+        ds4_gpu_stream_expert_cache_entry * const *entries,
         id<MTLBuffer>               gate_addrs,
         id<MTLBuffer>               up_addrs,
         id<MTLBuffer>               src1,
@@ -21001,16 +22813,19 @@ static int ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(
     if (!cb || !pipeline || !args || !act || !split || !entries ||
         !gate_addrs || !up_addrs || !src1 || !dst_a || !dst_b || !dst_mid ||
         !ids || !weights ||
-        args->ne00 <= 0 || args->ne01 <= 0 || args->nei0 != 6 || args->nei1 <= 0 ||
+        args->ne00 <= 0 || args->ne01 <= 0 ||
+        args->nei0 <= 0 || args->nei0 > DS4_METAL_MAX_EXPERT_USED ||
+        args->nei1 <= 0 ||
         args->ne02 <= 0 || args->ne02 > 384) {
         return 0;
     }
-    for (uint32_t i = 0; i < 6; i++) {
+    const uint32_t n_slots = (uint32_t)args->nei0;
+    for (uint32_t i = 0; i < n_slots; i++) {
         if ((split->active_mask & (1u << i)) == 0) continue;
         if (!entries[i] || !entries[i]->gate_buffer || !entries[i]->up_buffer) return 0;
     }
     if (!ds4_gpu_stream_expert_cache_mark_entries_inflight(entries,
-                                                           6,
+                                                           n_slots,
                                                            split->active_mask)) {
         return 0;
     }
@@ -21033,7 +22848,7 @@ static int ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(
     [enc setBuffer:dst_mid    offset:dst_mid_off atIndex:8];
     [enc setBuffer:ids        offset:ids_off     atIndex:9];
     [enc setBuffer:weights    offset:weights_off atIndex:10];
-    for (uint32_t i = 0; i < 6; i++) {
+    for (uint32_t i = 0; i < n_slots; i++) {
         if ((split->active_mask & (1u << i)) == 0) continue;
         [enc useResource:entries[i]->gate_buffer usage:MTLResourceUsageRead];
         [enc useResource:entries[i]->up_buffer usage:MTLResourceUsageRead];
@@ -21052,7 +22867,7 @@ static int ds4_gpu_encode_mul_mv_addr_q2_sum6_masked(
         id<MTLComputePipelineState> pipeline,
         const ds4_gpu_mul_mv_id_args *args,
         const ds4_gpu_stream_expert_split_args *split,
-        ds4_gpu_stream_expert_cache_entry * const entries[6],
+        ds4_gpu_stream_expert_cache_entry * const *entries,
         id<MTLBuffer>               addrs,
         id<MTLBuffer>               src1,
         NSUInteger                  src1_off,
@@ -21064,16 +22879,19 @@ static int ds4_gpu_encode_mul_mv_addr_q2_sum6_masked(
         NSUInteger                  nsg) {
     if (!cb || !pipeline || !args || !split || !entries || !addrs ||
         !src1 || !dst || !ids ||
-        args->ne00 <= 0 || args->ne01 <= 0 || args->nei0 != 6 || args->nei1 <= 0 ||
+        args->ne00 <= 0 || args->ne01 <= 0 ||
+        args->nei0 <= 0 || args->nei0 > DS4_METAL_MAX_EXPERT_USED ||
+        args->nei1 <= 0 ||
         args->ne02 <= 0 || args->ne02 > 384) {
         return 0;
     }
-    for (uint32_t i = 0; i < 6; i++) {
+    const uint32_t n_slots = (uint32_t)args->nei0;
+    for (uint32_t i = 0; i < n_slots; i++) {
         if ((split->active_mask & (1u << i)) == 0) continue;
         if (!entries[i] || !entries[i]->down_buffer) return 0;
     }
     if (!ds4_gpu_stream_expert_cache_mark_entries_inflight(entries,
-                                                           6,
+                                                           n_slots,
                                                            split->active_mask)) {
         return 0;
     }
@@ -21089,7 +22907,7 @@ static int ds4_gpu_encode_mul_mv_addr_q2_sum6_masked(
     [enc setBuffer:src1  offset:src1_off atIndex:3];
     [enc setBuffer:dst   offset:dst_off  atIndex:4];
     [enc setBuffer:ids   offset:ids_off  atIndex:5];
-    for (uint32_t i = 0; i < 6; i++) {
+    for (uint32_t i = 0; i < n_slots; i++) {
         if ((split->active_mask & (1u << i)) == 0) continue;
         [enc useResource:entries[i]->down_buffer usage:MTLResourceUsageRead];
     }
@@ -22284,6 +24102,403 @@ int ds4_gpu_router_select_tensor(
     return 1;
 }
 
+int ds4_gpu_glm_router_select_tensor(
+        ds4_gpu_tensor       *selected,
+        ds4_gpu_tensor       *weights,
+        ds4_gpu_tensor       *probs,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                bias_offset,
+        uint32_t                n_expert,
+        uint32_t                n_expert_used,
+        float                   expert_weight_scale,
+        bool                    has_bias,
+        const ds4_gpu_tensor *logits) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!selected || !weights || !probs || !logits || !model_map ||
+        n_expert == 0 || n_expert_used == 0 || n_expert_used > n_expert) {
+        return 0;
+    }
+
+    @autoreleasepool {
+        id<MTLBuffer> logitsbuf = ds4_gpu_tensor_buffer(logits);
+        id<MTLBuffer> selectedbuf = ds4_gpu_tensor_buffer(selected);
+        id<MTLBuffer> weightsbuf = ds4_gpu_tensor_buffer(weights);
+        id<MTLBuffer> probsbuf = ds4_gpu_tensor_buffer(probs);
+        const uint64_t expert_bytes = (uint64_t)n_expert * sizeof(float);
+        const uint64_t selected_bytes = (uint64_t)n_expert_used * sizeof(int32_t);
+        const uint64_t weights_bytes = (uint64_t)n_expert_used * sizeof(float);
+        if (!logitsbuf || !selectedbuf || !weightsbuf || !probsbuf ||
+            ds4_gpu_tensor_bytes(logits) < expert_bytes ||
+            ds4_gpu_tensor_bytes(probs) < expert_bytes ||
+            ds4_gpu_tensor_bytes(selected) < selected_bytes ||
+            ds4_gpu_tensor_bytes(weights) < weights_bytes) {
+            fprintf(stderr, "ds4: Metal GLM router select received undersized buffers\n");
+            return 0;
+        }
+
+        uint64_t bias_inner = 0;
+        id<MTLBuffer> biasbuf = nil;
+        NSUInteger bias_set_offset = 0;
+        if (has_bias) {
+            biasbuf = ds4_gpu_wrap_model_range(model_map,
+                                                model_size,
+                                                bias_offset,
+                                                expert_bytes,
+                                                &bias_inner);
+            if (!biasbuf) return 0;
+            bias_set_offset = (NSUInteger)bias_inner;
+        }
+
+        const bool had_batch = g_batch_cb != nil;
+        if (!had_batch && ds4_gpu_begin_commands() == 0) return 0;
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) {
+            if (!had_batch) (void)ds4_gpu_end_commands();
+            return 0;
+        }
+
+        id<MTLComputePipelineState> sigmoid_pipeline =
+            ds4_gpu_hot_pipeline(g_unary_sigmoid_pipeline,
+                                 "kernel_unary_f32_f32_4 sigmoid");
+        int ok = sigmoid_pipeline &&
+                 ds4_gpu_encode_unary_f32_rows(cb,
+                                                sigmoid_pipeline,
+                                                logitsbuf,
+                                                ds4_gpu_tensor_offset(logits),
+                                                probsbuf,
+                                                ds4_gpu_tensor_offset(probs),
+                                                n_expert,
+                                                1,
+                                                1,
+                                                0.0f,
+                                                0.0f);
+        if (ok) {
+            ds4_gpu_tensor *score_tensor = probs;
+            DS4MetalTensor *selection_view = nil;
+
+            if (has_bias) {
+                if (!ds4_gpu_ensure_scratch_buffer(&g_router_selection_buffer,
+                                                     &g_router_selection_bytes,
+                                                     (NSUInteger)expert_bytes,
+                                                     "ds4_glm_router_selection")) {
+                    ok = 0;
+                } else {
+                    ds4_gpu_bin_args add_args =
+                        ds4_gpu_make_bin_rows_args(n_expert, 1, n_expert);
+                    ok = ds4_gpu_encode_bin_f32_rows(cb,
+                                                       g_add_pipeline,
+                                                       &add_args,
+                                                       probsbuf,
+                                                       ds4_gpu_tensor_offset(probs),
+                                                       biasbuf,
+                                                       bias_set_offset,
+                                                       g_router_selection_buffer,
+                                                       0);
+                    if (ok) {
+                        selection_view = [DS4MetalTensor new];
+                        selection_view.buffer = g_router_selection_buffer;
+                        selection_view.offset = 0;
+                        selection_view.bytes = expert_bytes;
+                        selection_view.owner = 0;
+                        score_tensor = (__bridge ds4_gpu_tensor *)selection_view;
+                    }
+                }
+            }
+
+            if (ok) {
+                ok = ds4_gpu_indexer_topk_tensor(selected,
+                                                 score_tensor,
+                                                 n_expert,
+                                                 1,
+                                                 n_expert_used) != 0;
+            }
+        }
+        if (ok) {
+            ok = ds4_gpu_encode_get_rows_f32_router_weights(cb,
+                                                            probsbuf,
+                                                            ds4_gpu_tensor_offset(probs),
+                                                            selectedbuf,
+                                                            ds4_gpu_tensor_offset(selected),
+                                                            weightsbuf,
+                                                            ds4_gpu_tensor_offset(weights),
+                                                            n_expert,
+                                                            n_expert_used,
+                                                            1);
+        }
+        if (ok) {
+            if (!ds4_gpu_ensure_scratch_buffer(&g_router_weight_sum_buffer,
+                                                 &g_router_weight_sum_bytes,
+                                                 sizeof(float),
+                                                 "ds4_glm_router_weight_sum")) {
+                ok = 0;
+            }
+        }
+        if (ok) {
+            ok = ds4_gpu_encode_sum_rows_f32(cb,
+                                             weightsbuf,
+                                             ds4_gpu_tensor_offset(weights),
+                                             g_router_weight_sum_buffer,
+                                             0,
+                                             n_expert_used,
+                                             1);
+        }
+        if (ok) {
+            ok = ds4_gpu_encode_unary_f32_rows(cb,
+                                               g_unary_clamp_pipeline,
+                                               g_router_weight_sum_buffer,
+                                               0,
+                                               g_router_weight_sum_buffer,
+                                               0,
+                                               1,
+                                               1,
+                                               0,
+                                               1.0e-20f,
+                                               ds4_gpu_positive_infinity());
+        }
+        if (ok) {
+            ds4_gpu_bin_args div_args =
+                ds4_gpu_make_bin_rowwise_scalar_args(n_expert_used, 1);
+            ok = ds4_gpu_encode_bin_f32_rows(cb,
+                                             g_bin_div_row_pipeline,
+                                             &div_args,
+                                             weightsbuf,
+                                             ds4_gpu_tensor_offset(weights),
+                                             g_router_weight_sum_buffer,
+                                             0,
+                                             weightsbuf,
+                                             ds4_gpu_tensor_offset(weights));
+        }
+        if (ok) {
+            ds4_gpu_bin_args scale_args =
+                ds4_gpu_make_bin_rows_args(n_expert_used, 1, 1);
+            const float scale = expert_weight_scale;
+            id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+            [enc setComputePipelineState:g_bin_mul_scalar_pipeline];
+            [enc setBytes:&scale_args length:sizeof(scale_args) atIndex:0];
+            [enc setBuffer:weightsbuf offset:ds4_gpu_tensor_offset(weights) atIndex:1];
+            [enc setBytes:&scale length:sizeof(scale) atIndex:2];
+            [enc setBuffer:weightsbuf offset:ds4_gpu_tensor_offset(weights) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)scale_args.ne1,
+                                                  (NSUInteger)scale_args.ne2,
+                                                  (NSUInteger)scale_args.ne3)
+                 threadsPerThreadgroup:MTLSizeMake(ds4_gpu_bin_threads(n_expert_used,
+                                                                        g_bin_mul_scalar_pipeline),
+                                                   1,
+                                                   1)];
+            ds4_gpu_end_compute_encoder(cb, enc);
+        }
+
+        if (!had_batch) {
+            ok = ds4_gpu_end_commands() != 0 && ok;
+        }
+        if (!ok) return 0;
+    }
+
+    return 1;
+}
+
+int ds4_gpu_glm_router_select_batch_tensor(
+        ds4_gpu_tensor       *selected,
+        ds4_gpu_tensor       *weights,
+        ds4_gpu_tensor       *probs,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                bias_offset,
+        uint32_t                n_expert,
+        uint32_t                n_expert_used,
+        float                   expert_weight_scale,
+        bool                    has_bias,
+        const ds4_gpu_tensor *logits,
+        uint32_t                n_tokens) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!selected || !weights || !probs || !logits || !model_map ||
+        n_expert == 0 || n_expert_used == 0 || n_expert_used > n_expert ||
+        n_tokens == 0) {
+        return 0;
+    }
+
+    @autoreleasepool {
+        id<MTLBuffer> logitsbuf = ds4_gpu_tensor_buffer(logits);
+        id<MTLBuffer> selectedbuf = ds4_gpu_tensor_buffer(selected);
+        id<MTLBuffer> weightsbuf = ds4_gpu_tensor_buffer(weights);
+        id<MTLBuffer> probsbuf = ds4_gpu_tensor_buffer(probs);
+        const uint64_t probs_bytes = (uint64_t)n_tokens * n_expert * sizeof(float);
+        const uint64_t selected_bytes = (uint64_t)n_tokens * n_expert_used * sizeof(int32_t);
+        const uint64_t weights_bytes = (uint64_t)n_tokens * n_expert_used * sizeof(float);
+        if (!logitsbuf || !selectedbuf || !weightsbuf || !probsbuf ||
+            ds4_gpu_tensor_bytes(logits) < probs_bytes ||
+            ds4_gpu_tensor_bytes(probs) < probs_bytes ||
+            ds4_gpu_tensor_bytes(selected) < selected_bytes ||
+            ds4_gpu_tensor_bytes(weights) < weights_bytes) {
+            fprintf(stderr, "ds4: Metal GLM router batch select received undersized buffers\n");
+            return 0;
+        }
+
+        uint64_t bias_inner = 0;
+        id<MTLBuffer> biasbuf = nil;
+        NSUInteger bias_set_offset = 0;
+        if (has_bias) {
+            const uint64_t bias_bytes = (uint64_t)n_expert * sizeof(float);
+            biasbuf = ds4_gpu_wrap_model_range(model_map,
+                                                model_size,
+                                                bias_offset,
+                                                bias_bytes,
+                                                &bias_inner);
+            if (!biasbuf) return 0;
+            bias_set_offset = (NSUInteger)bias_inner;
+        }
+
+        const bool had_batch = g_batch_cb != nil;
+        if (!had_batch && ds4_gpu_begin_commands() == 0) return 0;
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) {
+            if (!had_batch) (void)ds4_gpu_end_commands();
+            return 0;
+        }
+
+        id<MTLComputePipelineState> sigmoid_pipeline =
+            ds4_gpu_hot_pipeline(g_unary_sigmoid_pipeline,
+                                 "kernel_unary_f32_f32_4 sigmoid");
+        int ok = sigmoid_pipeline &&
+                 ds4_gpu_encode_unary_f32_rows(cb,
+                                                sigmoid_pipeline,
+                                                logitsbuf,
+                                                ds4_gpu_tensor_offset(logits),
+                                                probsbuf,
+                                                ds4_gpu_tensor_offset(probs),
+                                                n_expert,
+                                                n_tokens,
+                                                1,
+                                                0.0f,
+                                                0.0f);
+        if (ok) {
+            ds4_gpu_tensor *score_tensor = probs;
+            DS4MetalTensor *selection_view = nil;
+
+            if (has_bias) {
+                if (!ds4_gpu_ensure_scratch_buffer(&g_router_selection_buffer,
+                                                     &g_router_selection_bytes,
+                                                     (NSUInteger)probs_bytes,
+                                                     "ds4_glm_router_batch_selection")) {
+                    ok = 0;
+                } else {
+                    ds4_gpu_bin_args add_args =
+                        ds4_gpu_make_bin_rows_args(n_expert, n_tokens, n_expert);
+                    ok = ds4_gpu_encode_bin_f32_rows(cb,
+                                                       g_add_pipeline,
+                                                       &add_args,
+                                                       probsbuf,
+                                                       ds4_gpu_tensor_offset(probs),
+                                                       biasbuf,
+                                                       bias_set_offset,
+                                                       g_router_selection_buffer,
+                                                       0);
+                    if (ok) {
+                        selection_view = [DS4MetalTensor new];
+                        selection_view.buffer = g_router_selection_buffer;
+                        selection_view.offset = 0;
+                        selection_view.bytes = probs_bytes;
+                        selection_view.owner = 0;
+                        score_tensor = (__bridge ds4_gpu_tensor *)selection_view;
+                    }
+                }
+            }
+
+            if (ok) {
+                ok = ds4_gpu_indexer_topk_tensor(selected,
+                                                 score_tensor,
+                                                 n_expert,
+                                                 n_tokens,
+                                                 n_expert_used) != 0;
+            }
+        }
+        if (ok) {
+            ok = ds4_gpu_encode_get_rows_f32_router_weights(cb,
+                                                            probsbuf,
+                                                            ds4_gpu_tensor_offset(probs),
+                                                            selectedbuf,
+                                                            ds4_gpu_tensor_offset(selected),
+                                                            weightsbuf,
+                                                            ds4_gpu_tensor_offset(weights),
+                                                            n_expert,
+                                                            n_expert_used,
+                                                            n_tokens);
+        }
+        if (ok) {
+            if (!ds4_gpu_ensure_scratch_buffer(&g_router_weight_sum_buffer,
+                                                 &g_router_weight_sum_bytes,
+                                                 (NSUInteger)n_tokens * sizeof(float),
+                                                 "ds4_glm_router_batch_weight_sum")) {
+                ok = 0;
+            }
+        }
+        if (ok) {
+            ok = ds4_gpu_encode_sum_rows_f32(cb,
+                                             weightsbuf,
+                                             ds4_gpu_tensor_offset(weights),
+                                             g_router_weight_sum_buffer,
+                                             0,
+                                             n_expert_used,
+                                             n_tokens);
+        }
+        if (ok) {
+            ok = ds4_gpu_encode_unary_f32_rows(cb,
+                                               g_unary_clamp_pipeline,
+                                               g_router_weight_sum_buffer,
+                                               0,
+                                               g_router_weight_sum_buffer,
+                                               0,
+                                               1,
+                                               n_tokens,
+                                               0,
+                                               1.0e-20f,
+                                               ds4_gpu_positive_infinity());
+        }
+        if (ok) {
+            ds4_gpu_bin_args div_args =
+                ds4_gpu_make_bin_rowwise_scalar_args(n_expert_used, n_tokens);
+            ok = ds4_gpu_encode_bin_f32_rows(cb,
+                                             g_bin_div_row_pipeline,
+                                             &div_args,
+                                             weightsbuf,
+                                             ds4_gpu_tensor_offset(weights),
+                                             g_router_weight_sum_buffer,
+                                             0,
+                                             weightsbuf,
+                                             ds4_gpu_tensor_offset(weights));
+        }
+        if (ok) {
+            ds4_gpu_bin_args scale_args =
+                ds4_gpu_make_bin_rows_args(n_expert_used, n_tokens, 1);
+            const float scale = expert_weight_scale;
+            id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+            [enc setComputePipelineState:g_bin_mul_scalar_pipeline];
+            [enc setBytes:&scale_args length:sizeof(scale_args) atIndex:0];
+            [enc setBuffer:weightsbuf offset:ds4_gpu_tensor_offset(weights) atIndex:1];
+            [enc setBytes:&scale length:sizeof(scale) atIndex:2];
+            [enc setBuffer:weightsbuf offset:ds4_gpu_tensor_offset(weights) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)scale_args.ne1,
+                                                  (NSUInteger)scale_args.ne2,
+                                                  (NSUInteger)scale_args.ne3)
+                 threadsPerThreadgroup:MTLSizeMake(ds4_gpu_bin_threads(n_expert_used,
+                                                                        g_bin_mul_scalar_pipeline),
+                                                   1,
+                                                   1)];
+            ds4_gpu_end_compute_encoder(cb, enc);
+        }
+
+        if (!had_batch) {
+            ok = ds4_gpu_end_commands() != 0 && ok;
+        }
+        if (!ok) return 0;
+    }
+
+    return 1;
+}
+
 int ds4_gpu_router_select_batch_tensor(
         ds4_gpu_tensor       *selected,
         ds4_gpu_tensor       *weights,
@@ -22380,8 +24595,207 @@ int ds4_gpu_router_select_batch_tensor(
     return 1;
 }
 
+static int ds4_gpu_compact_selected_moe_enabled(
+        uint32_t gate_type,
+        uint32_t down_type,
+        uint32_t n_total_expert,
+        uint32_t n_expert) {
+    if (getenv("DS4_METAL_DISABLE_COMPACT_SELECTED_MOE") != NULL ||
+        getenv("DS4_GLM_DSA_DISABLE_BACKEND_MOE_COMPACT") != NULL ||
+        getenv("DS4_GLM_DSA_BACKEND_MOE_FULL_MAP") != NULL) {
+        return 0;
+    }
+    return (gate_type == DS4_METAL_TENSOR_IQ2_XXS ||
+            gate_type == DS4_METAL_TENSOR_Q2_K) &&
+           down_type == DS4_METAL_TENSOR_Q2_K &&
+           n_total_expert >= n_expert &&
+           n_expert > 6 &&
+           n_expert <= DS4_METAL_MAX_EXPERT_USED;
+}
+
+static int ds4_gpu_compact_selected_moe_prepare(
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                gate_offset,
+        uint64_t                up_offset,
+        uint64_t                down_offset,
+        uint64_t                gate_expert_bytes,
+        uint64_t                down_expert_bytes,
+        const ds4_gpu_tensor   *selected,
+        uint32_t                n_total_expert,
+        uint32_t                n_expert,
+        uint32_t                layer_index,
+        id<MTLBuffer>          *gate_buf,
+        id<MTLBuffer>          *up_buf,
+        id<MTLBuffer>          *down_buf,
+        id<MTLBuffer>          *selected_exec_buf,
+        NSUInteger             *selected_exec_off) {
+    if (!model_map || model_size == 0 || !selected ||
+        !gate_buf || !up_buf || !down_buf ||
+        !selected_exec_buf || !selected_exec_off ||
+        n_total_expert == 0 ||
+        n_expert == 0 ||
+        n_expert > DS4_METAL_MAX_EXPERT_USED ||
+        gate_expert_bytes == 0 ||
+        down_expert_bytes == 0 ||
+        (uint64_t)n_expert > UINT64_MAX / gate_expert_bytes ||
+        (uint64_t)n_expert > UINT64_MAX / down_expert_bytes) {
+        return 0;
+    }
+
+    const uint64_t gate_bytes64 = (uint64_t)n_expert * gate_expert_bytes;
+    const uint64_t down_bytes64 = (uint64_t)n_expert * down_expert_bytes;
+    const uint64_t selected_bytes64 = (uint64_t)n_expert * sizeof(int32_t);
+    if (gate_bytes64 > (uint64_t)NSUIntegerMax ||
+        down_bytes64 > (uint64_t)NSUIntegerMax ||
+        selected_bytes64 > (uint64_t)NSUIntegerMax) {
+        fprintf(stderr, "ds4: Metal compact selected MoE buffer size overflow\n");
+        return 0;
+    }
+
+    int32_t selected_ids[DS4_METAL_MAX_EXPERT_USED] = { 0 };
+    const char *selected_source = "readback";
+    const int replayed_selected_ids =
+        ds4_gpu_moe_selected_trace_replay(selected_ids, n_expert);
+    if (replayed_selected_ids < 0) {
+        return 0;
+    } else if (replayed_selected_ids > 0) {
+        selected_source = "replay";
+        g_routed_moe_selected_override_n = 0;
+    } else if (g_routed_moe_selected_override_n == n_expert) {
+        memcpy(selected_ids,
+               g_routed_moe_selected_override,
+               (size_t)n_expert * sizeof(selected_ids[0]));
+        selected_source = "override";
+        g_routed_moe_selected_override_n = 0;
+    } else {
+        g_routed_moe_selected_override_n = 0;
+        if (ds4_gpu_tensor_read(selected,
+                                0,
+                                selected_ids,
+                                selected_bytes64) == 0) {
+            return 0;
+        }
+    }
+
+    int32_t compact_ids[DS4_METAL_MAX_EXPERT_USED] = { 0 };
+    for (uint32_t i = 0; i < n_expert; i++) {
+        if (selected_ids[i] < 0 ||
+            (uint32_t)selected_ids[i] >= n_total_expert) {
+            fprintf(stderr,
+                    "ds4: Metal compact selected MoE expert id %d is outside 0..%u\n",
+                    selected_ids[i],
+                    n_total_expert);
+            return 0;
+        }
+        compact_ids[i] = (int32_t)i;
+    }
+
+    ds4_gpu_stream_expert_cache_note_selected_hotness(layer_index,
+                                                      selected_ids,
+                                                      n_expert);
+    if (!ds4_gpu_moe_selected_trace_record(selected_ids, n_expert) ||
+        !ds4_gpu_moe_selected_hotlist_record(layer_index,
+                                             selected_ids,
+                                             n_expert,
+                                             n_total_expert)) {
+        return 0;
+    }
+
+    const NSUInteger gate_bytes = (NSUInteger)gate_bytes64;
+    const NSUInteger down_bytes = (NSUInteger)down_bytes64;
+    const NSUInteger selected_bytes = (NSUInteger)selected_bytes64;
+    if (!ds4_gpu_ensure_shared_buffer(&g_moe_compact_gate_slots_buffer,
+                                      &g_moe_compact_gate_slots_bytes,
+                                      gate_bytes,
+                                      "ds4_moe_compact_gate_slots") ||
+        !ds4_gpu_ensure_shared_buffer(&g_moe_compact_up_slots_buffer,
+                                      &g_moe_compact_up_slots_bytes,
+                                      gate_bytes,
+                                      "ds4_moe_compact_up_slots") ||
+        !ds4_gpu_ensure_shared_buffer(&g_moe_compact_down_slots_buffer,
+                                      &g_moe_compact_down_slots_bytes,
+                                      down_bytes,
+                                      "ds4_moe_compact_down_slots") ||
+        !ds4_gpu_ensure_shared_buffer(&g_moe_compact_selected_buffer,
+                                      &g_moe_compact_selected_bytes,
+                                      selected_bytes,
+                                      "ds4_moe_compact_selected_ids")) {
+        return 0;
+    }
+
+    uint8_t *gate_dst = (uint8_t *)[g_moe_compact_gate_slots_buffer contents];
+    uint8_t *up_dst = (uint8_t *)[g_moe_compact_up_slots_buffer contents];
+    uint8_t *down_dst = (uint8_t *)[g_moe_compact_down_slots_buffer contents];
+    if (!gate_dst || !up_dst || !down_dst) return 0;
+
+    const uint8_t *base = (const uint8_t *)model_map;
+    for (uint32_t i = 0; i < n_expert; i++) {
+        const uint64_t expert_id = (uint64_t)(uint32_t)selected_ids[i];
+        if (expert_id > UINT64_MAX / gate_expert_bytes ||
+            expert_id > UINT64_MAX / down_expert_bytes) {
+            fprintf(stderr, "ds4: Metal compact selected MoE expert offset overflow\n");
+            return 0;
+        }
+        const uint64_t gate_rel = expert_id * gate_expert_bytes;
+        const uint64_t down_rel = expert_id * down_expert_bytes;
+        if (gate_rel > UINT64_MAX - gate_offset ||
+            gate_rel > UINT64_MAX - up_offset ||
+            down_rel > UINT64_MAX - down_offset) {
+            fprintf(stderr, "ds4: Metal compact selected MoE expert offset overflow\n");
+            return 0;
+        }
+        const uint64_t gate_abs = gate_offset + gate_rel;
+        const uint64_t up_abs = up_offset + gate_rel;
+        const uint64_t down_abs = down_offset + down_rel;
+        if (gate_abs > model_size || gate_expert_bytes > model_size - gate_abs ||
+            up_abs > model_size || gate_expert_bytes > model_size - up_abs ||
+            down_abs > model_size || down_expert_bytes > model_size - down_abs) {
+            fprintf(stderr, "ds4: Metal compact selected MoE expert range is outside the mapped model\n");
+            return 0;
+        }
+        memcpy(gate_dst + (uint64_t)i * gate_expert_bytes,
+               base + gate_abs,
+               (size_t)gate_expert_bytes);
+        memcpy(up_dst + (uint64_t)i * gate_expert_bytes,
+               base + up_abs,
+               (size_t)gate_expert_bytes);
+        memcpy(down_dst + (uint64_t)i * down_expert_bytes,
+               base + down_abs,
+               (size_t)down_expert_bytes);
+    }
+
+    memcpy([g_moe_compact_selected_buffer contents],
+           compact_ids,
+           selected_bytes);
+    [g_moe_compact_gate_slots_buffer didModifyRange:NSMakeRange(0, gate_bytes)];
+    [g_moe_compact_up_slots_buffer didModifyRange:NSMakeRange(0, gate_bytes)];
+    [g_moe_compact_down_slots_buffer didModifyRange:NSMakeRange(0, down_bytes)];
+    [g_moe_compact_selected_buffer didModifyRange:NSMakeRange(0, selected_bytes)];
+
+    if (getenv("DS4_METAL_COMPACT_SELECTED_MOE_PROFILE") != NULL ||
+        getenv("DS4_GLM_DSA_BACKEND_MOE_COMPACT_PROFILE") != NULL) {
+        fprintf(stderr,
+                "ds4: Metal compact selected MoE layer=%u ids=%s experts=%u "
+                "expert_gate=%.2f MiB expert_down=%.2f MiB copied=%.2f MiB\n",
+                layer_index,
+                selected_source,
+                n_expert,
+                ds4_gpu_mib(gate_expert_bytes),
+                ds4_gpu_mib(down_expert_bytes),
+                ds4_gpu_mib(gate_bytes64 + gate_bytes64 + down_bytes64));
+    }
+
+    *gate_buf = g_moe_compact_gate_slots_buffer;
+    *up_buf = g_moe_compact_up_slots_buffer;
+    *down_buf = g_moe_compact_down_slots_buffer;
+    *selected_exec_buf = g_moe_compact_selected_buffer;
+    *selected_exec_off = 0;
+    return 1;
+}
+
 int ds4_gpu_routed_moe_set_selected_override(const int32_t *selected, uint32_t n_selected) {
-    if (n_selected > 6 || (!selected && n_selected != 0)) return 0;
+    if (n_selected > DS4_METAL_MAX_EXPERT_USED || (!selected && n_selected != 0)) return 0;
     for (uint32_t i = 0; i < n_selected; i++) {
         g_routed_moe_selected_override[i] = selected[i];
     }
@@ -22418,7 +24832,7 @@ int ds4_gpu_routed_moe_one_tensor(
         uint32_t                layer_index) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!out || !gate || !up || !mid || !x || !model_map || !selected || !weights ||
-        n_total_expert == 0 || n_expert == 0 || n_expert > 6 ||
+        n_total_expert == 0 || n_expert == 0 || n_expert > DS4_METAL_MAX_EXPERT_USED ||
         gate_expert_bytes == 0 || down_expert_bytes == 0 ||
         gate_row_bytes == 0 || down_row_bytes == 0) {
         return 0;
@@ -22471,28 +24885,40 @@ int ds4_gpu_routed_moe_one_tensor(
         id<MTLBuffer> gate_buf = nil;
         id<MTLBuffer> up_buf = nil;
         id<MTLBuffer> down_buf = nil;
-        __unsafe_unretained id<MTLBuffer> gate_slot_bufs[6] = { nil, nil, nil, nil, nil, nil };
-        __unsafe_unretained id<MTLBuffer> up_slot_bufs[6] = { nil, nil, nil, nil, nil, nil };
-        __unsafe_unretained id<MTLBuffer> down_slot_bufs[6] = { nil, nil, nil, nil, nil, nil };
-        ds4_gpu_stream_expert_cache_entry *stream_slot_entries[6] = {
-            NULL, NULL, NULL, NULL, NULL, NULL
-        };
-        NSUInteger gate_slot_offsets[6] = { 0, 0, 0, 0, 0, 0 };
-        NSUInteger up_slot_offsets[6] = { 0, 0, 0, 0, 0, 0 };
-        NSUInteger down_slot_offsets[6] = { 0, 0, 0, 0, 0, 0 };
-        uint64_t stream_gate_abs_offsets[6] = { 0, 0, 0, 0, 0, 0 };
-        uint64_t stream_up_abs_offsets[6] = { 0, 0, 0, 0, 0, 0 };
-        uint64_t stream_down_abs_offsets[6] = { 0, 0, 0, 0, 0, 0 };
+        __unsafe_unretained id<MTLBuffer>
+            gate_slot_bufs[DS4_METAL_MAX_EXPERT_USED] = { nil };
+        __unsafe_unretained id<MTLBuffer>
+            up_slot_bufs[DS4_METAL_MAX_EXPERT_USED] = { nil };
+        __unsafe_unretained id<MTLBuffer>
+            down_slot_bufs[DS4_METAL_MAX_EXPERT_USED] = { nil };
+        ds4_gpu_stream_expert_cache_entry
+            *stream_slot_entries[DS4_METAL_MAX_EXPERT_USED] = { NULL };
+        NSUInteger gate_slot_offsets[DS4_METAL_MAX_EXPERT_USED] = { 0 };
+        NSUInteger up_slot_offsets[DS4_METAL_MAX_EXPERT_USED] = { 0 };
+        NSUInteger down_slot_offsets[DS4_METAL_MAX_EXPERT_USED] = { 0 };
+        uint64_t stream_gate_abs_offsets[DS4_METAL_MAX_EXPERT_USED] = { 0 };
+        uint64_t stream_up_abs_offsets[DS4_METAL_MAX_EXPERT_USED] = { 0 };
+        uint64_t stream_down_abs_offsets[DS4_METAL_MAX_EXPERT_USED] = { 0 };
         id<MTLBuffer> stream_gate_addr_buf = nil;
         id<MTLBuffer> stream_up_addr_buf = nil;
         id<MTLBuffer> stream_down_addr_buf = nil;
+        ds4_gpu_stream_expert_cache_entry
+            *stream_layer_entries[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT] = { NULL };
+        uint32_t stream_layer_entry_count = 0;
         bool use_stream_expert_addr_table = false;
         bool use_stream_expert_masked_addr_table = false;
         bool use_stream_compact_addr_table = false;
+        bool use_generic_q2_addr_table = false;
         bool use_stream_expert_cache = false;
         bool use_stream_expert_split_candidate = false;
         bool use_stream_expert_split_deferred = false;
         bool stream_expert_split_completed = false;
+        bool stream_expert_speculative_pair_encoded = false;
+        bool stream_expert_speculative_down_encoded = false;
+        bool stream_expert_use_layer_resources = false;
+        uint64_t stream_expert_speculative_selected_event = 0;
+        bool generic_q2_pair_swiglu = false;
+        bool generic_q2_down_addr_sum = false;
         uint32_t stream_expert_resident_mask = 0;
         uint32_t stream_expert_missing_mask = 0;
         __unsafe_unretained id<MTLBuffer> gate_group6_bufs[6] = { nil, nil, nil, nil, nil, nil };
@@ -22517,7 +24943,7 @@ int ds4_gpu_routed_moe_one_tensor(
         DS4MetalQ4ExpertTable *up_table = nil;
         DS4MetalQ4ExpertTable *down_table = nil;
         id q4_table_layer_residency = nil;
-        int32_t selected_ids[6] = { 0, 0, 0, 0, 0, 0 };
+        int32_t selected_ids[DS4_METAL_MAX_EXPERT_USED] = { 0 };
 
         const uint32_t n_tokens = 1;
         const uint32_t pair_rows = n_tokens * n_expert;
@@ -22548,7 +24974,14 @@ int ds4_gpu_routed_moe_one_tensor(
             ds4_gpu_make_mul_mv_id_args(expert_mid_dim, out_dim, n_total_expert,
                                           down_row_bytes, down_expert_bytes,
                                           n_expert, n_expert, n_tokens, down_nr0);
-
+        const ds4_gpu_mul_mv_id_args gate_slot_args =
+            ds4_gpu_make_mul_mv_id_args(expert_in_dim, expert_mid_dim, 1,
+                                        gate_row_bytes, gate_expert_bytes,
+                                        1, 1, 1, gate_nr0);
+        const ds4_gpu_mul_mv_id_args down_slot_args =
+            ds4_gpu_make_mul_mv_id_args(expert_mid_dim, out_dim, 1,
+                                        down_row_bytes, down_expert_bytes,
+                                        1, 1, 1, down_nr0);
         const NSUInteger gate_smem = ds4_gpu_routed_mv_smem(gate_type);
         const NSUInteger down_smem = ds4_gpu_routed_mv_smem(down_type);
         int ok = 1;
@@ -22797,6 +25230,10 @@ int ds4_gpu_routed_moe_one_tensor(
             g_moe_mul_mv_slots6_q4_k_pair_swiglu_pipeline != nil &&
             g_moe_mul_mv_slots6_q4_k_sum6_pipeline != nil &&
             enable_q4_gather_slots;
+        const int selected_stream_expert_cache_size_known =
+            g_ssd_streaming_mode ?
+            ds4_gpu_stream_expert_cache_note_expert_size(gate_expert_bytes,
+                                                         down_expert_bytes) : 0;
         const bool use_q4_selected_slots =
             !use_q4_grouped_experts &&
             !use_q4_group6_experts &&
@@ -22831,7 +25268,31 @@ int ds4_gpu_routed_moe_one_tensor(
             g_moe_mul_mv_slots6_iq2_xxs_pair_swiglu_pipeline != nil &&
             g_moe_mul_mv_slots6_q2_k_sum6_pipeline != nil &&
             getenv("DS4_METAL_DISABLE_IQ2_SELECTED_EXPERT_VIEWS") == NULL;
-        const bool use_selected_slots = use_q4_selected_slots || use_iq2_selected_slots;
+	        const bool use_generic_selected_slots =
+	            !use_q4_selected_slots &&
+	            !use_iq2_selected_slots &&
+	            g_ssd_streaming_mode &&
+	            gate_type == DS4_METAL_TENSOR_Q2_K &&
+	            down_type == DS4_METAL_TENSOR_Q2_K &&
+	            n_tokens == 1 &&
+	            n_expert <= DS4_METAL_MAX_EXPERT_USED &&
+	            selected_stream_expert_cache_size_known &&
+            ds4_gpu_stream_expert_cache_effective_cap(layer_index,
+                                                      n_total_expert,
+                                                      n_expert) != 0 &&
+            gate_mv_pipeline != nil &&
+            down_mv_pipeline != nil &&
+            getenv("DS4_METAL_DISABLE_GENERIC_SELECTED_EXPERT_VIEWS") == NULL;
+        const bool use_selected_slots =
+            use_q4_selected_slots ||
+            use_iq2_selected_slots ||
+            use_generic_selected_slots;
+        const bool use_compact_selected_moe =
+            !use_selected_slots &&
+            ds4_gpu_compact_selected_moe_enabled(gate_type,
+                                                 down_type,
+                                                 n_total_expert,
+                                                 n_expert);
         id<MTLComputePipelineState> slots_pair_swiglu_pipeline =
             use_iq2_selected_slots ? g_moe_mul_mv_slots6_iq2_xxs_pair_swiglu_pipeline :
             g_moe_mul_mv_slots6_q4_k_pair_swiglu_pipeline;
@@ -22857,9 +25318,12 @@ int ds4_gpu_routed_moe_one_tensor(
             use_selected_slots &&
             selected_profile_env != NULL &&
             selected_profile_layer_match;
-        const bool q4_selected_shared_event =
-            use_q4_selected_slots &&
-            getenv("DS4_METAL_Q4_SELECTED_SHARED_EVENT") != NULL;
+        const bool selected_shared_event =
+            use_selected_slots &&
+            ((use_q4_selected_slots &&
+              getenv("DS4_METAL_Q4_SELECTED_SHARED_EVENT") != NULL) ||
+             getenv("DS4_METAL_SELECTED_SHARED_EVENT") != NULL) &&
+            getenv("DS4_METAL_DISABLE_SELECTED_SHARED_EVENT") == NULL;
         const bool q4_selected_base_views =
             use_q4_selected_slots &&
             getenv("DS4_METAL_Q4_SELECTED_USE_BASE_VIEWS") != NULL &&
@@ -22871,10 +25335,32 @@ int ds4_gpu_routed_moe_one_tensor(
         const char *q4_selected_view_mode =
             q4_selected_base_views ? "base" :
             (q4_selected_transient_views ? "transient" : "cached");
-        if (!use_selected_slots) {
+        if (!use_selected_slots && !use_compact_selected_moe) {
             g_routed_moe_selected_override_n = 0;
         }
-        if (use_q4_expert_address_table) {
+        if (use_compact_selected_moe) {
+            if (!ds4_gpu_compact_selected_moe_prepare(model_map,
+                                                      model_size,
+                                                      gate_offset,
+                                                      up_offset,
+                                                      down_offset,
+                                                      gate_expert_bytes,
+                                                      down_expert_bytes,
+                                                      selected,
+                                                      n_total_expert,
+                                                      n_expert,
+                                                      layer_index,
+                                                      &gate_buf,
+                                                      &up_buf,
+                                                      &down_buf,
+                                                      &selected_exec_buf,
+                                                      &selected_exec_off)) {
+                return 0;
+            }
+            gate_inner = 0;
+            up_inner = 0;
+            down_inner = 0;
+        } else if (use_q4_expert_address_table) {
             gate_table = ds4_gpu_q4_expert_address_table(model_map,
                                                          model_size,
                                                          gate_offset,
@@ -23149,6 +25635,16 @@ int ds4_gpu_routed_moe_one_tensor(
             double selected_t0 = selected_timing ? ds4_gpu_now_ms() : 0.0;
             double selected_read_ms = 0.0;
             double selected_wrap_ms = 0.0;
+            double selected_read_wait_ms = 0.0;
+            double selected_read_copy_ms = 0.0;
+            double selected_read_restart_ms = 0.0;
+            double selected_bind_ids_ms = 0.0;
+            double selected_bind_begin_load_ms = 0.0;
+            double selected_bind_missing_load_ms = 0.0;
+            double selected_bind_missing_slot_ms = 0.0;
+            double selected_bind_prune_ms = 0.0;
+            double selected_bind_addr_ms = 0.0;
+            double selected_bind_exec_ids_ms = 0.0;
             uint64_t selected_cache_hits0 = g_stream_expert_cache_hits;
             uint64_t selected_cache_misses0 = g_stream_expert_cache_misses;
             uint64_t selected_cache_wraps0 = g_stream_expert_cache_wraps;
@@ -23156,9 +25652,6 @@ int ds4_gpu_routed_moe_one_tensor(
             const char *selected_id_source = "readback";
             bool selected_ids_available = true;
             bool selected_exec_ids_from_host = false;
-            const int stream_expert_cache_size_known =
-                ds4_gpu_stream_expert_cache_note_expert_size(gate_expert_bytes,
-                                                             down_expert_bytes);
             const bool use_iq2_full_expert_addr_table =
                 use_iq2_selected_slots &&
                 ds4_gpu_stream_full_expert_addr_table_requested() &&
@@ -23166,8 +25659,9 @@ int ds4_gpu_routed_moe_one_tensor(
                 g_moe_mul_mv_addr_q2_k_sum6_pipeline != nil;
             use_stream_expert_cache =
                 !use_iq2_full_expert_addr_table &&
-                (use_iq2_selected_slots || use_q4_selected_slots) &&
-                stream_expert_cache_size_known &&
+                (use_iq2_selected_slots || use_q4_selected_slots ||
+                 use_generic_selected_slots) &&
+                selected_stream_expert_cache_size_known &&
                 ds4_gpu_stream_expert_cache_effective_cap(layer_index,
                                                           n_total_expert,
                                                           n_expert) != 0;
@@ -23182,23 +25676,35 @@ int ds4_gpu_routed_moe_one_tensor(
                 !ds4_gpu_stream_expert_masked_addr_requested() &&
                 g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_pipeline != nil &&
                 g_moe_mul_mv_addr_q2_k_sum6_pipeline != nil;
-            use_stream_expert_split_candidate =
+            const bool use_iq2_stream_split_candidate =
                 use_stream_expert_cache &&
                 use_iq2_selected_slots &&
                 !use_stream_compact_addr &&
                 stream_split_ready &&
                 g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_masked_pipeline != nil &&
                 g_moe_mul_mv_addr_q2_k_sum6_masked_pipeline != nil;
-            const bool use_stream_hit_validator =
+            const bool use_generic_q2_stream_split_candidate =
                 use_stream_expert_cache &&
-                use_iq2_selected_slots &&
-                ds4_gpu_stream_expert_hit_validator_requested() &&
-                g_moe_stream_expert_cache_validate_pipeline != nil &&
-                g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_pipeline != nil &&
-                g_moe_mul_mv_addr_q2_k_sum6_pipeline != nil &&
-                ds4_gpu_stream_expert_cache_addr_buffers(layer_index,
-                                                         &stream_gate_addr_buf,
-                                                         &stream_up_addr_buf,
+                use_generic_selected_slots &&
+                stream_split_ready &&
+                g_moe_mul_mv_addr_q2_k_pair_swiglu_masked_pipeline != nil &&
+                g_moe_mul_mv_addr_q2_k_sum6_masked_pipeline != nil;
+            use_stream_expert_split_candidate =
+                use_iq2_stream_split_candidate ||
+                use_generic_q2_stream_split_candidate;
+	            const bool use_stream_hit_validator =
+	                use_stream_expert_cache &&
+	                (use_iq2_selected_slots || use_generic_selected_slots) &&
+	                ds4_gpu_stream_expert_hit_validator_requested() &&
+	                g_moe_stream_expert_cache_validate_pipeline != nil &&
+	                ((use_iq2_selected_slots &&
+	                  g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_pipeline != nil) ||
+	                 (use_generic_selected_slots &&
+	                  g_moe_mul_mv_addr_q2_k_pair_swiglu_pipeline != nil)) &&
+	                g_moe_mul_mv_addr_q2_k_sum6_pipeline != nil &&
+	                ds4_gpu_stream_expert_cache_addr_buffers(layer_index,
+	                                                         &stream_gate_addr_buf,
+	                                                         &stream_up_addr_buf,
                                                          &stream_down_addr_buf);
             if (use_iq2_full_expert_addr_table) {
                 selected_id_source = "gpu-full-addr";
@@ -23220,7 +25726,7 @@ int ds4_gpu_routed_moe_one_tensor(
                                                                    &full_entry)) {
                     return 0;
                 }
-                for (uint32_t i = 0; i < 6; i++) {
+                for (uint32_t i = 0; i < n_expert; i++) {
                     stream_slot_entries[i] = full_entry;
                 }
                 use_stream_expert_addr_table = true;
@@ -23245,44 +25751,370 @@ int ds4_gpu_routed_moe_one_tensor(
                     uint32_t validator_all_cached = 0;
                     uint32_t validator_miss_mask = 0;
                     uint32_t validator_invalid_mask = 0;
-                    if (!ds4_gpu_stream_expert_cache_validate_selected(selected,
-                                                                       stream_gate_addr_buf,
-                                                                       stream_up_addr_buf,
-                                                                       stream_down_addr_buf,
-                                                                       n_total_expert,
-                                                                       n_expert,
-                                                                       selected_ids,
-                                                                       &validator_all_cached,
-                                                                       &validator_miss_mask,
-                                                                       &validator_invalid_mask)) {
-                        return 0;
+                    bool validator_speculative_encoded = false;
+                    double selected_stage_t0 =
+                        selected_timing ? ds4_gpu_now_ms() : 0.0;
+                    if (g_batch_cb != nil &&
+                        ds4_gpu_stream_expert_validator_speculative_addr_requested() &&
+                        getenv("DS4_METAL_MOE_ONE_STAGE_PROFILE") == NULL) {
+                        id<MTLComputePipelineState> stream_pair_pipeline =
+                            use_generic_selected_slots ?
+                            g_moe_mul_mv_addr_q2_k_pair_swiglu_pipeline :
+                            g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_pipeline;
+                        stream_layer_entry_count =
+                            ds4_gpu_stream_expert_cache_collect_layer_entries(
+                                    model_map,
+                                    model_size,
+                                    layer_index,
+                                    gate_expert_bytes,
+                                    down_expert_bytes,
+                                    stream_layer_entries,
+                                    DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT);
+                        id<MTLBuffer> selectedbuf_for_validator =
+                            ds4_gpu_tensor_buffer(selected);
+                        id<MTLBuffer> status =
+                            ds4_gpu_stream_expert_validate_status_buffer();
+                        if (stream_pair_pipeline &&
+                            stream_layer_entry_count >= n_expert &&
+                            selectedbuf_for_validator &&
+                            status) {
+                            const NSUInteger status_bytes =
+                                (NSUInteger)DS4_METAL_STREAM_EXPERT_VALIDATE_WORDS *
+                                sizeof(uint32_t);
+                            memset([status contents], 0, status_bytes);
+                            [status didModifyRange:NSMakeRange(0, status_bytes)];
+                            ds4_gpu_stream_expert_validate_args validator_args = {
+                                .n_total_expert = n_total_expert,
+                                .n_expert = n_expert,
+                            };
+                            int validator_owned = 0;
+                            id<MTLCommandBuffer> validator_cb =
+                                ds4_gpu_command_buffer(&validator_owned);
+                            if (!validator_cb) return 0;
+                            if (!ds4_gpu_encode_stream_expert_cache_validate(
+                                        validator_cb,
+                                        &validator_args,
+                                        selectedbuf_for_validator,
+                                        ds4_gpu_tensor_offset(selected),
+                                        stream_gate_addr_buf,
+                                        stream_up_addr_buf,
+                                        stream_down_addr_buf,
+                                        status)) {
+                                return 0;
+                            }
+                            if (!ds4_gpu_signal_selected_readback_ready(
+                                        &stream_expert_speculative_selected_event)) {
+                                return 0;
+                            }
+                            ds4_gpu_dsv4_moe_swiglu_weight_args spec_act_args = {
+                                .width = expert_mid_dim,
+                                .rows = pair_rows,
+                                .gate_row_stride =
+                                    (uint64_t)expert_mid_dim * sizeof(float),
+                                .up_row_stride =
+                                    (uint64_t)expert_mid_dim * sizeof(float),
+                                .mid_row_stride =
+                                    (uint64_t)expert_mid_dim * sizeof(float),
+                                .weight_stride = sizeof(float),
+                                .write_clamped = 0,
+                                .clamp_value = clamp,
+                            };
+                            if (!ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu(
+                                        g_batch_cb,
+                                        stream_pair_pipeline,
+                                        &gate_args,
+                                        &spec_act_args,
+                                        stream_layer_entries,
+                                        stream_layer_entry_count,
+                                        stream_gate_addr_buf,
+                                        stream_up_addr_buf,
+                                        xbuf,
+                                        ds4_gpu_tensor_offset(x),
+                                        gatebuf,
+                                        ds4_gpu_tensor_offset(gate),
+                                        upbuf,
+                                        ds4_gpu_tensor_offset(up),
+                                        midbuf,
+                                        ds4_gpu_tensor_offset(mid),
+                                        selectedbuf_for_validator,
+                                        ds4_gpu_tensor_offset(selected),
+                                        weightsbuf,
+                                        ds4_gpu_tensor_offset(weights),
+                                        gate_smem,
+                                        2,
+                                        false)) {
+                                return 0;
+                            }
+                            g_stream_expert_timing_speculative_pair_layers++;
+                            if (ds4_gpu_stream_expert_resident_partial_down_requested() &&
+                                down_type == DS4_METAL_TENSOR_Q2_K &&
+                                g_moe_mul_mv_addr_q2_k_sum6_pipeline != nil) {
+                                if (!ds4_gpu_encode_mul_mv_addr_q2_sum6(
+                                            g_batch_cb,
+                                            g_moe_mul_mv_addr_q2_k_sum6_pipeline,
+                                            &down_args,
+                                            stream_layer_entries,
+                                            stream_layer_entry_count,
+                                            stream_down_addr_buf,
+                                            midbuf,
+                                            ds4_gpu_tensor_offset(mid),
+                                            outbuf,
+                                            ds4_gpu_tensor_offset(out),
+                                            selectedbuf_for_validator,
+                                            ds4_gpu_tensor_offset(selected),
+                                            down_smem,
+                                            2)) {
+                                    return 0;
+                                }
+                                g_stream_expert_timing_speculative_down_layers++;
+                                stream_expert_speculative_down_encoded = true;
+                            }
+                            selected_stage_t0 =
+                                selected_timing ? ds4_gpu_now_ms() : 0.0;
+                            if (ds4_gpu_commit_and_wait_selected_readback(
+                                        stream_expert_speculative_selected_event,
+                                        "streaming expert validator speculative addr") == 0) {
+                                return 0;
+                            }
+                            if (selected_timing) {
+                                selected_read_wait_ms +=
+                                    ds4_gpu_now_ms() - selected_stage_t0;
+                                selected_stage_t0 = ds4_gpu_now_ms();
+                            }
+                            const uint32_t *words =
+                                (const uint32_t *)[status contents];
+                            validator_all_cached = words[0];
+                            validator_miss_mask = words[1];
+                            validator_invalid_mask = words[2];
+                            if (n_expert > DS4_METAL_MAX_EXPERT_USED) return 0;
+                            for (uint32_t i = 0; i < n_expert; i++) {
+                                selected_ids[i] = (int32_t)words[4 + i];
+                            }
+                            if (selected_timing) {
+                                selected_read_copy_ms +=
+                                    ds4_gpu_now_ms() - selected_stage_t0;
+                            }
+                            stream_expert_speculative_pair_encoded = true;
+                            validator_speculative_encoded = true;
+                        }
                     }
-                    selected_id_source =
-                        validator_invalid_mask != 0 ? "validator-invalid" :
-                        (validator_miss_mask != 0 ? "validator-miss" :
-                        (validator_all_cached != 0 ? "validator-hit" : "validator-miss"));
-                } else {
-                    g_routed_moe_selected_override_n = 0;
-                    if (g_batch_cb != nil) {
-                        if (q4_selected_shared_event) {
-                            if (ds4_gpu_signal_batch_and_wait_event("selected-id readback") == 0) return 0;
-                        } else if (ds4_gpu_end_commands() == 0) {
+                    if (!validator_speculative_encoded) {
+	                    if (!ds4_gpu_stream_expert_cache_validate_selected(selected,
+	                                                                       stream_gate_addr_buf,
+	                                                                       stream_up_addr_buf,
+	                                                                       stream_down_addr_buf,
+	                                                                       n_total_expert,
+                                                                           n_expert,
+                                                                           selected_ids,
+                                                                           &validator_all_cached,
+                                                                           &validator_miss_mask,
+                                                                           &validator_invalid_mask)) {
                             return 0;
                         }
+                        if (selected_timing) {
+                            selected_read_copy_ms +=
+                                ds4_gpu_now_ms() - selected_stage_t0;
+                        }
+                    }
+	                    selected_id_source =
+	                        validator_invalid_mask != 0 ? "validator-invalid" :
+	                        (validator_miss_mask != 0 ? "validator-miss" :
+	                        (validator_all_cached != 0 ? "validator-hit" : "validator-miss"));
+	                    if (validator_all_cached != 0 &&
+	                        validator_invalid_mask == 0 &&
+	                        validator_miss_mask == 0 &&
+	                        ds4_gpu_stream_expert_validator_gpu_addr_requested()) {
+	                        stream_layer_entry_count =
+	                            ds4_gpu_stream_expert_cache_collect_layer_entries(
+	                                    model_map,
+	                                    model_size,
+	                                    layer_index,
+	                                    gate_expert_bytes,
+	                                    down_expert_bytes,
+	                                    stream_layer_entries,
+	                                    DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT);
+	                        if (stream_layer_entry_count >= n_expert) {
+	                            selected_ids_available = false;
+	                            selected_exec_ids_from_host = false;
+	                            selected_exec_buf = selectedbuf;
+	                            selected_exec_off = ds4_gpu_tensor_offset(selected);
+	                            stream_expert_resident_mask =
+	                                ds4_gpu_selected_expert_mask(n_expert);
+	                            stream_expert_missing_mask = 0;
+	                            stream_expert_use_layer_resources = true;
+	                            selected_id_source =
+	                                validator_speculative_encoded ?
+	                                "validator-hit-gpu-addr+spec" :
+	                                "validator-hit-gpu-addr";
+	                        }
+	                    }
+	                } else {
+	                    g_routed_moe_selected_override_n = 0;
+                        if (g_batch_cb != nil &&
+                            use_stream_expert_cache &&
+                            stream_split_ready &&
+                            (use_iq2_selected_slots || use_generic_selected_slots) &&
+                            !use_q4_selected_slots &&
+                            !use_stream_hit_validator &&
+                            !use_iq2_full_expert_addr_table &&
+                            ds4_gpu_selected_speculative_addr_requested() &&
+                            getenv("DS4_METAL_MOE_ONE_STAGE_PROFILE") == NULL) {
+                            id<MTLComputePipelineState> stream_pair_pipeline =
+                                use_generic_selected_slots ?
+                                g_moe_mul_mv_addr_q2_k_pair_swiglu_pipeline :
+                                g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_pipeline;
+                            stream_layer_entry_count =
+                                ds4_gpu_stream_expert_cache_collect_layer_entries(
+                                        model_map,
+                                        model_size,
+                                        layer_index,
+                                        gate_expert_bytes,
+                                        down_expert_bytes,
+                                        stream_layer_entries,
+                                        DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT);
+                            if (stream_pair_pipeline &&
+                                stream_layer_entry_count >= n_expert &&
+                                ds4_gpu_stream_expert_cache_addr_buffers(
+                                        layer_index,
+                                        &stream_gate_addr_buf,
+                                        &stream_up_addr_buf,
+                                        &stream_down_addr_buf)) {
+                                ds4_gpu_dsv4_moe_swiglu_weight_args spec_act_args = {
+                                    .width = expert_mid_dim,
+                                    .rows = pair_rows,
+                                    .gate_row_stride =
+                                        (uint64_t)expert_mid_dim * sizeof(float),
+                                    .up_row_stride =
+                                        (uint64_t)expert_mid_dim * sizeof(float),
+                                    .mid_row_stride =
+                                        (uint64_t)expert_mid_dim * sizeof(float),
+                                    .weight_stride = sizeof(float),
+                                    .write_clamped = 0,
+                                    .clamp_value = clamp,
+                                };
+                                if (!ds4_gpu_signal_selected_readback_ready(
+                                            &stream_expert_speculative_selected_event)) {
+                                    return 0;
+                                }
+                                if (!ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu(
+                                            g_batch_cb,
+                                            stream_pair_pipeline,
+                                            &gate_args,
+                                            &spec_act_args,
+                                            stream_layer_entries,
+                                            stream_layer_entry_count,
+                                            stream_gate_addr_buf,
+                                            stream_up_addr_buf,
+                                            xbuf,
+                                            ds4_gpu_tensor_offset(x),
+                                            gatebuf,
+                                            ds4_gpu_tensor_offset(gate),
+                                            upbuf,
+                                            ds4_gpu_tensor_offset(up),
+                                            midbuf,
+                                            ds4_gpu_tensor_offset(mid),
+                                            selectedbuf,
+                                            ds4_gpu_tensor_offset(selected),
+                                            weightsbuf,
+                                            ds4_gpu_tensor_offset(weights),
+                                            gate_smem,
+                                            2,
+                                            false)) {
+                                    return 0;
+                                }
+                                g_stream_expert_timing_speculative_pair_layers++;
+                                if (ds4_gpu_stream_expert_resident_partial_down_requested() &&
+                                    down_type == DS4_METAL_TENSOR_Q2_K &&
+                                    g_moe_mul_mv_addr_q2_k_sum6_pipeline != nil) {
+                                    if (!ds4_gpu_encode_mul_mv_addr_q2_sum6(
+                                                g_batch_cb,
+                                                g_moe_mul_mv_addr_q2_k_sum6_pipeline,
+                                                &down_args,
+                                                stream_layer_entries,
+                                                stream_layer_entry_count,
+                                                stream_down_addr_buf,
+                                                midbuf,
+                                                ds4_gpu_tensor_offset(mid),
+                                                outbuf,
+                                                ds4_gpu_tensor_offset(out),
+                                                selectedbuf,
+                                                ds4_gpu_tensor_offset(selected),
+                                                down_smem,
+                                                2)) {
+                                        return 0;
+                                    }
+                                    g_stream_expert_timing_speculative_down_layers++;
+                                    stream_expert_speculative_down_encoded = true;
+                                }
+                                stream_expert_speculative_pair_encoded = true;
+                                selected_id_source =
+                                    stream_expert_speculative_down_encoded ?
+                                    "readback+spec-addr+down" :
+                                    "readback+spec-addr";
+                            }
+                        }
+	                    if (g_batch_cb != nil) {
+	                        if (stream_expert_speculative_pair_encoded &&
+                                stream_expert_speculative_selected_event != 0) {
+                                double selected_stage_t0 =
+                                    selected_timing ? ds4_gpu_now_ms() : 0.0;
+                                if (ds4_gpu_commit_and_wait_selected_readback(
+                                            stream_expert_speculative_selected_event,
+                                            "selected-id speculative addr") == 0) {
+                                    return 0;
+                                }
+                                if (selected_timing) {
+                                    selected_read_wait_ms +=
+                                        ds4_gpu_now_ms() - selected_stage_t0;
+                                }
+	                        } else if (selected_shared_event) {
+	                            double selected_stage_t0 =
+	                                selected_timing ? ds4_gpu_now_ms() : 0.0;
+	                            if (ds4_gpu_signal_batch_and_wait_event("selected-id readback") == 0) return 0;
+	                            if (selected_timing) {
+	                                selected_read_wait_ms +=
+                                    ds4_gpu_now_ms() - selected_stage_t0;
+                            }
+                        } else if (ds4_gpu_end_commands() == 0) {
+                            return 0;
+                        } else if (selected_timing) {
+                            selected_read_wait_ms +=
+                                ds4_gpu_now_ms() - selected_t0;
+                        }
+                        double selected_stage_t0 =
+                            selected_timing ? ds4_gpu_now_ms() : 0.0;
                         if (ds4_gpu_tensor_read(selected,
                                                 0,
                                                 selected_ids,
                                                 (uint64_t)n_expert * sizeof(selected_ids[0])) == 0) {
                             return 0;
                         }
-                        if (!q4_selected_shared_event && ds4_gpu_begin_commands() == 0) return 0;
-                    } else if (ds4_gpu_tensor_read(selected,
-                                                   0,
-                                                   selected_ids,
-                                                   (uint64_t)n_expert * sizeof(selected_ids[0])) == 0) {
-                        return 0;
-                    }
-                }
+	                        if (selected_timing) {
+	                            selected_read_copy_ms +=
+	                                ds4_gpu_now_ms() - selected_stage_t0;
+	                        }
+	                        if (!selected_shared_event &&
+                                !stream_expert_speculative_pair_encoded) {
+	                            selected_stage_t0 =
+	                                selected_timing ? ds4_gpu_now_ms() : 0.0;
+	                            if (ds4_gpu_begin_commands() == 0) return 0;
+	                            if (selected_timing) {
+	                                selected_read_restart_ms +=
+                                    ds4_gpu_now_ms() - selected_stage_t0;
+                            }
+                        }
+		                    } else if (ds4_gpu_tensor_read(selected,
+		                                                   0,
+		                                                   selected_ids,
+		                                                   (uint64_t)n_expert * sizeof(selected_ids[0])) == 0) {
+		                        fprintf(stderr,
+		                                "ds4: Metal selected routed MoE failed to read selected ids\n");
+		                        return 0;
+		                    } else if (selected_timing) {
+		                        selected_read_copy_ms +=
+                                    ds4_gpu_now_ms() - selected_t0;
+		                    }
+		                }
             }
             if (selected_timing) {
                 selected_read_ms = ds4_gpu_now_ms() - selected_t0;
@@ -23290,7 +26122,9 @@ int ds4_gpu_routed_moe_one_tensor(
             }
 
             if (selected_ids_available) {
-                for (uint32_t i = 0; i < 6; i++) {
+                double selected_stage_t0 =
+                    selected_timing ? ds4_gpu_now_ms() : 0.0;
+                for (uint32_t i = 0; i < n_expert; i++) {
                     if (selected_ids[i] < 0 || (uint32_t)selected_ids[i] >= n_total_expert) {
                         fprintf(stderr,
                                 "ds4: Metal routed MoE selected expert id %d is outside 0..%u\n",
@@ -23310,7 +26144,7 @@ int ds4_gpu_routed_moe_one_tensor(
                     return 0;
                 }
 
-                for (uint32_t i = 0; i < 6; i++) {
+                for (uint32_t i = 0; i < n_expert; i++) {
                     const uint64_t expert_id = (uint64_t)(uint32_t)selected_ids[i];
                     if (expert_id > UINT64_MAX / gate_expert_bytes ||
                         expert_id > UINT64_MAX / down_expert_bytes) {
@@ -23418,29 +26252,78 @@ int ds4_gpu_routed_moe_one_tensor(
                         return 0;
                     }
                 }
+                if (selected_timing) {
+                    selected_bind_ids_ms +=
+                        ds4_gpu_now_ms() - selected_stage_t0;
+                }
             }
             if (use_stream_expert_cache) {
-                use_stream_expert_addr_table =
+                double selected_stage_t0 =
+                    selected_timing ? ds4_gpu_now_ms() : 0.0;
+                const bool use_iq2_stream_addr_table =
                     use_iq2_selected_slots &&
                     ds4_gpu_stream_expert_addr_table_kernel_requested() &&
                     g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_pipeline != nil &&
-                    g_moe_mul_mv_addr_q2_k_sum6_pipeline != nil &&
+                    g_moe_mul_mv_addr_q2_k_sum6_pipeline != nil;
+                const bool use_generic_q2_stream_addr_table =
+                    use_generic_selected_slots &&
+                    (ds4_gpu_stream_expert_addr_table_kernel_requested() ||
+                     use_stream_expert_split_candidate) &&
+                    g_moe_mul_mv_addr_q2_k_pair_swiglu_pipeline != nil &&
+                    g_moe_mul_mv_addr_q2_k_sum6_pipeline != nil;
+                use_stream_expert_addr_table =
+                    (use_iq2_stream_addr_table ||
+                     use_generic_q2_stream_addr_table) &&
                     ds4_gpu_stream_expert_cache_addr_buffers(layer_index,
                                                              &stream_gate_addr_buf,
                                                              &stream_up_addr_buf,
                                                              &stream_down_addr_buf);
-                use_stream_expert_masked_addr_table =
-                    use_stream_expert_addr_table &&
-                    ds4_gpu_stream_expert_masked_addr_requested() &&
-                    g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_masked_pipeline != nil &&
-                    g_moe_mul_mv_addr_q2_k_sum6_masked_pipeline != nil;
-                use_stream_expert_split_deferred =
-                    use_stream_expert_split_candidate &&
-                    use_stream_expert_masked_addr_table &&
+                use_generic_q2_addr_table =
+                    use_generic_selected_slots &&
+                    use_stream_expert_cache &&
+                    gate_type == DS4_METAL_TENSOR_Q2_K &&
+                    down_type == DS4_METAL_TENSOR_Q2_K &&
+                    (getenv("DS4_METAL_ENABLE_GENERIC_Q2_ADDR") != NULL ||
+                     getenv("DS4_METAL_ENABLE_GENERIC_Q2_DOWN_ADDR") != NULL) &&
+                    getenv("DS4_METAL_DISABLE_GENERIC_Q2_ADDR") == NULL &&
+                    g_moe_mul_mv_addr_q2_k_sum6_pipeline != nil &&
+                    g_moe_mul_mv_addr_q2_k_pair_swiglu_pipeline != nil &&
+                    ds4_gpu_stream_expert_cache_addr_buffers(layer_index,
+                                                             &stream_gate_addr_buf,
+                                                             &stream_up_addr_buf,
+                                                             &stream_down_addr_buf);
+                const bool use_stream_masked_pair =
+                    (use_iq2_selected_slots &&
+                     g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_masked_pipeline != nil) ||
+                    (use_generic_selected_slots &&
+                     g_moe_mul_mv_addr_q2_k_pair_swiglu_masked_pipeline != nil);
+	                use_stream_expert_masked_addr_table =
+	                    use_stream_expert_addr_table &&
+	                    ds4_gpu_stream_expert_masked_addr_requested() &&
+	                    use_stream_masked_pair &&
+	                    g_moe_mul_mv_addr_q2_k_sum6_masked_pipeline != nil;
+	                if (stream_expert_use_layer_resources) {
+	                    use_stream_expert_addr_table = true;
+	                    use_stream_expert_masked_addr_table = false;
+	                    if (use_generic_selected_slots) {
+	                        use_generic_q2_addr_table = true;
+	                    }
+	                }
+	                use_stream_expert_split_deferred =
+	                    use_stream_expert_split_candidate &&
+	                    use_stream_expert_masked_addr_table &&
                     stream_expert_resident_mask != 0 &&
                     stream_expert_missing_mask != 0 &&
-                    g_batch_cb != nil &&
                     getenv("DS4_METAL_MOE_ONE_STAGE_PROFILE") == NULL;
+                if (stream_expert_speculative_down_encoded &&
+                    stream_expert_missing_mask == 0 &&
+                    stream_expert_resident_mask == ds4_gpu_selected_expert_mask(n_expert)) {
+                    stream_expert_split_completed = true;
+                }
+                if (selected_timing) {
+                    selected_bind_addr_ms +=
+                        ds4_gpu_now_ms() - selected_stage_t0;
+                }
                 if (use_stream_expert_split_deferred) {
                     const ds4_gpu_stream_expert_table table = {
                         .model_map = model_map,
@@ -23453,18 +26336,26 @@ int ds4_gpu_routed_moe_one_tensor(
                         .gate_expert_bytes = gate_expert_bytes,
                         .down_expert_bytes = down_expert_bytes,
                     };
+                    selected_stage_t0 =
+                        selected_timing ? ds4_gpu_now_ms() : 0.0;
                     if (!ds4_gpu_stream_expert_cache_begin_selected_load(
                                 &table,
                                 selected_ids,
                                 n_expert)) {
                         return 0;
                     }
+                    if (selected_timing) {
+                        selected_bind_begin_load_ms +=
+                            ds4_gpu_now_ms() - selected_stage_t0;
+                    }
                 }
                 if (stream_expert_missing_mask != 0 &&
                     !use_stream_expert_split_deferred) {
-                    if (!ds4_gpu_stream_expert_cache_load_selected_missing(
-                            model_map,
-                            model_size,
+                        selected_stage_t0 =
+                            selected_timing ? ds4_gpu_now_ms() : 0.0;
+	                    if (!ds4_gpu_stream_expert_cache_load_selected_missing(
+	                            model_map,
+	                            model_size,
                             layer_index,
                             selected_ids,
                             n_total_expert,
@@ -23473,10 +26364,21 @@ int ds4_gpu_routed_moe_one_tensor(
                             stream_up_abs_offsets,
                             stream_down_abs_offsets,
                             gate_expert_bytes,
-                            down_expert_bytes,
-                            stream_expert_missing_mask,
-                            stream_slot_entries)) {
-                        return 0;
+	                            down_expert_bytes,
+	                            stream_expert_missing_mask,
+	                            stream_slot_entries)) {
+	                        fprintf(stderr,
+	                                "ds4: Metal selected routed MoE failed to load selected experts "
+	                                "layer=%u missing=0x%02x n=%u\n",
+	                                layer_index,
+	                                stream_expert_missing_mask,
+	                                n_expert);
+	                        return 0;
+	                    }
+                    if (selected_timing) {
+                        selected_bind_missing_load_ms +=
+                            ds4_gpu_now_ms() - selected_stage_t0;
+                        selected_stage_t0 = ds4_gpu_now_ms();
                     }
                     for (uint32_t i = 0; i < n_expert; i++) {
                         if ((stream_expert_missing_mask & (1u << i)) == 0) continue;
@@ -23489,7 +26391,13 @@ int ds4_gpu_routed_moe_one_tensor(
                         down_slot_bufs[i] = entry->down_buffer;
                         down_slot_offsets[i] = entry->down_inner;
                     }
+                    if (selected_timing) {
+                        selected_bind_missing_slot_ms +=
+                            ds4_gpu_now_ms() - selected_stage_t0;
+                    }
                 }
+                selected_stage_t0 =
+                    selected_timing ? ds4_gpu_now_ms() : 0.0;
                 ds4_gpu_stream_expert_cache_prune_layer(layer_index,
                                                         n_total_expert,
                                                         n_expert,
@@ -23498,8 +26406,14 @@ int ds4_gpu_routed_moe_one_tensor(
                 ds4_gpu_stream_expert_cache_prune_global(layer_index,
                                                          selected_ids,
                                                          n_expert);
+                if (selected_timing) {
+                    selected_bind_prune_ms +=
+                        ds4_gpu_now_ms() - selected_stage_t0;
+                }
                 if (use_stream_compact_addr) {
                     id<MTLBuffer> compact_selected = nil;
+                    selected_stage_t0 =
+                        selected_timing ? ds4_gpu_now_ms() : 0.0;
                     if (!ds4_gpu_stream_compact_addr_prepare(layer_index,
                                                              stream_slot_entries,
                                                              n_expert,
@@ -23514,16 +26428,26 @@ int ds4_gpu_routed_moe_one_tensor(
                     use_stream_expert_addr_table = true;
                     use_stream_expert_masked_addr_table = false;
                     use_stream_compact_addr_table = true;
+                    if (selected_timing) {
+                        selected_bind_addr_ms +=
+                            ds4_gpu_now_ms() - selected_stage_t0;
+                    }
                 }
                 if (use_stream_expert_addr_table &&
                     !use_stream_compact_addr_table &&
                     selected_exec_ids_from_host) {
+                    selected_stage_t0 =
+                        selected_timing ? ds4_gpu_now_ms() : 0.0;
                     if (!ds4_gpu_stream_selected_ids_prepare(layer_index,
                                                              selected_ids,
                                                              n_expert,
                                                              &selected_exec_buf,
                                                              &selected_exec_off)) {
                         return 0;
+                    }
+                    if (selected_timing) {
+                        selected_bind_exec_ids_ms +=
+                            ds4_gpu_now_ms() - selected_stage_t0;
                     }
                 }
             }
@@ -23536,6 +26460,17 @@ int ds4_gpu_routed_moe_one_tensor(
                 }
                 ds4_gpu_stream_expert_timing_note_selected(selected_read_ms,
                                                            selected_wrap_ms);
+                ds4_gpu_stream_expert_timing_note_selected_detail(
+                        selected_read_wait_ms,
+                        selected_read_copy_ms,
+                        selected_read_restart_ms,
+                        selected_bind_ids_ms,
+                        selected_bind_begin_load_ms,
+                        selected_bind_missing_load_ms,
+                        selected_bind_missing_slot_ms,
+                        selected_bind_prune_ms,
+                        selected_bind_addr_ms,
+                        selected_bind_exec_ids_ms);
             }
             if (selected_profile) {
                 const uint64_t selected_cache_hits =
@@ -23547,29 +26482,38 @@ int ds4_gpu_routed_moe_one_tensor(
                 const uint64_t selected_cache_evictions =
                     g_stream_expert_cache_evictions - selected_cache_evictions0;
                 const char *selected_path =
-                    use_iq2_selected_slots ? "iq2/q2" : "q4/q4";
+                    use_generic_selected_slots ? "generic" :
+                    (use_iq2_selected_slots ? "iq2/q2" : "q4/q4");
                 const char *selected_view_mode =
                     use_stream_expert_split_deferred ? "stream-split" :
                     use_stream_expert_masked_addr_table ? "stream-addr-mask" :
                     use_stream_compact_addr_table ? "stream-compact-addr" :
+                    use_generic_q2_addr_table ? "stream-q2-addr" :
                     use_stream_expert_addr_table ? "stream-addr" :
                     (use_stream_expert_cache ? "stream-cache" :
                     (use_iq2_selected_slots ? "exact-cache" : q4_selected_view_mode));
+                int profile_ids[DS4_METAL_MAX_EXPERT_USED];
+                for (uint32_t i = 0; i < DS4_METAL_MAX_EXPERT_USED; i++) {
+                    profile_ids[i] =
+                        selected_ids_available && i < n_expert ? selected_ids[i] : -1;
+                }
                 fprintf(stderr,
                         "ds4: Metal selected views layer=%u path=%s mode=%s ids=%s "
-                        "experts=%d,%d,%d,%d,%d,%d expert_gate=%.2f MiB "
+                        "experts=%d,%d,%d,%d,%d,%d,%d,%d expert_gate=%.2f MiB "
                         "expert_down=%.2f MiB read=%.3f ms bind=%.3f ms "
                         "cache_hits=%llu cache_misses=%llu cache_wraps=%llu cache_evictions=%llu\n",
                         layer_index,
                         selected_path,
                         selected_view_mode,
                         selected_id_source,
-                        selected_ids_available ? selected_ids[0] : -1,
-                        selected_ids_available ? selected_ids[1] : -1,
-                        selected_ids_available ? selected_ids[2] : -1,
-                        selected_ids_available ? selected_ids[3] : -1,
-                        selected_ids_available ? selected_ids[4] : -1,
-                        selected_ids_available ? selected_ids[5] : -1,
+                        profile_ids[0],
+                        profile_ids[1],
+                        profile_ids[2],
+                        profile_ids[3],
+                        profile_ids[4],
+                        profile_ids[5],
+                        profile_ids[6],
+                        profile_ids[7],
                         ds4_gpu_mib(gate_expert_bytes),
                         ds4_gpu_mib(down_expert_bytes),
                         selected_read_ms,
@@ -23626,11 +26570,13 @@ int ds4_gpu_routed_moe_one_tensor(
             use_q4_expert_address_table ? "q4_addr_pair_swiglu" :
             use_q4_expert_table ? "q4_table_pair_swiglu" :
             use_q4_gather_slots ? "q4_gather_slots6_pair_swiglu" :
-            use_stream_expert_split_deferred ? "iq2_stream_split_pair_swiglu" :
-            use_stream_expert_masked_addr_table ? "iq2_stream_addr_mask_pair_swiglu" :
-            use_stream_expert_addr_table ? "iq2_stream_addr_pair_swiglu" :
+            use_compact_selected_moe ? "compact_selected" :
+            use_stream_expert_split_deferred ? "stream_split_pair_swiglu" :
+            use_stream_expert_masked_addr_table ? "stream_addr_mask_pair_swiglu" :
+            use_stream_expert_addr_table ? "stream_addr_pair_swiglu" :
             use_iq2_selected_slots ? "iq2_slots6_pair_swiglu" :
             use_q4_selected_slots ? "q4_slots6_pair_swiglu" :
+            use_generic_selected_slots ? "generic_selected_slots" :
             (fuse_pair_swiglu ? "pair_swiglu" :
             ((!g_quality_mode &&
               ((gate_type == DS4_METAL_TENSOR_IQ2_XXS && g_moe_mul_mv_id_iq2_xxs_pair_pipeline) ||
@@ -23977,49 +26923,89 @@ int ds4_gpu_routed_moe_one_tensor(
                 .weight_stride = sizeof(float),
                 .write_clamped = 0,
                 .clamp_value = clamp,
-            };
-            if (use_stream_expert_addr_table) {
-                if (use_stream_expert_masked_addr_table) {
-                    if (use_stream_expert_split_deferred) {
-                        const bool stream_split_profile =
-                            getenv("DS4_METAL_STREAMING_EXPERT_SPLIT_PROFILE") != NULL;
-                        const bool stream_split_timing =
-                            stream_split_profile ||
-                            ds4_gpu_stream_expert_timing_summary_enabled();
+	            };
+	            if (stream_expert_speculative_down_encoded &&
+	                stream_expert_split_completed) {
+	                if (use_generic_selected_slots) {
+	                    generic_q2_pair_swiglu = true;
+	                }
+	            } else if (stream_expert_speculative_pair_encoded &&
+	                       stream_expert_missing_mask == 0 &&
+	                       stream_expert_resident_mask ==
+	                           ds4_gpu_selected_expert_mask(n_expert)) {
+	                if (use_generic_selected_slots) {
+	                    generic_q2_pair_swiglu = true;
+	                }
+	            } else if (use_stream_expert_addr_table) {
+	                ds4_gpu_stream_expert_cache_entry **stream_addr_entries =
+	                    stream_expert_use_layer_resources ?
+	                    stream_layer_entries :
+	                    stream_slot_entries;
+	                const uint32_t stream_addr_entry_count =
+	                    stream_expert_use_layer_resources ?
+	                    stream_layer_entry_count :
+	                    n_expert;
+	                if (use_stream_expert_masked_addr_table) {
+	                    id<MTLComputePipelineState> stream_pair_masked_pipeline =
+	                        use_generic_selected_slots ?
+	                        g_moe_mul_mv_addr_q2_k_pair_swiglu_masked_pipeline :
+	                        g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_masked_pipeline;
+	                    if (!stream_pair_masked_pipeline) ok = 0;
+	                    if (use_stream_expert_split_deferred) {
+	                        const bool resident_pair_preencoded =
+	                            stream_expert_speculative_pair_encoded;
+	                        const bool resident_down_preencoded =
+	                            stream_expert_speculative_down_encoded;
+	                        const bool stream_split_profile =
+	                            getenv("DS4_METAL_STREAMING_EXPERT_SPLIT_PROFILE") != NULL;
+	                        const bool stream_split_timing =
+	                            stream_split_profile ||
+	                            ds4_gpu_stream_expert_timing_summary_enabled();
                         double stream_split_t0 =
                             stream_split_timing ? ds4_gpu_now_ms() : 0.0;
-                        ds4_gpu_stream_expert_split_args resident_pair_args = {
-                            .active_mask = stream_expert_resident_mask,
-                            .accumulate = 0u,
-                        };
-                        ok = ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(cb,
-                                                                               g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_masked_pipeline,
-                                                                               &gate_args,
-                                                                               &act_args,
-                                                                               &resident_pair_args,
-                                                                               stream_slot_entries,
-                                                                               stream_gate_addr_buf,
-                                                                               stream_up_addr_buf,
-                                                                               xbuf,
-                                                                               ds4_gpu_tensor_offset(x),
-                                                                               gatebuf,
-                                                                               ds4_gpu_tensor_offset(gate),
-                                                                               upbuf,
-                                                                               ds4_gpu_tensor_offset(up),
-                                                                               midbuf,
-                                                                               ds4_gpu_tensor_offset(mid),
-                                                                               selected_exec_buf,
-                                                                               selected_exec_off,
-                                                                               weightsbuf,
-                                                                               ds4_gpu_tensor_offset(weights),
-                                                                               gate_smem,
-                                                                               2,
-                                                                               false);
-                        if (ok) {
-                            ok = ds4_gpu_flush_commands();
-                            if (ok) {
+	                        ds4_gpu_stream_expert_split_args resident_pair_args = {
+	                            .active_mask = stream_expert_resident_mask,
+	                            .accumulate = 0u,
+	                        };
+	                        if (ok && !resident_pair_preencoded) {
+	                            ok = ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(cb,
+	                                                                                   stream_pair_masked_pipeline,
+	                                                                                   &gate_args,
+	                                                                                   &act_args,
+                                                                                   &resident_pair_args,
+                                                                                   stream_slot_entries,
+                                                                                   stream_gate_addr_buf,
+                                                                                   stream_up_addr_buf,
+                                                                                   xbuf,
+                                                                                   ds4_gpu_tensor_offset(x),
+                                                                                   gatebuf,
+                                                                                   ds4_gpu_tensor_offset(gate),
+                                                                                   upbuf,
+                                                                                   ds4_gpu_tensor_offset(up),
+                                                                                   midbuf,
+                                                                                   ds4_gpu_tensor_offset(mid),
+                                                                                   selected_exec_buf,
+                                                                                   selected_exec_off,
+                                                                                   weightsbuf,
+                                                                                   ds4_gpu_tensor_offset(weights),
+                                                                                   gate_smem,
+	                                                                                   2,
+	                                                                                   false);
+	                        }
+	                        if (ok && !resident_pair_preencoded) {
+	                            if (g_batch_cb != nil) {
+	                                ok = ds4_gpu_flush_commands();
+	                                if (ok) {
+                                    cb = ds4_gpu_command_buffer(&owned);
+                                    if (!cb) ok = 0;
+                                }
+                            } else if (owned) {
+                                [cb commit];
+                                [g_pending_cbs addObject:cb];
                                 cb = ds4_gpu_command_buffer(&owned);
                                 if (!cb) ok = 0;
+                            } else {
+                                ok = 0;
                             }
                         }
                         const double stream_split_resident_ms =
@@ -24106,13 +27092,11 @@ int ds4_gpu_routed_moe_one_tensor(
                             /*
                              * The resident stage was submitted before the
                              * CPU read of missing experts so I/O can overlap
-                             * with GPU work. The missing stage reuses the same
-                             * gate/up/mid scratch buffers, so it must not
-                             * execute until the resident command buffer has
-                             * finished. The down/sum pass is issued once after
-                             * all six mid slots exist; this keeps the final
-                             * accumulation order stable regardless of the
-                             * resident/missing split.
+                             * with GPU work. If resident down was also
+                             * preencoded, missing experts are accumulated into
+                             * out after the resident command buffer completes;
+                             * otherwise the down/sum pass is issued once after
+                             * all selected mid slots exist.
                              */
                             ok = ds4_gpu_wait_pending_command_buffers(
                                     "streaming expert split resident");
@@ -24127,17 +27111,21 @@ int ds4_gpu_routed_moe_one_tensor(
                             stream_split_timing ?
                                 ds4_gpu_now_ms() - stream_split_missing_start_ms :
                                 0.0;
+                        const uint32_t selected_mask =
+                            ds4_gpu_selected_expert_mask(n_expert);
                         ds4_gpu_stream_expert_split_args missing_pair_args = {
                             .active_mask = stream_expert_missing_mask,
                             .accumulate = 0u,
                         };
                         ds4_gpu_stream_expert_split_args all_down_args = {
-                            .active_mask = 0x3fu,
-                            .accumulate = 0u,
+                            .active_mask = resident_down_preencoded ?
+                                           stream_expert_missing_mask :
+                                           selected_mask,
+                            .accumulate = resident_down_preencoded ? 1u : 0u,
                         };
                         if (ok) {
                             ok = ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(cb,
-                                                                                   g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_masked_pipeline,
+                                                                                   stream_pair_masked_pipeline,
                                                                                    &gate_args,
                                                                                    &act_args,
                                                                                    &missing_pair_args,
@@ -24201,45 +27189,51 @@ int ds4_gpu_routed_moe_one_tensor(
                                     stream_split_resident_ms,
                                     stream_split_missing_ms);
                         }
-                    } else {
-                        ds4_gpu_stream_expert_split_args split_args = {
-                            .active_mask = 0x3fu,
-                            .accumulate = 0u,
-                        };
-                        ok = ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(cb,
-                                                                               g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_masked_pipeline,
-                                                                               &gate_args,
-                                                                               &act_args,
-                                                                               &split_args,
-                                                                               stream_slot_entries,
-                                                                               stream_gate_addr_buf,
-                                                                               stream_up_addr_buf,
-                                                                               xbuf,
-                                                                               ds4_gpu_tensor_offset(x),
-                                                                               gatebuf,
-                                                                               ds4_gpu_tensor_offset(gate),
-                                                                               upbuf,
-                                                                               ds4_gpu_tensor_offset(up),
-                                                                               midbuf,
-                                                                               ds4_gpu_tensor_offset(mid),
-                                                                               selected_exec_buf,
-                                                                               selected_exec_off,
-                                                                               weightsbuf,
-                                                                               ds4_gpu_tensor_offset(weights),
-                                                                               gate_smem,
-                                                                               2,
-                                                                               false);
+	                    } else {
+                        const uint32_t selected_mask =
+                            ds4_gpu_selected_expert_mask(n_expert);
+	                        ds4_gpu_stream_expert_split_args split_args = {
+	                            .active_mask = selected_mask,
+	                            .accumulate = 0u,
+	                        };
+		                    ok = ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(cb,
+	                                                                               stream_pair_masked_pipeline,
+	                                                                               &gate_args,
+	                                                                               &act_args,
+	                                                                               &split_args,
+	                                                                               stream_slot_entries,
+	                                                                               stream_gate_addr_buf,
+	                                                                               stream_up_addr_buf,
+	                                                                               xbuf,
+	                                                                               ds4_gpu_tensor_offset(x),
+	                                                                               gatebuf,
+	                                                                               ds4_gpu_tensor_offset(gate),
+	                                                                               upbuf,
+	                                                                               ds4_gpu_tensor_offset(up),
+	                                                                               midbuf,
+	                                                                               ds4_gpu_tensor_offset(mid),
+	                                                                               selected_exec_buf,
+	                                                                               selected_exec_off,
+	                                                                               weightsbuf,
+	                                                                               ds4_gpu_tensor_offset(weights),
+	                                                                               gate_smem,
+	                                                                               2,
+	                                                                               false);
                     }
                 } else {
-                    ok = ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu(cb,
-                                                                    g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_pipeline,
-                                                                    &gate_args,
-                                                                    &act_args,
-                                                                    stream_slot_entries,
-                                                                    n_expert,
-                                                                    stream_gate_addr_buf,
-                                                                    stream_up_addr_buf,
-                                                                    xbuf,
+                    id<MTLComputePipelineState> stream_pair_pipeline =
+                        use_generic_selected_slots ?
+                        g_moe_mul_mv_addr_q2_k_pair_swiglu_pipeline :
+                        g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_pipeline;
+	                    ok = ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu(cb,
+	                                                                    stream_pair_pipeline,
+	                                                                    &gate_args,
+	                                                                    &act_args,
+	                                                                    stream_addr_entries,
+	                                                                    stream_addr_entry_count,
+	                                                                    stream_gate_addr_buf,
+	                                                                    stream_up_addr_buf,
+	                                                                    xbuf,
                                                                     ds4_gpu_tensor_offset(x),
                                                                     gatebuf,
                                                                     ds4_gpu_tensor_offset(gate),
@@ -24253,12 +27247,91 @@ int ds4_gpu_routed_moe_one_tensor(
                                                                     ds4_gpu_tensor_offset(weights),
                                                                     gate_smem,
                                                                     2,
-                                                                    false);
-                }
-            } else {
-                ok = (!use_stream_expert_cache ||
-                      ds4_gpu_stream_expert_cache_mark_entries_inflight(
-                              stream_slot_entries,
+			                                                                    false);
+		                }
+		                if (ok && use_generic_selected_slots) {
+		                    generic_q2_pair_swiglu = true;
+		                }
+		            } else if (use_generic_selected_slots) {
+                    if (use_generic_q2_addr_table) {
+                        ds4_gpu_dsv4_moe_swiglu_weight_args act_args = {
+                            .width = expert_mid_dim,
+                            .rows = pair_rows,
+                            .gate_row_stride = (uint64_t)expert_mid_dim * sizeof(float),
+                            .up_row_stride = (uint64_t)expert_mid_dim * sizeof(float),
+                            .mid_row_stride = (uint64_t)expert_mid_dim * sizeof(float),
+                            .weight_stride = sizeof(float),
+                            .write_clamped = 0,
+                            .clamp_value = clamp,
+                        };
+                        ok = ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu(
+                                cb,
+                                g_moe_mul_mv_addr_q2_k_pair_swiglu_pipeline,
+                                &gate_args,
+                                &act_args,
+                                stream_slot_entries,
+                                n_expert,
+                                stream_gate_addr_buf,
+                                stream_up_addr_buf,
+                                xbuf,
+                                ds4_gpu_tensor_offset(x),
+                                gatebuf,
+                                ds4_gpu_tensor_offset(gate),
+                                upbuf,
+                                ds4_gpu_tensor_offset(up),
+                                midbuf,
+                                ds4_gpu_tensor_offset(mid),
+                                selected_exec_buf,
+                                selected_exec_off,
+                                weightsbuf,
+                                ds4_gpu_tensor_offset(weights),
+                                gate_smem,
+                                2,
+                                false);
+                        generic_q2_pair_swiglu = ok != 0;
+                    } else {
+                        ok = (!use_stream_expert_cache ||
+                              ds4_gpu_stream_expert_cache_mark_entries_inflight(
+                                      stream_slot_entries,
+                                      n_expert,
+                                      0)) &&
+                             ds4_gpu_encode_mul_mv_selected_slots(cb,
+                                                                  gate_mv_pipeline,
+                                                                  &gate_slot_args,
+                                                                  gate_slot_bufs,
+                                                                  gate_slot_offsets,
+                                                                  xbuf,
+                                                                  ds4_gpu_tensor_offset(x),
+                                                                  0,
+                                                                  gatebuf,
+                                                                  ds4_gpu_tensor_offset(gate),
+                                                                  (uint64_t)expert_mid_dim *
+                                                                  sizeof(float),
+                                                                  n_expert,
+                                                                  gate_smem,
+                                                                  2,
+                                                                  false) &&
+                             ds4_gpu_encode_mul_mv_selected_slots(cb,
+                                                                  gate_mv_pipeline,
+                                                                  &gate_slot_args,
+                                                                  up_slot_bufs,
+                                                                  up_slot_offsets,
+                                                                  xbuf,
+                                                                  ds4_gpu_tensor_offset(x),
+                                                                  0,
+                                                                  upbuf,
+                                                                  ds4_gpu_tensor_offset(up),
+                                                                  (uint64_t)expert_mid_dim *
+                                                                  sizeof(float),
+                                                                  n_expert,
+                                                                  gate_smem,
+                                                                  2,
+                                                                  false);
+                    }
+	            } else {
+	                ok = (!use_stream_expert_cache ||
+	                      ds4_gpu_stream_expert_cache_mark_entries_inflight(
+	                              stream_slot_entries,
                               n_expert,
                               0)) &&
                      ds4_gpu_encode_mul_mv_slots6_pair_swiglu(cb,
@@ -24310,8 +27383,8 @@ int ds4_gpu_routed_moe_one_tensor(
                                                         ds4_gpu_tensor_offset(up),
                                                         midbuf,
                                                         ds4_gpu_tensor_offset(mid),
-                                                        selectedbuf,
-                                                        ds4_gpu_tensor_offset(selected),
+                                                        selected_exec_buf,
+                                                        selected_exec_off,
                                                         weightsbuf,
                                                         ds4_gpu_tensor_offset(weights),
                                                         gate_smem,
@@ -24333,8 +27406,8 @@ int ds4_gpu_routed_moe_one_tensor(
                                                  ds4_gpu_tensor_offset(gate),
                                                  upbuf,
                                                  ds4_gpu_tensor_offset(up),
-                                                 selectedbuf,
-                                                 ds4_gpu_tensor_offset(selected),
+                                                 selected_exec_buf,
+                                                 selected_exec_off,
                                                  gate_smem,
                                                  2,
                                                  false);
@@ -24354,8 +27427,8 @@ int ds4_gpu_routed_moe_one_tensor(
                                                  ds4_gpu_tensor_offset(gate),
                                                  upbuf,
                                                  ds4_gpu_tensor_offset(up),
-                                                 selectedbuf,
-                                                 ds4_gpu_tensor_offset(selected),
+                                                 selected_exec_buf,
+                                                 selected_exec_off,
                                                  gate_smem,
                                                  2,
                                                  false);
@@ -24369,8 +27442,8 @@ int ds4_gpu_routed_moe_one_tensor(
                                             ds4_gpu_tensor_offset(x),
                                             gatebuf,
                                             ds4_gpu_tensor_offset(gate),
-                                            selectedbuf,
-                                            ds4_gpu_tensor_offset(selected),
+                                            selected_exec_buf,
+                                            selected_exec_off,
                                             gate_smem,
                                             2,
                                             false) &&
@@ -24383,17 +27456,19 @@ int ds4_gpu_routed_moe_one_tensor(
                                             ds4_gpu_tensor_offset(x),
                                             upbuf,
                                             ds4_gpu_tensor_offset(up),
-                                            selectedbuf,
-                                            ds4_gpu_tensor_offset(selected),
+                                            selected_exec_buf,
+                                            selected_exec_off,
                                             gate_smem,
                                             2,
                                             false);
-        }
-        DS4_METAL_PROFILE_MOE_ONE_STAGE("gate_up");
-        if (ok && (!fuse_pair_swiglu || use_q4_group24_experts)) {
-            ok = ds4_gpu_encode_moe_swiglu_weight(cb,
-                                                    gatebuf,
-                                                    ds4_gpu_tensor_offset(gate),
+	        }
+	        DS4_METAL_PROFILE_MOE_ONE_STAGE("gate_up");
+	        if (ok && ((use_generic_selected_slots && !generic_q2_pair_swiglu) ||
+                       !fuse_pair_swiglu ||
+                       use_q4_group24_experts)) {
+	            ok = ds4_gpu_encode_moe_swiglu_weight(cb,
+	                                                    gatebuf,
+	                                                    ds4_gpu_tensor_offset(gate),
                                                     upbuf,
                                                     ds4_gpu_tensor_offset(up),
                                                     midbuf,
@@ -24529,22 +27604,74 @@ int ds4_gpu_routed_moe_one_tensor(
                                                     g_moe_mul_mv_group24_q4_k_sum6_pipeline,
                                                     &down_args,
                                                     down_group24_bufs,
-                                                    down_group24_offsets,
-                                                    midbuf,
-                                                    ds4_gpu_tensor_offset(mid),
-                                                    outbuf,
+	                                                    down_group24_offsets,
+	                                                    midbuf,
+	                                                    ds4_gpu_tensor_offset(mid),
+	                                                    outbuf,
                                                     ds4_gpu_tensor_offset(out),
                                                     selectedbuf,
                                                     ds4_gpu_tensor_offset(selected),
-                                                    down_smem,
-                                                    2);
-        } else if (ok && (use_q4_gather_slots || use_selected_slots)) {
-            if (use_stream_expert_addr_table) {
-                if (use_stream_expert_masked_addr_table) {
-                    ds4_gpu_stream_expert_split_args split_args = {
-                        .active_mask = 0x3fu,
-                        .accumulate = 0u,
-                    };
+	                                                    down_smem,
+	                                                    2);
+	        } else if (ok && use_generic_selected_slots) {
+	                if (use_generic_q2_addr_table) {
+	                    ds4_gpu_stream_expert_cache_entry **stream_down_entries =
+	                        stream_expert_use_layer_resources ?
+	                        stream_layer_entries :
+	                        stream_slot_entries;
+	                    const uint32_t stream_down_entry_count =
+	                        stream_expert_use_layer_resources ?
+	                        stream_layer_entry_count :
+	                        n_expert;
+	                    ok = ds4_gpu_encode_mul_mv_addr_q2_sum6(
+	                            cb,
+	                            g_moe_mul_mv_addr_q2_k_sum6_pipeline,
+	                            &down_args,
+	                            stream_down_entries,
+	                            stream_down_entry_count,
+	                            stream_down_addr_buf,
+	                            midbuf,
+	                            ds4_gpu_tensor_offset(mid),
+                            outbuf,
+                            ds4_gpu_tensor_offset(out),
+                            selected_exec_buf,
+                            selected_exec_off,
+                            down_smem,
+                            2);
+                    generic_q2_down_addr_sum = ok != 0;
+                } else {
+                    ok = (!use_stream_expert_cache ||
+                          ds4_gpu_stream_expert_cache_mark_entries_inflight(
+                                  stream_slot_entries,
+                                  n_expert,
+                                  0)) &&
+                         ds4_gpu_encode_mul_mv_selected_slots(cb,
+                                                              down_mv_pipeline,
+                                                              &down_slot_args,
+                                                              down_slot_bufs,
+                                                              down_slot_offsets,
+                                                              midbuf,
+                                                              ds4_gpu_tensor_offset(mid),
+                                                              (uint64_t)expert_mid_dim *
+                                                              sizeof(float),
+                                                              down_dst,
+                                                              down_dst_off,
+                                                              (uint64_t)out_dim *
+                                                              sizeof(float),
+                                                              n_expert,
+                                                              down_smem,
+                                                              2,
+                                                              false);
+                }
+	        } else if (ok && (use_q4_gather_slots || use_selected_slots)) {
+		            if (use_stream_expert_addr_table) {
+		                if (use_stream_expert_masked_addr_table) {
+	                    const uint32_t selected_mask =
+	                        ds4_gpu_selected_expert_mask(n_expert);
+	                    ds4_gpu_stream_expert_split_args split_args = {
+	                        .active_mask = selected_mask,
+	                        .accumulate = 0u,
+	                    };
                     ok = ds4_gpu_encode_mul_mv_addr_q2_sum6_masked(cb,
                                                                    g_moe_mul_mv_addr_q2_k_sum6_masked_pipeline,
                                                                    &down_args,
@@ -24559,14 +27686,22 @@ int ds4_gpu_routed_moe_one_tensor(
                                                                    selected_exec_off,
                                                                    down_smem,
                                                                    2);
-                } else {
-                    ok = ds4_gpu_encode_mul_mv_addr_q2_sum6(cb,
-                                                             g_moe_mul_mv_addr_q2_k_sum6_pipeline,
-                                                             &down_args,
-                                                             stream_slot_entries,
-                                                             n_expert,
-                                                             stream_down_addr_buf,
-                                                             midbuf,
+	                } else {
+	                    ds4_gpu_stream_expert_cache_entry **stream_down_entries =
+	                        stream_expert_use_layer_resources ?
+	                        stream_layer_entries :
+	                        stream_slot_entries;
+	                    const uint32_t stream_down_entry_count =
+	                        stream_expert_use_layer_resources ?
+	                        stream_layer_entry_count :
+	                        n_expert;
+	                    ok = ds4_gpu_encode_mul_mv_addr_q2_sum6(cb,
+	                                                             g_moe_mul_mv_addr_q2_k_sum6_pipeline,
+	                                                             &down_args,
+	                                                             stream_down_entries,
+	                                                             stream_down_entry_count,
+	                                                             stream_down_addr_buf,
+	                                                             midbuf,
                                                              ds4_gpu_tensor_offset(mid),
                                                              outbuf,
                                                              ds4_gpu_tensor_offset(out),
@@ -24603,8 +27738,8 @@ int ds4_gpu_routed_moe_one_tensor(
                                                  ds4_gpu_tensor_offset(mid),
                                                  outbuf,
                                                  ds4_gpu_tensor_offset(out),
-                                                 selectedbuf,
-                                                 ds4_gpu_tensor_offset(selected),
+                                                 selected_exec_buf,
+                                                 selected_exec_off,
                                                  down_smem,
                                                  2);
         } else if (ok) {
@@ -24617,14 +27752,17 @@ int ds4_gpu_routed_moe_one_tensor(
                                                  ds4_gpu_tensor_offset(mid),
                                                  down_dst,
                                                  down_dst_off,
-                                                 selectedbuf,
-                                                 ds4_gpu_tensor_offset(selected),
+                                                 selected_exec_buf,
+                                                 selected_exec_off,
                                                  down_smem,
                                                  2,
                                                  false);
         }
         DS4_METAL_PROFILE_MOE_ONE_STAGE("down");
-        if (ok && n_expert > 1 && !direct_down_sum && !stream_expert_split_completed) {
+        if (ok && n_expert > 1 &&
+            !direct_down_sum &&
+            !stream_expert_split_completed &&
+            !generic_q2_down_addr_sum) {
             ok = ds4_gpu_encode_moe_sum_experts(cb,
                                                        down_dst,
                                                        down_dst_off,
@@ -24680,7 +27818,8 @@ int ds4_gpu_routed_moe_batch_tensor(
         bool                   *mid_is_f16) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!out || !gate || !up || !mid || !x || !model_map || !selected || !weights ||
-        n_tokens == 0 || n_total_expert == 0 || n_expert == 0 || n_expert > 6) {
+        n_tokens == 0 || n_total_expert == 0 || n_expert == 0 ||
+        n_expert > DS4_METAL_MAX_EXPERT_USED) {
         return 0;
     }
     if (gate_expert_bytes == 0 || down_expert_bytes == 0 ||
@@ -24870,7 +28009,7 @@ int ds4_gpu_routed_moe_batch_tensor(
                     gate_type, down_type);
             return 0;
         }
-        const bool use_iq2_batch_selected_addr =
+        const bool use_q2_batch_selected_addr =
             ds4_gpu_stream_prefill_batch_selected_addr_enabled(n_tokens,
                                                                n_total_expert,
                                                                n_expert,
@@ -24881,7 +28020,10 @@ int ds4_gpu_routed_moe_batch_tensor(
             !g_quality_mode &&
             getenv("DS4_METAL_MOE_WRITE_CLAMPED_ACT") == NULL &&
             getenv("DS4_METAL_DISABLE_ROUTED_PAIR_SWIGLU_FUSION") == NULL &&
-            g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_pipeline != nil &&
+            ((gate_type == DS4_METAL_TENSOR_IQ2_XXS &&
+              g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_pipeline != nil) ||
+             (gate_type == DS4_METAL_TENSOR_Q2_K &&
+              g_moe_mul_mv_addr_q2_k_pair_swiglu_pipeline != nil)) &&
             g_moe_mul_mv_addr_q2_k_sum6_pipeline != nil;
 
         ds4_gpu_mul_mv_id_args gate_args =
@@ -24930,7 +28072,7 @@ int ds4_gpu_routed_moe_batch_tensor(
              ds4_gpu_q4_table_model_residency_enabled());
         const bool use_mm_id =
             !use_q4_batch_expert_table &&
-            !use_iq2_batch_selected_addr &&
+            !use_q2_batch_selected_addr &&
             n_tokens >= 32u &&
             ds4_gpu_mul_mm_id_map0_name(n_expert) != NULL;
         /*
@@ -24963,7 +28105,7 @@ int ds4_gpu_routed_moe_batch_tensor(
         const bool request_mid_f16 =
             !g_quality_mode &&
             !use_q4_batch_expert_table &&
-            !use_iq2_batch_selected_addr;
+            !use_q2_batch_selected_addr;
         const bool use_mm_id_pair_swiglu =
             use_mm_id &&
             request_mid_f16 &&
@@ -25003,7 +28145,7 @@ int ds4_gpu_routed_moe_batch_tensor(
             }
         }
 
-        if (use_iq2_batch_selected_addr) {
+        if (use_q2_batch_selected_addr) {
             const int had_batch = g_batch_cb != nil;
             if (had_batch && ds4_gpu_end_commands() == 0) {
                 return 0;
@@ -25101,7 +28243,7 @@ int ds4_gpu_routed_moe_batch_tensor(
                 fprintf(stderr, "ds4: Metal Q4 batch expert table residency set is not available\n");
                 return 0;
             }
-        } else if (use_iq2_batch_selected_addr) {
+        } else if (use_q2_batch_selected_addr) {
             if (n_expert > 1 && (!expertsbuf ||
                 ds4_gpu_tensor_bytes(experts) < down_scratch_bytes)) {
                 if (!ds4_gpu_ensure_scratch_buffer(&g_moe_down_scratch_buffer,
@@ -25180,7 +28322,9 @@ int ds4_gpu_routed_moe_batch_tensor(
         const char *moe_stage_filter = getenv("DS4_METAL_MOE_STAGE_PROFILE_FILTER");
         const char *moe_path =
             use_q4_batch_expert_table ? "q4_table_pair_swiglu" :
-            use_iq2_batch_selected_addr ? "iq2_batch_stream_addr" :
+            use_q2_batch_selected_addr ?
+                (gate_type == DS4_METAL_TENSOR_Q2_K ?
+                    "q2_batch_stream_addr" : "iq2_batch_stream_addr") :
             use_mm_id_pair_swiglu ? "mm_id_pair_swiglu" :
             use_mm_id ? "mm_id" :
             (use_tiny_pair_mv ? "tiny_pair_mv" : "mv");
@@ -25241,7 +28385,7 @@ int ds4_gpu_routed_moe_batch_tensor(
             n_tokens <= 4u &&
             down_sum6_pipeline != nil;
         int ok = 0;
-        if (use_iq2_batch_selected_addr) {
+        if (use_q2_batch_selected_addr) {
             ds4_gpu_dsv4_moe_swiglu_weight_args act_args = {
                 .width = expert_mid_dim,
                 .rows = pair_rows,
@@ -25252,9 +28396,13 @@ int ds4_gpu_routed_moe_batch_tensor(
                 .write_clamped = 0,
                 .clamp_value = clamp,
             };
+            id<MTLComputePipelineState> pair_pipeline =
+                gate_type == DS4_METAL_TENSOR_Q2_K ?
+                g_moe_mul_mv_addr_q2_k_pair_swiglu_pipeline :
+                g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_pipeline;
             ok = ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu(
                     cb,
-                    g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_pipeline,
+                    pair_pipeline,
                     &gate_args,
                     &act_args,
                     stream_resources,
@@ -25440,7 +28588,7 @@ int ds4_gpu_routed_moe_batch_tensor(
             use_fused_activation &&
             request_mid_f16;
         if (mid_is_f16) *mid_is_f16 = use_mid_f16;
-        if (ok && use_iq2_batch_selected_addr) {
+        if (ok && use_q2_batch_selected_addr) {
             /* The address-table pair kernel already wrote weighted SwiGLU rows into mid. */
         } else if (ok && use_q4_batch_expert_table) {
             /* The table pair kernel already wrote weighted SwiGLU rows into mid. */
@@ -25540,7 +28688,7 @@ int ds4_gpu_routed_moe_batch_tensor(
         NSUInteger down_dst_off = n_expert == 1 ? ds4_gpu_tensor_offset(out) :
             (expertsbuf ? ds4_gpu_tensor_offset(experts) : 0);
         if (ok) {
-            if (use_iq2_batch_selected_addr) {
+            if (use_q2_batch_selected_addr) {
                 ok = ds4_gpu_encode_mul_mv_addr_q2_sum6(
                         cb,
                         g_moe_mul_mv_addr_q2_k_sum6_pipeline,
@@ -25624,7 +28772,7 @@ int ds4_gpu_routed_moe_batch_tensor(
             n_expert > 1 &&
             !direct_down_sum &&
             !use_q4_batch_expert_table &&
-            !use_iq2_batch_selected_addr) {
+            !use_q2_batch_selected_addr) {
             ok = ds4_gpu_encode_moe_sum_experts(cb,
                                                        down_dst,
                                                        down_dst_off,
@@ -25638,12 +28786,12 @@ int ds4_gpu_routed_moe_batch_tensor(
         if (!ok) return 0;
 
         if (!ds4_gpu_finish_command_buffer(cb, owned, "routed batch MoE")) {
-            if (use_iq2_batch_selected_addr) {
+            if (use_q2_batch_selected_addr) {
                 ds4_gpu_stream_expert_cache_clear_layer(layer_index);
             }
             return 0;
         }
-        if (use_iq2_batch_selected_addr) {
+        if (use_q2_batch_selected_addr) {
             if (!owned) {
                 if (ds4_gpu_end_commands() == 0) {
                     ds4_gpu_stream_expert_cache_clear_layer(layer_index);

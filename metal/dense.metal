@@ -63,6 +63,336 @@ struct ds4_metal_args_mul_mv_ext {
     int16_t r3;
 };
 
+struct ds4_metal_args_glm_q8_0_3d {
+    uint32_t in_dim;
+    uint32_t out_dim;
+    uint32_t n_head;
+    uint32_t blocks;
+    uint64_t row_bytes;
+    uint64_t head_bytes;
+    uint32_t n_tok;
+};
+
+struct ds4_metal_args_glm_attention {
+    uint32_t n_ctx;
+    uint32_t cap;
+    uint32_t n_head;
+    uint32_t head_dim;
+    uint32_t n_rot;
+    uint32_t value_dim;
+    float    scale;
+};
+
+static inline float glm_attention_score_f32(
+        constant ds4_metal_args_glm_attention & args,
+        device const float * q,
+        device const float * k_nope_cache,
+        device const float * k_rot_cache,
+        uint head,
+        uint pos) {
+    const uint k_nope_dim = args.head_dim - args.n_rot;
+    device const float * qh = q + (uint64_t)head * args.head_dim;
+    device const float * kn =
+        k_nope_cache + ((uint64_t)pos * args.n_head + head) * k_nope_dim;
+    device const float * kr = k_rot_cache + (uint64_t)pos * args.n_rot;
+
+    float acc = 0.0f;
+    for (uint i = 0; i < k_nope_dim; i++) {
+        acc += qh[i] * kn[i];
+    }
+    for (uint i = 0; i < args.n_rot; i++) {
+        acc += qh[k_nope_dim + i] * kr[i];
+    }
+    return acc * args.scale;
+}
+
+[[host_name("kernel_glm_attention_decode_heads_f32")]]
+kernel void kernel_glm_attention_decode_heads_f32(
+        constant ds4_metal_args_glm_attention & args,
+        device const float * q,
+        device const float * k_nope_cache,
+        device const float * k_rot_cache,
+        device const float * v_cache,
+        device       float * heads,
+        threadgroup  float * scratch [[threadgroup(0)]],
+        uint head [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint sgitg [[simdgroup_index_in_threadgroup]],
+        uint tiisg [[thread_index_in_simdgroup]],
+        uint ntg [[threads_per_threadgroup]]) {
+    if (head >= args.n_head ||
+        args.n_ctx == 0 ||
+        args.n_ctx > args.cap ||
+        args.n_rot >= args.head_dim) {
+        return;
+    }
+
+    threadgroup float * scores = scratch;
+    threadgroup float * reduce = scratch + args.n_ctx;
+
+    float local_max = -INFINITY;
+    for (uint pos = tid; pos < args.n_ctx; pos += ntg) {
+        const float score =
+            glm_attention_score_f32(args, q, k_nope_cache, k_rot_cache, head, pos);
+        scores[pos] = score;
+        local_max = MAX(local_max, score);
+    }
+
+    float group_max = simd_max(local_max);
+    if (tiisg == 0) reduce[sgitg] = group_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint nsg = (ntg + N_SIMDWIDTH - 1) / N_SIMDWIDTH;
+    group_max = tid < nsg ? reduce[tid] : -INFINITY;
+    group_max = simd_max(group_max);
+    if (tid == 0) reduce[0] = group_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    group_max = reduce[0];
+
+    float local_sum = 0.0f;
+    for (uint pos = tid; pos < args.n_ctx; pos += ntg) {
+        scores[pos] = exp(scores[pos] - group_max);
+        local_sum += scores[pos];
+    }
+
+    float group_sum = simd_sum(local_sum);
+    if (tiisg == 0) reduce[sgitg] = group_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    group_sum = tid < nsg ? reduce[tid] : 0.0f;
+    group_sum = simd_sum(group_sum);
+    if (tid == 0) reduce[0] = group_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    group_sum = MAX(reduce[0], 1.0e-20f);
+    const float inv_sum = 1.0f / group_sum;
+
+    for (uint d = tid; d < args.value_dim; d += ntg) {
+        float acc = 0.0f;
+        for (uint pos = 0; pos < args.n_ctx; pos++) {
+            const float w = scores[pos] * inv_sum;
+            device const float * vh =
+                v_cache + ((uint64_t)pos * args.n_head + head) * args.value_dim;
+            acc += w * vh[d];
+        }
+        heads[(uint64_t)head * args.value_dim + d] = acc;
+    }
+}
+
+[[host_name("kernel_glm_attention_prefill_heads_f32")]]
+kernel void kernel_glm_attention_prefill_heads_f32(
+        constant ds4_metal_args_glm_attention & args,
+        device const float * q,
+        device const float * k_nope_cache,
+        device const float * k_rot_cache,
+        device const float * v_cache,
+        device       float * heads,
+        threadgroup  float * scratch [[threadgroup(0)]],
+        uint3 tg [[threadgroup_position_in_grid]],
+        uint3 tpitg [[thread_position_in_threadgroup]],
+        uint sgitg [[simdgroup_index_in_threadgroup]],
+        uint tiisg [[thread_index_in_simdgroup]],
+        uint3 ntg3 [[threads_per_threadgroup]]) {
+    const uint head = tg.x;
+    const uint tok = tg.y;
+    const uint tid = tpitg.x;
+    const uint ntg = ntg3.x;
+    if (head >= args.n_head ||
+        tok >= args.n_ctx ||
+        args.n_ctx == 0 ||
+        args.n_ctx > args.cap ||
+        args.n_rot >= args.head_dim) {
+        return;
+    }
+
+    const uint k_nope_dim = args.head_dim - args.n_rot;
+    device const float * qh =
+        q + ((uint64_t)tok * args.n_head + head) * args.head_dim;
+    threadgroup float * scores = scratch;
+    threadgroup float * reduce = scratch + args.n_ctx;
+
+    float local_max = -INFINITY;
+    for (uint pos = tid; pos <= tok; pos += ntg) {
+        device const float * kn =
+            k_nope_cache + ((uint64_t)pos * args.n_head + head) * k_nope_dim;
+        device const float * kr = k_rot_cache + (uint64_t)pos * args.n_rot;
+        float acc = 0.0f;
+        for (uint i = 0; i < k_nope_dim; i++) {
+            acc += qh[i] * kn[i];
+        }
+        for (uint i = 0; i < args.n_rot; i++) {
+            acc += qh[k_nope_dim + i] * kr[i];
+        }
+        const float score = acc * args.scale;
+        scores[pos] = score;
+        local_max = MAX(local_max, score);
+    }
+
+    float group_max = simd_max(local_max);
+    if (tiisg == 0) reduce[sgitg] = group_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint nsg = (ntg + N_SIMDWIDTH - 1) / N_SIMDWIDTH;
+    group_max = tid < nsg ? reduce[tid] : -INFINITY;
+    group_max = simd_max(group_max);
+    if (tid == 0) reduce[0] = group_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    group_max = reduce[0];
+
+    float local_sum = 0.0f;
+    for (uint pos = tid; pos <= tok; pos += ntg) {
+        scores[pos] = exp(scores[pos] - group_max);
+        local_sum += scores[pos];
+    }
+
+    float group_sum = simd_sum(local_sum);
+    if (tiisg == 0) reduce[sgitg] = group_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    group_sum = tid < nsg ? reduce[tid] : 0.0f;
+    group_sum = simd_sum(group_sum);
+    if (tid == 0) reduce[0] = group_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    group_sum = MAX(reduce[0], 1.0e-20f);
+    const float inv_sum = 1.0f / group_sum;
+
+    for (uint d = tid; d < args.value_dim; d += ntg) {
+        float acc = 0.0f;
+        for (uint pos = 0; pos <= tok; pos++) {
+            const float w = scores[pos] * inv_sum;
+            device const float * vh =
+                v_cache + ((uint64_t)pos * args.n_head + head) * args.value_dim;
+            acc += w * vh[d];
+        }
+        heads[((uint64_t)tok * args.n_head + head) * args.value_dim + d] = acc;
+    }
+}
+
+[[host_name("kernel_glm_q8_0_3d_heads_transposed_f32")]]
+kernel void kernel_glm_q8_0_3d_heads_transposed_f32(
+        constant ds4_metal_args_glm_q8_0_3d & args,
+        device const char  *w,
+        device const float *x,
+        device       float *out,
+        uint gid [[thread_position_in_grid]]) {
+    const uint64_t row_all = gid;
+    const uint64_t out_count = (uint64_t)args.n_head * (uint64_t)args.out_dim;
+    if (row_all >= out_count || args.out_dim == 0 || args.in_dim == 0) return;
+
+    const uint64_t head = row_all / (uint64_t)args.out_dim;
+    const uint64_t out_i = row_all - head * (uint64_t)args.out_dim;
+    const uint64_t block_i = out_i / 32u;
+    const uint64_t lane_i = out_i - block_i * 32u;
+    if (block_i >= args.blocks) return;
+
+    device const char *base = w + head * args.head_bytes;
+    float acc = 0.0f;
+    for (uint row = 0; row < args.in_dim; row++) {
+        device const block_q8_0 *blk =
+            (device const block_q8_0 *)(base +
+                (uint64_t)row * args.row_bytes +
+                block_i * sizeof(block_q8_0));
+        acc += (float)blk->d * x[row] * (float)blk->qs[lane_i];
+    }
+    out[row_all] = acc;
+}
+
+[[host_name("kernel_glm_q8_0_3d_heads_f32")]]
+kernel void kernel_glm_q8_0_3d_heads_f32(
+        constant ds4_metal_args_glm_q8_0_3d & args,
+        device const char  *w,
+        device const float *x,
+        device       float *out,
+        uint gid [[thread_position_in_grid]]) {
+    const uint64_t row_all = gid;
+    const uint64_t out_count = (uint64_t)args.n_head * (uint64_t)args.out_dim;
+    if (row_all >= out_count || args.out_dim == 0 || args.in_dim == 0) return;
+
+    const uint64_t head = row_all / (uint64_t)args.out_dim;
+    const uint64_t row = row_all - head * (uint64_t)args.out_dim;
+    device const char *base =
+        w + head * args.head_bytes + row * args.row_bytes;
+
+    float acc = 0.0f;
+    for (uint b = 0; b < args.blocks; b++) {
+        device const block_q8_0 *blk =
+            (device const block_q8_0 *)(base + (uint64_t)b * sizeof(block_q8_0));
+        const uint i0 = b * 32u;
+        for (uint i = 0; i < 32u; i++) {
+            const uint xi = i0 + i;
+            if (xi < args.in_dim) {
+                acc += (float)blk->d * (float)blk->qs[i] * x[xi];
+            }
+        }
+    }
+    out[row_all] = acc;
+}
+
+[[host_name("kernel_glm_q8_0_3d_heads_transposed_batch_f32")]]
+kernel void kernel_glm_q8_0_3d_heads_transposed_batch_f32(
+        constant ds4_metal_args_glm_q8_0_3d & args,
+        device const char  *w,
+        device const float *x,
+        device       float *out,
+        uint gid [[thread_position_in_grid]]) {
+    const uint64_t head_out = (uint64_t)args.n_head * (uint64_t)args.out_dim;
+    const uint64_t out_count = (uint64_t)args.n_tok * head_out;
+    if ((uint64_t)gid >= out_count || args.out_dim == 0 || args.in_dim == 0) return;
+
+    const uint64_t tok = (uint64_t)gid / head_out;
+    const uint64_t row_all = (uint64_t)gid - tok * head_out;
+    const uint64_t head = row_all / (uint64_t)args.out_dim;
+    const uint64_t out_i = row_all - head * (uint64_t)args.out_dim;
+    const uint64_t block_i = out_i / 32u;
+    const uint64_t lane_i = out_i - block_i * 32u;
+    if (block_i >= args.blocks) return;
+
+    device const char *base = w + head * args.head_bytes;
+    device const float *xt = x + tok * (uint64_t)args.in_dim;
+    float acc = 0.0f;
+    for (uint row = 0; row < args.in_dim; row++) {
+        device const block_q8_0 *blk =
+            (device const block_q8_0 *)(base +
+                (uint64_t)row * args.row_bytes +
+                block_i * sizeof(block_q8_0));
+        acc += (float)blk->d * xt[row] * (float)blk->qs[lane_i];
+    }
+    out[gid] = acc;
+}
+
+[[host_name("kernel_glm_q8_0_3d_heads_batch_f32")]]
+kernel void kernel_glm_q8_0_3d_heads_batch_f32(
+        constant ds4_metal_args_glm_q8_0_3d & args,
+        device const char  *w,
+        device const float *x,
+        device       float *out,
+        uint gid [[thread_position_in_grid]]) {
+    const uint64_t head_out = (uint64_t)args.n_head * (uint64_t)args.out_dim;
+    const uint64_t out_count = (uint64_t)args.n_tok * head_out;
+    if ((uint64_t)gid >= out_count || args.out_dim == 0 || args.in_dim == 0) return;
+
+    const uint64_t tok = (uint64_t)gid / head_out;
+    const uint64_t row_all = (uint64_t)gid - tok * head_out;
+    const uint64_t head = row_all / (uint64_t)args.out_dim;
+    const uint64_t row = row_all - head * (uint64_t)args.out_dim;
+    device const char *base =
+        w + head * args.head_bytes + row * args.row_bytes;
+    device const float *xt = x + tok * (uint64_t)args.in_dim;
+
+    float acc = 0.0f;
+    for (uint b = 0; b < args.blocks; b++) {
+        device const block_q8_0 *blk =
+            (device const block_q8_0 *)(base + (uint64_t)b * sizeof(block_q8_0));
+        const uint i0 = b * 32u;
+        for (uint i = 0; i < 32u; i++) {
+            const uint xi = i0 + i;
+            if (xi < args.in_dim) {
+                acc += (float)blk->d * (float)blk->qs[i] * xt[xi];
+            }
+        }
+    }
+    out[gid] = acc;
+}
+
 template<short NR0>
 static inline void helper_mv_reduce_and_write(
         device float * dst_f32,
@@ -188,6 +518,32 @@ kernel void kernel_mul_mv_q8_0_f32(
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0, constant ds4_metal_args_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+}
+
+[[host_name("kernel_mul_mv_q8_0_f32_nr4")]]
+kernel void kernel_mul_mv_q8_0_f32_nr4(
+        constant ds4_metal_args_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_q8_0_f32_impl<4, constant ds4_metal_args_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+}
+
+[[host_name("kernel_mul_mv_q8_0_f32_nr8")]]
+kernel void kernel_mul_mv_q8_0_f32_nr8(
+        constant ds4_metal_args_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_q8_0_f32_impl<8, constant ds4_metal_args_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
 // Decode shared-expert gate/up projections followed by SwiGLU:

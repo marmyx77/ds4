@@ -175,10 +175,17 @@ def main():
     kv_b = next(row for row in recipe_rows if row.name.endswith("kv_b_proj.weight"))
     require_equal(expert_42.gguf_name, "blk.3.ffn_gate_exps.weight")
     require_equal(expert_42.gguf_expert, 42)
+    require_equal(expert_42.type_id, 10)
     require_equal(expert_42.mapping_ok, True)
     require_equal(kv_b.gguf_name, "UNMAPPED")
     require_equal(kv_b.gguf_expert, None)
     require_equal(kv_b.mapping_ok, False)
+
+    iq2_recipe_rows = planner.build_runtime_recipe(tensors, "ds4-native-64g-iq2gateup")
+    iq2_expert_42 = next(row for row in iq2_recipe_rows if row.name.endswith(".42.gate_proj.weight"))
+    require_equal(iq2_expert_42.type_id, 16)
+    require_equal(iq2_expert_42.runtime_ok, True)
+    require_equal(iq2_expert_42.quantizer_ok, True)
 
     output_tensors = (
         planner.HFTensorSize(
@@ -220,6 +227,13 @@ def main():
     require_equal(by_name["blk.3.attn_k_b.weight"].shape, (64, 32, 2))
     require_equal(by_name["blk.3.attn_v_b.weight"].transform, "split_kv_b_v")
     require_equal(by_name["blk.3.attn_v_b.weight"].shape, (32, 32, 2))
+
+    iq2_output_rows = planner.build_runtime_gguf_plan(
+        output_tensors, "ds4-native-64g-iq2gateup", fake_shape(planner)
+    )
+    iq2_by_name = {row.name: row for row in iq2_output_rows}
+    require_equal(iq2_by_name["blk.3.ffn_gate_exps.weight"].type_id, 16)
+    require_equal(iq2_by_name["blk.3.ffn_gate_exps.weight"].runtime_ok, True)
 
     with tempfile.TemporaryDirectory(prefix="glm-dsa-plan-") as tmp:
         source = Path(tmp) / "source.gguf"

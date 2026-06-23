@@ -118,18 +118,61 @@ separate from the generic resident tensor kernels needed before the complete GLM
 generation path can run.
 
 Normal generation still rejects GLM-DSA GGUFs early instead of falling through to
-DeepSeek tensor binding.  Narrow CPU diagnostic paths are available.
-`--first-token-test` validates the GLM-5.2 ds4-native metadata profile, binds
-the 78 base layers, runs the single causal token through MLA value projection,
-dense/sparse FFN, top-8 routed MoE, and the output head, then prints the final
-logits.  `--glm-dsa-prompt-test` runs a short-prompt causal prefill path capped
-at 64 tokens.  For those prompts, DSA top-k selection is not sparse because
-GLM-5.2 uses `indexer.top_k=2048`, so all causal prompt tokens are visible while
-Q/K RoPE attention is still exercised.  `--glm-dsa-greedy-test` adds a cached
-greedy diagnostic over the same short-prompt path: prompt prefill fills a
-per-layer GLM K-nope/K-rot/V cache, later generated tokens run incrementally,
-`-n` is capped at 4 generated tokens, and the total prefix remains capped at 64
-tokens.  The diagnostic caps can be raised for controlled experiments with
+DeepSeek tensor binding.  For usable short generations, run the explicit preview
+mode:
+
+```sh
+./ds4 --metal --glm-dsa-preview \
+  -m misc/glm52-model/glm52-ds4-native-64g.gguf \
+  -p "The capital of France is" \
+  --temp 0 -n 8
+```
+
+`--glm-dsa-preview` uses the same rendered chat prompt path as ordinary `ds4 -p`,
+streams generated token text through the normal CLI token printer, stops before
+emitting the next chat role marker, supports `--temp`, `--top-p`, `--min-p`, and
+`--seed`, and uses `--ctx` as the total short-context token budget.  The preview
+is backed by a local `ds4_session` with an incremental GLM KV cache, so one-shot
+generation and the interactive prompt use the same session-facing primitives.  If
+no prompt is supplied, it starts an interactive `glm-dsa>` prompt with `/clear`,
+`/ctx`, and `/read` commands.  Ctrl-C interrupts the active preview turn between
+GLM layers and returns to the prompt without keeping that partial turn in the
+local transcript.  Preview mode defaults to direct no-thinking replies unless
+`--think` or `--think-max` is passed; Think Max still follows the normal CLI rule
+and downgrades to normal thinking below 393216 context tokens.  Its default
+budget is 64 total prompt plus generated tokens, and any requested context is
+clamped to `indexer.top_k` because this path does not implement the long-context
+DSA indexer graph yet.  The GLM session does not yet support session payload
+snapshots, MTP, or the full backend graph.  In practice, `--ctx 64` is the
+conservative 64 GiB preview setting; larger values are experimental memory
+tests.
+
+The same local session path is also available through the server with an
+explicit preview flag:
+
+```sh
+./ds4-server --metal --glm-dsa-preview --ctx 64 --tokens 8 \
+  -m misc/glm52-model/glm52-ds4-native-64g.gguf
+```
+
+That server path uses the existing OpenAI/Anthropic-compatible parser, sampler,
+streaming code, and one in-memory `ds4_session`.  It also installs GLM chat
+marker strings as default stop sequences so protocol markers do not leak into
+JSON responses.  It rejects disk KV checkpoints, MTP, distributed inference, and
+SSD streaming for GLM-DSA.
+
+Narrow CPU diagnostic paths are still available.  `--first-token-test` validates
+the GLM-5.2 ds4-native metadata profile, binds the 78 base layers, runs the
+single causal token through MLA value projection, dense/sparse FFN, top-8 routed
+MoE, and the output head, then prints the final logits.
+`--glm-dsa-prompt-test` runs a short-prompt causal prefill path capped at 64
+tokens.  For those prompts, DSA top-k selection is not sparse because GLM-5.2
+uses `indexer.top_k=2048`, so all causal prompt tokens are visible while Q/K
+RoPE attention is still exercised.  `--glm-dsa-greedy-test` adds a cached greedy
+diagnostic over the same short-prompt path: prompt prefill fills a per-layer GLM
+K-nope/K-rot/V cache, later generated tokens run incrementally, `-n` is capped at
+4 generated tokens, and the total prefix remains capped at 64 tokens.  The
+diagnostic caps can be raised for controlled experiments with
 `DS4_GLM_DSA_PROMPT_TEST_MAX_TOKENS` and
 `DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS`; values are still clamped to
 `indexer.top_k`, because the diagnostic path only represents prefixes where all
@@ -140,11 +183,38 @@ settings.  On an AWS `g6e.4xlarge` CUDA host, the same `-n 6` raised-cap run
 without cache-check still reached about 75.9 GiB max RSS, so the larger memory
 footprint is in the diagnostic inference path itself rather than only in the
 cache-check reference recomputation.  These paths intentionally do not implement
-production session integration, MTP policy, sampling, or full
-Metal/CUDA/ROCm GLM graph execution.  On CUDA builds, `--cuda` initializes the
-CUDA backend for GLM diagnostics and runs the final GLM RMSNorm plus Q8_0
-vocabulary projection on CUDA.  The GLM layer driver, attention softmax, cache
-maintenance, and FFN/MoE work still use the CPU diagnostic kernels by default.
+production session integration, MTP policy, server reuse, or full Metal/CUDA/ROCm
+GLM graph execution.  On CUDA builds, `--cuda` initializes the CUDA backend for
+GLM preview/diagnostics and runs the final GLM RMSNorm plus Q8_0 vocabulary
+projection on CUDA.  On Metal builds, `--metal` initializes the Metal backend for
+GLM preview/diagnostics and uses the same GPU RMSNorm plus Q8_0 vocabulary
+projection path.  The GLM layer driver, attention softmax, cache maintenance,
+and FFN/MoE work still use the CPU diagnostic kernels by default.
+`DS4_GLM_DSA_ENABLE_BACKEND_Q8_2D=1` opts in to the first mixed layer tranche:
+resident GLM Q8_0 2D projections (`attn_q_a`, `attn_q_b`, `attn_kv_a_mqa`,
+`attn_output`, dense FFN, and shared-expert gate/up/down) run through the
+existing backend Q8_0 matmul API, while GLM 3D projections, attention softmax,
+cache maintenance, routing, and routed Q2_K experts remain in the CPU diagnostic
+driver.  This maps substantially more model spans and is deliberately off by
+default.  Set `DS4_GLM_DSA_DISABLE_BACKEND_Q8_2D=1` to force these projections
+back to CPU.  `DS4_GLM_DSA_BACKEND_Q8_2D_CHECK=1` compares each opted-in 2D
+projection against the CPU projection; `DS4_GLM_DSA_BACKEND_Q8_2D_CHECK_TOL`
+overrides the default tolerance (`1e-3` on CUDA, `1e-1` on Metal).
+`DS4_GLM_DSA_ENABLE_BACKEND_MOE=1` is an even narrower routed-MoE probe.  The
+GLM router remains CPU-side because GLM uses sigmoid probabilities plus bias for
+top-8 selection, not the existing DeepSeek router math.  The selected expert ids
+and weights are then written to the backend routed-MoE entry point.  This path is
+diagnostic only and is off by default.  On the current 244.14 GiB ds4-native
+Q2_K artifact, an Apple M5 Pro / 64 GiB Metal run with
+`DS4_METAL_NO_RESIDENCY=1 DS4_METAL_NO_MODEL_WARMUP=1` mapped `227767.77 MiB` of
+routed tensor spans, completed `--first-token-test -p x` in `92.85s`, and spent
+`77.74s` in routed MoE.  That proves the existing generic backend entry point can
+execute the GLM top-8 shape, but it is slower than the CPU routed diagnostic on
+this 64 GiB setup because it binds broad mmap-backed routed tensors.  A usable
+Metal path needs top-8 selected-expert streaming/cache support.  Set
+`DS4_GLM_DSA_BACKEND_MOE_CHECK=1` to compare against the CPU routed-MoE reference;
+`DS4_GLM_DSA_BACKEND_MOE_CHECK_TOL` overrides the default tolerance (`5e-2` on
+CUDA, `1.0` on Metal).
 `DS4_GLM_DSA_ENABLE_CUDA_3D_Q8=1` opts in to CUDA execution for the cache-clean
 GLM `attn_k_b` transposed Q8_0 3D projection.  The non-transposed `attn_v_b`
 projection is still more numerically sensitive in the cached diagnostic path and
@@ -152,18 +222,21 @@ therefore remains disabled unless `DS4_GLM_DSA_ENABLE_CUDA_3D_Q8_V=1` is also
 set.  Set `DS4_GLM_DSA_DISABLE_CUDA_3D_Q8=1` to force all GLM Q8_0 3D
 projections back to CPU, `DS4_GLM_DSA_DISABLE_CUDA_3D_Q8_K=1` or
 `DS4_GLM_DSA_DISABLE_CUDA_3D_Q8_V=1` to isolate one side, and
-`DS4_GLM_DSA_DISABLE_CUDA_OUTPUT_HEAD=1` to force the old CPU output head.  Set
+`DS4_GLM_DSA_DISABLE_CUDA_OUTPUT_HEAD=1` or
+`DS4_GLM_DSA_DISABLE_METAL_OUTPUT_HEAD=1` to force the old CPU output head.  Set
 `DS4_GLM_DSA_CUDA_3D_CHECK=1` to compare every opted-in CUDA GLM Q8_0 3D
 projection against the CPU projection, or `DS4_GLM_DSA_CUDA_CHECK=1` to enable
-all current CUDA diagnostic checks, including the output head.  For deeper CUDA
-3D projection triage, `DS4_GLM_DSA_CUDA_3D_LAYER_CHECK=1` compares each prompt
-layer output against the CPU layer output while running the opted-in CUDA
-projection path.  Set
+all current CUDA diagnostic checks, including the output head.  Set
+`DS4_GLM_DSA_METAL_CHECK=1` to compare the Metal output head against the CPU
+output head; `DS4_GLM_DSA_METAL_CHECK_TOL` overrides the default `1e-1`
+maximum-logit-difference tolerance.  For deeper CUDA 3D projection triage,
+`DS4_GLM_DSA_CUDA_3D_LAYER_CHECK=1` compares each prompt layer output against
+the CPU layer output while running the opted-in CUDA projection path.  Set
 `DS4_GLM_DSA_CACHE_CHECK=1` to make the cached greedy diagnostic recompute each
 checked prefix through the full short-prompt CPU path and compare logits;
 `DS4_GLM_DSA_CACHE_CHECK_TOL` overrides the default `1e-3`
 maximum-logit-difference tolerance.  Use `--expert-profile FILE`, or
-`DS4_EXPERT_PROFILE=FILE`, on GLM diagnostic runs to write the same routed
+`DS4_EXPERT_PROFILE=FILE`, on GLM preview/diagnostic runs to write the same routed
 expert locality JSON used by the existing Metal decode profiler.  GLM profiles
 record CPU router selections from the primary diagnostic pass, simulate
 per-layer latest-N expert caches, and can also write a hotlist with
@@ -219,11 +292,11 @@ python3 gguf-tools/glm_dsa_plan.py \
   --index https://huggingface.co/zai-org/GLM-5.2/raw/main/model.safetensors.index.json \
   --tensor-sizes \
   --expert-cache 23GiB \
-  --runtime-recipe ds4-native-64g \
-  --dump-runtime-recipe /tmp/glm52-ds4-native-64g.tsv \
-  --dump-runtime-gguf-plan /tmp/glm52-ds4-native-64g-gguf-plan.tsv \
+  --runtime-recipe ds4-native-64g-iq2gateup \
+  --dump-runtime-recipe /tmp/glm52-ds4-native-64g-iq2gateup.tsv \
+  --dump-runtime-gguf-plan /tmp/glm52-ds4-native-64g-iq2gateup-gguf-plan.tsv \
   --gguf-meta gguf/glm52/UD-IQ2_M/GLM-5.2-UD-IQ2_M-00001-of-00006.gguf \
-  --write-runtime-gguf-template /tmp/glm52-ds4-native-64g-template.gguf
+  --write-runtime-gguf-template /tmp/glm52-ds4-native-64g-iq2gateup-template.gguf
 ```
 
 This is still read-only.  It chooses ds4-native GGUF types for each HF tensor
@@ -234,9 +307,21 @@ HF name, target GGUF name, optional routed expert id, mapping status, source
 shape, target type, and support flags.  The optional GGUF-plan TSV reports the
 post-transform output tensors after routed expert packing and `kv_b_proj`
 splitting.  The first `ds4-native-64g` recipe keeps resident 2D tensors in
-runtime-supported types (`q8_0`, `f16`, or `f32`) and uses `q2_k` for routed
+runtime-supported types (`q8_0`, `f16`, or `f32`) and uses `q2_k` for all routed
 experts.  Its byte accounting uses the real GGUF block sizes, so `q2_k` is
 reported as 2.625 bpw rather than an idealized 2.0 bpw.
+
+`ds4-native-64g-iq2gateup` is the current preferred experimental recipe for the
+64 GiB target.  It keeps routed expert down projections in `q2_k`, but switches
+routed expert gate/up projections to `iq2_xxs`, matching the asymmetric
+quantization style used by ds4's DeepSeek Flash Q2 path.  On the current GLM-5.2
+headers this reduces the post-transform GGUF tensor payload estimate from
+244.13 GiB to 212.07 GiB.  More importantly for the 64 GiB runtime plan, routed
+expert bytes drop from 224.44 GiB to 192.38 GiB and resident non-routed bytes
+drop to 19.70 GiB, leaving about 0.56 GiB of margin under the current 23 GiB
+expert-cache budget model.  The recipe has zero current ds4 kernel-type,
+quantizer-target, and block-alignment blockers after the existing GGUF
+transforms.
 
 On the current GLM-5.2 headers, the 23 GiB expert-cache run has no current
 type/kernel, quantizer-target, or block-alignment blockers.  It still reports 79
@@ -250,7 +335,8 @@ After applying the planned transforms, the full GLM-5.2 header manifest becomes
 1524 GGUF output tensors: 1138 direct copies, 228 packed routed expert tensors,
 79 split K-B tensors, and 79 split V-B tensors.  That post-transform manifest has
 zero current ds4 type/kernel, quantizer-target, and block-alignment blockers for
-the `ds4-native-64g` recipe, with 244.13 GiB of target tensor bytes.
+both the baseline `ds4-native-64g` recipe and the smaller
+`ds4-native-64g-iq2gateup` recipe.
 
 `--write-runtime-gguf-template` copies metadata and tokenizer records from a
 source GLM GGUF, drops `split.*` keys, and writes a header-only single-file GGUF
@@ -284,7 +370,7 @@ shared-indexer layers intentionally do not carry their own indexer tensors.
 Complete generation still needs the long-context indexer graph, production
 session integration, MTP policy, and release-backend routed execution.
 
-The first full `ds4-native-64g` GLM-5.2 artifact was generated from the public
+The first full baseline `ds4-native-64g` GLM-5.2 artifact was generated from the public
 HF safetensors with that command shape and a header-only runtime template.  The
 resulting single-file GGUF is 244.14 GiB on disk and describes 244.13 GiB of
 tensors: 17.56 GiB of `q8_0`, 2.14 GiB of `f16`, and 224.44 GiB of routed
@@ -321,6 +407,100 @@ projections, matched the checked projection to the CPU path exactly on the
 France sample, and remained cache-check clean end-to-end
 (`logits_max=7.62939e-06`, unchanged top token, `Paris`, 67.7 GiB max RSS,
 zero swap, 1:18.51 wall time, exit status 0).
+The same ds4-native GGUF was then run on a real 64 GiB CUDA host by resizing the
+AWS instance to `g6e.2xlarge` (one L40S, 61 GiB visible RAM, no swap) and using
+the K-only CUDA 3D diagnostic path:
+
+```sh
+DS4_GLM_DSA_ENABLE_CUDA_3D_Q8=1 \
+  ./ds4 --cuda --glm-dsa-greedy-test -n 1 \
+  -m /mnt/ds4-glm52/out/glm52-ds4-native-64g.gguf \
+  -p "The capital of France is"
+```
+
+That run generated `Paris`, exited with status 0, and reported 62,623,984 kB
+max RSS, zero swap, and 2:23.91 wall time.  The same host generated `Paris.`
+with `-n 2` at 62,034,396 kB max RSS and zero swap.  With
+`DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS=8`, the raised-cap diagnostic generated
+eight greedy tokens at 62,431,552 kB max RSS, zero swap, and 2:17.97 wall time.
+This is the current positive 64 GiB CUDA envelope result for the GLM diagnostic
+path: CUDA is active for backend initialization, the output head, and the
+opt-in cache-clean K projection, while the GLM layer driver and routed experts
+still execute through the CPU diagnostic kernels.
+The transferred GGUF was also run locally on an Apple M5 Pro MacBook Pro with
+64 GiB RAM.  The Metal build mapped only the GLM diagnostic output-head spans
+as Metal model views (`964.25 MiB`) and generated `Paris` with:
+
+```sh
+./ds4 --metal --glm-dsa-greedy-test -n 1 \
+  -m misc/glm52-model/glm52-ds4-native-64g.gguf \
+  -p "The capital of France is"
+```
+
+That run exited with status 0, reported 47,871,590,400 bytes max RSS, zero
+process swaps, and 51.36 seconds wall time.  The same machine generated
+`Paris.` with `-n 2` at 47,911,092,224 bytes max RSS, zero process swaps, and
+62.11 seconds wall time.  With `DS4_GLM_DSA_GREEDY_TEST_MAX_TOKENS=8`, the
+raised-cap diagnostic completed eight greedy tokens at 47,920,578,560 bytes max
+RSS, zero process swaps, and 68.08 seconds wall time.  The Metal output-head
+check on the `-n 1` France prompt observed the same top token as CPU with
+`logits_max=0.0885763` and `logits_rms=0.0100301`; this is why the Metal check
+uses a looser default tolerance than the CUDA output-head check.  With the
+default `tol=0.1`, `DS4_GLM_DSA_METAL_CHECK=1` passes on that prompt.
+After the preview CLI was promoted from the diagnostic harness, the same local
+Metal machine generated a clean user-facing answer with:
+
+```sh
+./ds4 --metal --glm-dsa-preview -n 8 --temp 0 \
+  -m misc/glm52-model/glm52-ds4-native-64g.gguf \
+  -p "The capital of France is"
+```
+
+That command printed `Paris.`, stopped before emitting the next `<|user|>` role
+marker, exited with status 0, and reported 46,099,660,800 bytes max RSS, zero
+process swaps, and 62.91 seconds wall time.  A later post-guard run through the
+same session path reported 45,976,141,824 bytes max RSS, zero process swaps, and
+63.34 seconds wall time.  Without `-p`, the same flag started
+the interactive `glm-dsa>` prompt; a manual France turn printed `Paris.`, returned
+to the prompt, and `/quit` exited cleanly at 47,677,816,832 bytes max RSS, zero
+process swaps, and 89.68 seconds wall time including startup and the single turn.
+
+The backend Q8_0 2D projection tranche is intentionally opt-in:
+`DS4_GLM_DSA_ENABLE_BACKEND_Q8_2D=1` maps the GLM Q8_0 2D tensors and routes
+those projections through the active Metal/CUDA backend while the GLM layer
+driver and routed MoE remain on the CPU diagnostic path.  Reusable backend
+scratch reduced the local Metal first-token diagnostic from 8.32 seconds to
+2.87 seconds with the same top token and no swap.  The full short-preview France
+prompt still stayed around 73.13 seconds, even after batched prompt-path Q8_0
+projection checks passed.  `DS4_GLM_DSA_STAGE_PROFILE=1` explains why: a profiled
+first-token run spent about 4.91 seconds of 5.99 seconds in routed MoE, while
+attention took about 0.88 seconds.  The next speed target is therefore top-8
+routed MoE on the release backends, not more Q8_0 projection plumbing.
+With `DS4_GLM_DSA_ENABLE_BACKEND_Q8_2D=1`, the Metal build mapped 16.03 GiB of
+GLM 2D/output-head model spans and completed `--first-token-test -p x` in 7.12
+seconds with 8.44 GiB max RSS and zero swaps.  The stricter 2D projection check
+started cleanly but exceeded the default Metal `0.1` tolerance by layer 9, so the
+mixed path remains opt-in.  The same opt-in preview still generated `Paris.` for
+the France prompt and stopped on the GLM role marker at step 3, but the full
+short-prompt preview remained 73.76 seconds because each GLM token/layer still
+round-trips through CPU-owned attention, cache, routing, and routed expert code.
+This is useful backend bring-up evidence, not a full GLM graph.
+This is the current smallest end-user command for the 64 GiB Metal preview path.
+The matching short-context server path was smoke-tested with:
+
+```sh
+./ds4-server --metal --glm-dsa-preview --ctx 64 --tokens 8 \
+  --port 18084 -m misc/glm52-model/glm52-ds4-native-64g.gguf
+curl -sS -X POST http://127.0.0.1:18084/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"model":"glm-dsa-preview","messages":[{"role":"user","content":"The capital of France is"}],"max_tokens":4,"temperature":0,"think":false}'
+```
+
+That request returned a normal Chat Completions JSON response with
+`content:"Paris"` and `finish_reason:"stop"` after 75.99 seconds of prefill and
+21.43 seconds of decode on the same 64 GiB Metal machine.  The output is
+functionally correct but still far too slow for Flash-like use because GLM layers
+remain on the CPU preview driver.
 The same CUDA K-3D path now also supports GLM routed-expert profiling.  On the
 full 244 GiB GGUF, `--cuda --glm-dsa-greedy-test -n 1 --expert-profile` for the
 France prompt generated `Paris`, wrote a JSON profile and hotlist, and recorded

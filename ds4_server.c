@@ -907,14 +907,25 @@ static bool model_alias_enables_thinking(const char *model) {
 }
 
 static const char *server_model_id_from_engine(ds4_engine *engine) {
+    if (ds4_engine_is_glm_dsa(engine)) return "glm-dsa-preview";
     return ds4_engine_model_id(engine) == 1 ?
            "deepseek-v4-pro" : "deepseek-v4-flash";
 }
 
-static bool server_model_alias_known(const char *id) {
-    return id &&
-           (!strcmp(id, "deepseek-v4-flash") ||
-            !strcmp(id, "deepseek-v4-pro"));
+static bool server_model_alias_known(ds4_engine *engine, const char *id) {
+    if (!id) return false;
+    if (ds4_engine_is_glm_dsa(engine)) {
+        return !strcmp(id, "glm-dsa-preview");
+    }
+    return !strcmp(id, "deepseek-v4-flash") ||
+           !strcmp(id, "deepseek-v4-pro");
+}
+
+static bool server_token_is_stop(ds4_engine *engine, int token) {
+    if (token == ds4_token_eos(engine)) return true;
+    return ds4_engine_is_glm_dsa(engine) &&
+           (token == ds4_token_user(engine) ||
+            token == ds4_token_assistant(engine));
 }
 
 static void stop_list_clear(stop_list *stops) {
@@ -935,6 +946,15 @@ static void stop_list_push(stop_list *stops, char *s) {
     size_t n = strlen(s);
     if (n > stops->max_len) stops->max_len = n;
     stops->v[stops->len++] = s;
+}
+
+static void request_add_glm_dsa_stop_markers(request *r) {
+    stop_list_push(&r->stops, xstrdup("<\xef\xbd\x9c"));
+    stop_list_push(&r->stops, xstrdup("<|end"));
+    stop_list_push(&r->stops, xstrdup("<|user"));
+    stop_list_push(&r->stops, xstrdup("<|assistant"));
+    stop_list_push(&r->stops, xstrdup("<|User"));
+    stop_list_push(&r->stops, xstrdup("<|Assistant"));
 }
 
 static bool parse_stop(const char **p, stop_list *out) {
@@ -2782,6 +2802,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     r->has_tools = tool_schemas && tool_schemas[0] && !tool_choice_none;
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
+    if (!got_thinking && ds4_engine_is_glm_dsa(e)) thinking_enabled = false;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
     kv_cache_restore_tool_memory_for_messages(s, &msgs);
@@ -2981,6 +3002,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     r->has_tools = tool_schemas && tool_schemas[0] && !tool_choice_none;
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
+    if (!got_thinking && ds4_engine_is_glm_dsa(e)) thinking_enabled = false;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
     if (!anthropic_validate_tool_results(s, &msgs,
@@ -3920,6 +3942,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
     r->has_tools = active_tool_schemas && active_tool_schemas[0];
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
+    if (!got_thinking && ds4_engine_is_glm_dsa(e)) thinking_enabled = false;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
     if (!responses_validate_tool_outputs(s, &msgs, r->think_mode,
@@ -4110,6 +4133,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
     }
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
+    if (!got_thinking && ds4_engine_is_glm_dsa(e)) thinking_enabled = false;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
     buf rendered = {0};
@@ -10408,7 +10432,7 @@ decode_again:
             temperature = 0.0f;
         }
         int token = ds4_session_sample(s->session, temperature, top_k, top_p, min_p, &rng);
-        if (token == ds4_token_eos(s->engine)) {
+        if (server_token_is_stop(s->engine, token)) {
             finish = "stop";
             break;
         }
@@ -10443,7 +10467,7 @@ decode_again:
         bool stop_decode = false;
         for (int ti = 0; ti < ntok && completion < max_tokens; ti++) {
             token = toks[ti];
-            if (token == ds4_token_eos(s->engine)) {
+            if (server_token_is_stop(s->engine, token)) {
                 finish = "stop";
                 stop_decode = true;
                 break;
@@ -11226,9 +11250,13 @@ static bool send_model(server *s, int fd, const char *id) {
 static bool send_models(server *s, int fd) {
     buf b = {0};
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
-    append_model_json(&b, s, "deepseek-v4-flash");
-    buf_putc(&b, ',');
-    append_model_json(&b, s, "deepseek-v4-pro");
+    if (ds4_engine_is_glm_dsa(s->engine)) {
+        append_model_json(&b, s, "glm-dsa-preview");
+    } else {
+        append_model_json(&b, s, "deepseek-v4-flash");
+        buf_putc(&b, ',');
+        append_model_json(&b, s, "deepseek-v4-pro");
+    }
     buf_puts(&b, "]}\n");
     bool ok = http_response(fd, s->enable_cors, 200, "application/json", b.ptr);
     buf_free(&b);
@@ -11271,7 +11299,7 @@ static void *client_main(void *arg) {
     const size_t model_path_prefix_len = strlen(model_path_prefix);
     if (!strcmp(hr.method, "GET") &&
         !strncmp(hr.path, model_path_prefix, model_path_prefix_len) &&
-        server_model_alias_known(hr.path + model_path_prefix_len))
+        server_model_alias_known(s->engine, hr.path + model_path_prefix_len))
     {
         send_model(s, fd, hr.path + model_path_prefix_len);
         http_request_free(&hr);
@@ -11308,6 +11336,9 @@ static void *client_main(void *arg) {
     if (!req.model_from_request) {
         free(req.model);
         req.model = xstrdup(server_model_id_from_engine(s->engine));
+    }
+    if (ds4_engine_is_glm_dsa(s->engine)) {
+        request_add_glm_dsa_stop_markers(&req);
     }
     if (request_exceeds_context(&req, ctx_size)) {
         http_error_context_length_exceeded(fd, s->enable_cors, &req, req.prompt.len, ctx_size);
@@ -11393,6 +11424,8 @@ typedef struct {
     int port;
     int ctx_size;
     int default_tokens;
+    bool ctx_size_set;
+    bool default_tokens_set;
     const char *chdir_path;
     const char *trace_path;
     const char *kv_disk_dir;
@@ -11510,6 +11543,16 @@ static ds4_backend default_server_backend(void) {
 #endif
 }
 
+static bool server_env_truthy(const char *name) {
+    const char *v = getenv(name);
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+static bool server_glm_dsa_strict_env_enabled(void) {
+    return server_env_truthy("DS4_GLM_DSA_REQUIRE_METAL_FULL_GRAPH") ||
+           server_env_truthy("DS4_GLM_DSA_STRICT_GPU");
+}
+
 static server_config parse_options(int argc, char **argv) {
     server_config c = {
         .engine = {
@@ -11562,8 +11605,10 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.mtp_margin = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 1000.0f);
         } else if (!strcmp(arg, "-c") || !strcmp(arg, "--ctx")) {
             c.ctx_size = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+            c.ctx_size_set = true;
         } else if (!strcmp(arg, "-n") || !strcmp(arg, "--tokens")) {
             c.default_tokens = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+            c.default_tokens_set = true;
         } else if (!strcmp(arg, "-t") || !strcmp(arg, "--threads")) {
             c.engine.n_threads = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--chdir")) {
@@ -11652,6 +11697,8 @@ static server_config parse_options(int argc, char **argv) {
             directional_steering_scale_set = true;
         } else if (!strcmp(arg, "--warm-weights")) {
             c.engine.warm_weights = true;
+        } else if (!strcmp(arg, "--glm-dsa-preview")) {
+            c.engine.glm_dsa_preview = true;
         } else if (!strcmp(arg, "--metal")) {
             c.engine.backend = DS4_BACKEND_METAL;
 #ifdef DS4_ROCM_BUILD
@@ -11680,6 +11727,41 @@ static server_config parse_options(int argc, char **argv) {
     }
     if (c.engine.directional_steering_file && !directional_steering_scale_set) {
         c.engine.directional_steering_ffn = 1.0f;
+    }
+    const bool glm_dsa_strict = server_glm_dsa_strict_env_enabled();
+    const bool glm_dsa_limited_session = c.engine.glm_dsa_preview || glm_dsa_strict;
+    if (glm_dsa_strict && c.engine.backend != DS4_BACKEND_METAL) {
+        server_log(DS4_LOG_DEFAULT,
+                   "ds4-server: DS4_GLM_DSA_REQUIRE_METAL_FULL_GRAPH requires --metal");
+        exit(2);
+    }
+    if (glm_dsa_limited_session) {
+        if (!c.ctx_size_set) c.ctx_size = 64;
+        if (!c.default_tokens_set) c.default_tokens = 64;
+        if (c.kv_disk_dir) {
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: GLM-DSA short-context server mode does not support --kv-disk-dir yet");
+            exit(2);
+        }
+        if (c.engine.mtp_path || c.engine.mtp_draft_tokens > 1) {
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: GLM-DSA short-context server mode does not support MTP yet");
+            exit(2);
+        }
+        if (c.engine.ssd_streaming || c.engine.ssd_streaming_cold ||
+            c.engine.ssd_streaming_cache_experts != 0 ||
+            c.engine.ssd_streaming_cache_bytes != 0 ||
+            c.engine.ssd_streaming_preload_experts != 0)
+        {
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: GLM-DSA short-context server mode does not support --ssd-streaming yet");
+            exit(2);
+        }
+        if (c.engine.distributed.role != DS4_DISTRIBUTED_NONE) {
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: GLM-DSA short-context server mode does not support distributed inference yet");
+            exit(2);
+        }
     }
     char dist_err[256];
     if (ds4_dist_prepare_engine_options(&c.engine.distributed,
@@ -11712,10 +11794,10 @@ int main(int argc, char **argv) {
     ds4_engine *engine = NULL;
     if (ds4_engine_open(&engine, &cfg.engine) != 0) return 1;
 
-    log_context_memory(cfg.engine.backend,
-                       cfg.ctx_size,
-                       cfg.engine.prefill_chunk);
     if (cfg.engine.distributed.role == DS4_DISTRIBUTED_WORKER) {
+        log_context_memory(cfg.engine.backend,
+                           cfg.ctx_size,
+                           cfg.engine.prefill_chunk);
         ds4_dist_generation_options gen = {
             .ctx_size = cfg.ctx_size,
         };
@@ -11730,6 +11812,13 @@ int main(int argc, char **argv) {
                    ds4_backend_name(cfg.engine.backend));
         ds4_engine_close(engine);
         return 1;
+    }
+    log_context_memory(cfg.engine.backend,
+                       ds4_session_ctx(session),
+                       cfg.engine.prefill_chunk);
+    if (ds4_engine_is_glm_dsa(engine)) {
+        server_log(DS4_LOG_WARNING,
+                   "ds4-server: GLM-DSA strict/session server is experimental: short context only, no KV disk, no MTP, no batched prefill graph");
     }
 
     server s;
@@ -14459,6 +14548,34 @@ static void test_stop_list_streaming_holds_and_trims_stop_text(void) {
     free(stops.v);
 }
 
+static void test_glm_dsa_default_stop_markers_trim_chat_marker(void) {
+    request r = {0};
+    request_add_glm_dsa_stop_markers(&r);
+    TEST_ASSERT(r.stops.len >= 1);
+
+    size_t pos = 0, len = 0;
+    TEST_ASSERT(stop_list_find_from(&r.stops, "Paris<\xef\xbd\x9c" "end", 0, &pos, &len));
+    TEST_ASSERT(pos == strlen("Paris"));
+    TEST_ASSERT(len == strlen("<\xef\xbd\x9c"));
+
+    request_free(&r);
+}
+
+static void test_glm_dsa_default_stop_markers_hold_stream_tail(void) {
+    request r = {0};
+    request_add_glm_dsa_stop_markers(&r);
+    TEST_ASSERT(r.stops.max_len >= strlen("<|assistant"));
+
+    TEST_ASSERT(stop_list_stream_safe_len(&r.stops, strlen("Paris")) == 0);
+
+    const char *text = "Paris<\xef\xbd\x9c" "end";
+    size_t pos = 0, len = 0;
+    TEST_ASSERT(stop_list_find_from(&r.stops, text, 0, &pos, &len));
+    TEST_ASSERT(pos == strlen("Paris"));
+
+    request_free(&r);
+}
+
 static char *test_nested_json_array(int depth) {
     buf b = {0};
     for (int i = 0; i < depth; i++) buf_putc(&b, '[');
@@ -15830,6 +15947,8 @@ static void ds4_server_unit_tests_run(void) {
     test_dsml_prompt_escapes_tool_supplied_text();
     test_stop_list_parses_all_sequences();
     test_stop_list_streaming_holds_and_trims_stop_text();
+    test_glm_dsa_default_stop_markers_trim_chat_marker();
+    test_glm_dsa_default_stop_markers_hold_stream_tail();
     test_json_skip_has_nesting_limit();
     test_json_parser_handles_tool_heavy_requests();
     test_json_string_handles_surrogates();

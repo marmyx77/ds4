@@ -817,11 +817,13 @@ typedef struct {
     bool active;
     char *path;
     char *hotlist_path;
+    char *grouped_hotlist_path;
     char source[64];
     char model_name[64];
     uint32_t n_layer;
     uint32_t n_expert;
     uint32_t n_expert_used;
+    uint32_t min_pos;
     uint32_t n_caps;
     uint32_t caps[DS4_EXPERT_PROFILE_MAX_CAPS];
     uint64_t layer_records[DS4_MAX_LAYER];
@@ -838,6 +840,7 @@ typedef struct {
     double adjacent_overlap_sum[DS4_MAX_LAYER];
     double adjacent_jaccard_sum[DS4_MAX_LAYER];
     bool layer_is_hash[DS4_MAX_LAYER];
+    uint32_t *cooc;
     uint64_t total_records;
     uint64_t total_selections;
     double total_weight;
@@ -862,6 +865,13 @@ typedef struct {
     double weight;
 } ds4_expert_hotlist_entry;
 
+typedef struct {
+    uint32_t expert;
+    uint32_t cooc;
+    uint64_t count;
+    double weight;
+} ds4_expert_neighbor_entry;
+
 static int ds4_expert_hotlist_sort_cmp(const void *a, const void *b) {
     const ds4_expert_hotlist_entry *ea = a;
     const ds4_expert_hotlist_entry *eb = b;
@@ -872,6 +882,38 @@ static int ds4_expert_hotlist_sort_cmp(const void *a, const void *b) {
     if (ea->layer != eb->layer) return ea->layer < eb->layer ? -1 : 1;
     if (ea->expert != eb->expert) return ea->expert < eb->expert ? -1 : 1;
     return 0;
+}
+
+static int ds4_expert_neighbor_sort_cmp(const void *a, const void *b) {
+    const ds4_expert_neighbor_entry *ea = a;
+    const ds4_expert_neighbor_entry *eb = b;
+    if (ea->cooc < eb->cooc) return 1;
+    if (ea->cooc > eb->cooc) return -1;
+    if (ea->count < eb->count) return 1;
+    if (ea->count > eb->count) return -1;
+    if (ea->weight < eb->weight) return 1;
+    if (ea->weight > eb->weight) return -1;
+    if (ea->expert != eb->expert) return ea->expert < eb->expert ? -1 : 1;
+    return 0;
+}
+
+static uint32_t ds4_expert_grouped_hotlist_neighbors(void) {
+    const char *env = getenv("DS4_EXPERT_GROUPED_HOTLIST_NEIGHBORS");
+    uint32_t def = 2;
+    if (!env || !env[0]) return def;
+    char *end = NULL;
+    unsigned long v = strtoul(env, &end, 10);
+    if (end == env || *end != '\0') return def;
+    return v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
+}
+
+static uint32_t ds4_expert_profile_min_pos(void) {
+    const char *env = getenv("DS4_EXPERT_PROFILE_MIN_POS");
+    if (!env || !env[0]) return 0;
+    char *end = NULL;
+    unsigned long v = strtoul(env, &end, 10);
+    if (end == env || *end != '\0') return 0;
+    return v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
 }
 
 #include "ds4_streaming_hotlist.inc"
@@ -905,11 +947,18 @@ static void ds4_json_write_string(FILE *fp, const char *s) {
 static void ds4_expert_profile_init(
         const char *path,
         const char *hotlist_path,
+        const char *grouped_hotlist_path,
         const char *source) {
-    if ((!path || !path[0]) && (!hotlist_path || !hotlist_path[0])) return;
+    if ((!path || !path[0]) &&
+        (!hotlist_path || !hotlist_path[0]) &&
+        (!grouped_hotlist_path || !grouped_hotlist_path[0])) {
+        return;
+    }
     if (g_expert_profile.active) {
         free(g_expert_profile.path);
         free(g_expert_profile.hotlist_path);
+        free(g_expert_profile.grouped_hotlist_path);
+        free(g_expert_profile.cooc);
         memset(&g_expert_profile, 0, sizeof(g_expert_profile));
     }
 
@@ -917,6 +966,9 @@ static void ds4_expert_profile_init(
     if (path && path[0]) g_expert_profile.path = ds4_strdup(path);
     if (hotlist_path && hotlist_path[0]) {
         g_expert_profile.hotlist_path = ds4_strdup(hotlist_path);
+    }
+    if (grouped_hotlist_path && grouped_hotlist_path[0]) {
+        g_expert_profile.grouped_hotlist_path = ds4_strdup(grouped_hotlist_path);
     }
     snprintf(g_expert_profile.source,
              sizeof(g_expert_profile.source),
@@ -929,6 +981,20 @@ static void ds4_expert_profile_init(
     g_expert_profile.n_layer = DS4_N_LAYER;
     g_expert_profile.n_expert = DS4_N_EXPERT;
     g_expert_profile.n_expert_used = DS4_N_EXPERT_USED;
+    g_expert_profile.min_pos = ds4_expert_profile_min_pos();
+    if (g_expert_profile.grouped_hotlist_path) {
+        if (g_expert_profile.n_layer == 0 ||
+            g_expert_profile.n_layer > DS4_MAX_LAYER ||
+            g_expert_profile.n_expert == 0 ||
+            g_expert_profile.n_expert > DS4_MAX_EXPERT) {
+            ds4_die("expert grouped hotlist shape is outside profiler bounds");
+        }
+        const size_t cooc_n =
+            (size_t)g_expert_profile.n_layer *
+            g_expert_profile.n_expert *
+            g_expert_profile.n_expert;
+        g_expert_profile.cooc = xmalloc_zeroed(cooc_n, sizeof(g_expert_profile.cooc[0]));
+    }
 
     for (uint32_t i = 0; i < DS4_EXPERT_PROFILE_MAX_CAPS; i++) {
         const uint32_t cap = ds4_expert_profile_cap_candidates[i];
@@ -936,10 +1002,18 @@ static void ds4_expert_profile_init(
         g_expert_profile.caps[g_expert_profile.n_caps++] = cap;
     }
     fprintf(stderr,
-            "ds4: %s expert locality profiler active (profile: %s, hotlist: %s)\n",
+            "ds4: %s expert locality profiler active "
+            "(profile: %s, hotlist: %s, grouped_hotlist: %s)\n",
             g_expert_profile.source,
             g_expert_profile.path ? g_expert_profile.path : "disabled",
-            g_expert_profile.hotlist_path ? g_expert_profile.hotlist_path : "disabled");
+            g_expert_profile.hotlist_path ? g_expert_profile.hotlist_path : "disabled",
+            g_expert_profile.grouped_hotlist_path ?
+                g_expert_profile.grouped_hotlist_path : "disabled");
+    if (g_expert_profile.min_pos != 0) {
+        fprintf(stderr,
+                "ds4: expert locality profiler skipping positions < %u\n",
+                g_expert_profile.min_pos);
+    }
 }
 
 static void ds4_expert_profile_cache_use(
@@ -986,6 +1060,7 @@ static void ds4_expert_profile_record(
         bool          is_hash) {
     ds4_expert_profile *p = &g_expert_profile;
     if (!p->active || il >= p->n_layer) return;
+    if (pos < p->min_pos) return;
 
     p->layer_records[il]++;
     p->total_records++;
@@ -1013,6 +1088,22 @@ static void ds4_expert_profile_record(
 
     p->prev_valid[il] = true;
     p->prev_pos[il] = pos;
+
+    if (p->cooc) {
+        for (uint32_t a = 0; a < p->n_expert_used; a++) {
+            const int ea = selected[a];
+            if (ea < 0 || (uint32_t)ea >= p->n_expert) continue;
+            for (uint32_t b = 0; b < p->n_expert_used; b++) {
+                if (a == b) continue;
+                const int eb = selected[b];
+                if (eb < 0 || (uint32_t)eb >= p->n_expert) continue;
+                uint32_t *cell =
+                    p->cooc + (((size_t)il * p->n_expert + (uint32_t)ea) *
+                               p->n_expert + (uint32_t)eb);
+                if (*cell != UINT32_MAX) (*cell)++;
+            }
+        }
+    }
 
     for (uint32_t slot = 0; slot < p->n_expert_used; slot++) {
         const int expert = selected[slot];
@@ -1163,12 +1254,14 @@ static void ds4_expert_profile_write_hotlist_file(ds4_expert_profile *p) {
             "# model %s\n"
             "# layers %u\n"
             "# experts %u\n"
+            "# min_pos %u\n"
             "# layer_records %" PRIu64 "\n"
             "# selections %" PRIu64 "\n"
             "# columns: layer expert hits weight\n",
             p->model_name,
             p->n_layer,
             p->n_expert,
+            p->min_pos,
             p->total_records,
             p->total_selections);
     for (size_t i = 0; i < n; i++) {
@@ -1194,6 +1287,120 @@ static void ds4_expert_profile_write_hotlist_file(ds4_expert_profile *p) {
                 p->hotlist_path,
                 p->total_records,
                 p->total_selections);
+    }
+}
+
+static void ds4_expert_profile_write_grouped_hotlist_file(ds4_expert_profile *p) {
+    if (!p || !p->grouped_hotlist_path || !p->grouped_hotlist_path[0] || !p->cooc) return;
+    const size_t cap = (size_t)p->n_layer * p->n_expert;
+    ds4_expert_hotlist_entry *entries = xmalloc(cap * sizeof(entries[0]));
+    bool written[DS4_MAX_LAYER][DS4_MAX_EXPERT];
+    memset(written, 0, sizeof(written));
+
+    size_t n = 0;
+    for (uint32_t il = 0; il < p->n_layer; il++) {
+        for (uint32_t expert = 0; expert < p->n_expert; expert++) {
+            entries[n++] = (ds4_expert_hotlist_entry) {
+                .layer = il,
+                .expert = expert,
+                .count = p->hist[il][expert],
+                .weight = p->weight_hist[il][expert],
+            };
+        }
+    }
+    qsort(entries, n, sizeof(entries[0]), ds4_expert_hotlist_sort_cmp);
+
+    FILE *fp = fopen(p->grouped_hotlist_path, "wb");
+    if (!fp) {
+        fprintf(stderr,
+                "ds4: failed to open grouped expert hotlist output %s: %s\n",
+                p->grouped_hotlist_path,
+                strerror(errno));
+        free(entries);
+        return;
+    }
+    fprintf(fp,
+            "# ds4 expert grouped hotlist v1\n"
+            "# model %s\n"
+            "# layers %u\n"
+            "# experts %u\n"
+            "# min_pos %u\n"
+            "# layer_records %" PRIu64 "\n"
+            "# selections %" PRIu64 "\n"
+            "# neighbors_per_anchor %u\n"
+            "# columns: layer expert hits weight\n",
+            p->model_name,
+            p->n_layer,
+            p->n_expert,
+            p->min_pos,
+            p->total_records,
+            p->total_selections,
+            ds4_expert_grouped_hotlist_neighbors());
+
+    uint64_t emitted = 0;
+    const uint32_t neighbor_limit = ds4_expert_grouped_hotlist_neighbors();
+    ds4_expert_neighbor_entry neighbors[DS4_MAX_EXPERT];
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t il = entries[i].layer;
+        const uint32_t anchor = entries[i].expert;
+        if (entries[i].count == 0 || written[il][anchor]) continue;
+
+        fprintf(fp,
+                "%u %u %" PRIu64 " %.17g\n",
+                il,
+                anchor,
+                entries[i].count,
+                entries[i].weight);
+        written[il][anchor] = true;
+        emitted++;
+
+        uint32_t neighbor_count = 0;
+        const uint32_t *row =
+            p->cooc + ((size_t)il * p->n_expert + anchor) * p->n_expert;
+        for (uint32_t expert = 0; expert < p->n_expert; expert++) {
+            if (expert == anchor || written[il][expert] || row[expert] == 0) continue;
+            neighbors[neighbor_count++] = (ds4_expert_neighbor_entry) {
+                .expert = expert,
+                .cooc = row[expert],
+                .count = p->hist[il][expert],
+                .weight = p->weight_hist[il][expert],
+            };
+        }
+        qsort(neighbors,
+              neighbor_count,
+              sizeof(neighbors[0]),
+              ds4_expert_neighbor_sort_cmp);
+        uint32_t emitted_neighbors = 0;
+        for (uint32_t j = 0; j < neighbor_count; j++) {
+            if (neighbor_limit != 0 && emitted_neighbors >= neighbor_limit) break;
+            const uint32_t expert = neighbors[j].expert;
+            if (neighbors[j].count == 0 || written[il][expert]) continue;
+            fprintf(fp,
+                    "%u %u %" PRIu64 " %.17g\n",
+                    il,
+                    expert,
+                    neighbors[j].count,
+                    neighbors[j].weight);
+            written[il][expert] = true;
+            emitted++;
+            emitted_neighbors++;
+        }
+    }
+    free(entries);
+
+    if (fclose(fp) != 0) {
+        fprintf(stderr,
+                "ds4: failed to close grouped expert hotlist output %s: %s\n",
+                p->grouped_hotlist_path,
+                strerror(errno));
+    } else {
+        fprintf(stderr,
+                "ds4: wrote %s grouped expert hotlist to %s "
+                "(%" PRIu64 " entries, %" PRIu64 " layer records)\n",
+                p->source,
+                p->grouped_hotlist_path,
+                emitted,
+                p->total_records);
     }
 }
 
@@ -1259,9 +1466,12 @@ static void ds4_expert_profile_close(void) {
         }
     }
     ds4_expert_profile_write_hotlist_file(p);
+    ds4_expert_profile_write_grouped_hotlist_file(p);
 
     free(p->path);
     free(p->hotlist_path);
+    free(p->grouped_hotlist_path);
+    free(p->cooc);
     memset(p, 0, sizeof(*p));
 }
 
@@ -2814,6 +3024,30 @@ static void inspect_glm_check_tensor_layout(
     s->ok++;
 }
 
+static void inspect_glm_check_tensor_layout_either(
+        ds4_inspect_glm_layout_summary *s,
+        const ds4_tensor               *t,
+        uint32_t                        type0,
+        uint32_t                        type1,
+        uint32_t                        ndim,
+        uint64_t                        d0,
+        uint64_t                        d1,
+        uint64_t                        d2,
+        const char                     *expected) {
+    s->checked++;
+    if (t->type != type0 && t->type != type1) {
+        s->bad_type++;
+        inspect_glm_layout_first_issue(s, t, "type mismatch", expected);
+        return;
+    }
+    if (!inspect_tensor_dims_match(t, ndim, d0, d1, d2)) {
+        s->bad_shape++;
+        inspect_glm_layout_first_issue(s, t, "shape mismatch", expected);
+        return;
+    }
+    s->ok++;
+}
+
 static bool model_summary_glm_check_layer_tensor(
         ds4_inspect_glm_layout_summary *s,
         const ds4_tensor               *t,
@@ -2838,6 +3072,14 @@ static bool model_summary_glm_check_layer_tensor(
                                             (expected_));              \
             return true;                                               \
         }                                                              \
+    } while (0)
+#define GLM_CHECK_EITHER(name_, type0_, type1_, ndim_, d0_, d1_, d2_, expected_) do { \
+        if (ds4_streq(suffix, (name_))) {                                             \
+            inspect_glm_check_tensor_layout_either(s, t, (type0_), (type1_),          \
+                                                   (ndim_), (d0_), (d1_), (d2_),      \
+                                                   (expected_));                     \
+            return true;                                                              \
+        }                                                                             \
     } while (0)
 
     const uint64_t q_dim = (uint64_t)n_head * key_dim_mla;
@@ -2865,8 +3107,8 @@ static bool model_summary_glm_check_layer_tensor(
 
     GLM_CHECK("ffn_gate_inp.weight",    DS4_TENSOR_F16,  2, n_embd, n_expert, 0, "f16[embedding,experts]");
     GLM_CHECK("exp_probs_b.bias",       DS4_TENSOR_F32,  1, n_expert, 0, 0, "f32[experts]");
-    GLM_CHECK("ffn_gate_exps.weight",   DS4_TENSOR_Q2_K, 3, n_embd, ff_exp, n_expert, "q2_k[embedding,expert_ff,experts]");
-    GLM_CHECK("ffn_up_exps.weight",     DS4_TENSOR_Q2_K, 3, n_embd, ff_exp, n_expert, "q2_k[embedding,expert_ff,experts]");
+    GLM_CHECK_EITHER("ffn_gate_exps.weight", DS4_TENSOR_Q2_K, DS4_TENSOR_IQ2_XXS, 3, n_embd, ff_exp, n_expert, "q2_k|iq2_xxs[embedding,expert_ff,experts]");
+    GLM_CHECK_EITHER("ffn_up_exps.weight",   DS4_TENSOR_Q2_K, DS4_TENSOR_IQ2_XXS, 3, n_embd, ff_exp, n_expert, "q2_k|iq2_xxs[embedding,expert_ff,experts]");
     GLM_CHECK("ffn_down_exps.weight",   DS4_TENSOR_Q2_K, 3, ff_exp, n_embd, n_expert, "q2_k[expert_ff,embedding,experts]");
     GLM_CHECK("ffn_gate_shexp.weight",  DS4_TENSOR_Q8_0, 2, n_embd, ff_exp, 0, "q8_0[embedding,expert_ff]");
     GLM_CHECK("ffn_up_shexp.weight",    DS4_TENSOR_Q8_0, 2, n_embd, ff_exp, 0, "q8_0[embedding,expert_ff]");
@@ -2878,6 +3120,7 @@ static bool model_summary_glm_check_layer_tensor(
     GLM_CHECK("shared_head.norm.weight", DS4_TENSOR_F32, 1, n_embd, 0, 0, "f32[embedding]");
 
 #undef GLM_CHECK
+#undef GLM_CHECK_EITHER
     return false;
 }
 
@@ -3011,9 +3254,9 @@ static void model_summary_glm_runtime_compatibility(
 
     printf("runtime compatibility:\n");
     if (first_token_shape) {
-        printf("  status: GLM-DSA CPU diagnostics are implemented; normal generation is still disabled\n");
+        printf("  status: GLM-DSA short-context strict Metal session and CPU diagnostics are implemented; long-context generation is still disabled\n");
     } else {
-        printf("  status: GLM-DSA CPU diagnostics currently target the full GLM-5.2 ds4-native shape; normal generation is still disabled\n");
+        printf("  status: GLM-DSA short-context strict Metal session and CPU diagnostics currently target the full GLM-5.2 ds4-native shape; long-context generation is still disabled\n");
     }
     printf("  cap blockers:\n");
     blockers += model_summary_print_cap_blocker(
@@ -3047,10 +3290,10 @@ static void model_summary_glm_runtime_compatibility(
         printf("  next-token prediction layers: %u are outside the diagnostic paths\n", n_nextn);
     }
     if (n_expert_used) {
-        printf("  remaining work: long-context DSA indexer graph, KV cache, generation session, and top-%u routed execution on the release backends\n",
+        printf("  remaining work: long-context DSA indexer graph, persistent KV/session payloads, MTP, and faster top-%u routed execution\n",
                n_expert_used);
     } else {
-        printf("  remaining work: long-context DSA indexer graph, KV cache, generation session, and routed execution on the release backends\n");
+        printf("  remaining work: long-context DSA indexer graph, persistent KV/session payloads, MTP, and faster routed execution\n");
     }
 }
 
@@ -5150,13 +5393,14 @@ static void config_reject_inspect_only_architecture(const ds4_model *m) {
 
     fprintf(stderr,
             "ds4: GLM-DSA GGUFs are currently supported only by --inspect "
-            "or GLM diagnostic tests\n");
+            "or explicit GLM session/diagnostic modes\n");
     fprintf(stderr,
-            "ds4: normal generation still needs multi-token MLA/DSA KV cache, "
-            "indexer graph, session integration, and release-backend routed execution\n");
+            "ds4: use DS4_GLM_DSA_REQUIRE_METAL_FULL_GRAPH=1 with --metal to "
+            "enable the guarded short-context session path\n");
     fprintf(stderr,
-            "ds4: run `ds4 --inspect -m MODEL` to print the metadata and "
-            "runtime blocker report\n");
+            "ds4: use `ds4 --glm-dsa-preview -m MODEL -p PROMPT -n TOKENS` "
+            "for the explicit preview path, or run `ds4 --inspect -m MODEL` "
+            "to print the blocker report\n");
     exit(1);
 }
 
@@ -5890,13 +6134,65 @@ static DS4_MAYBE_UNUSED bool weights_model_map_output_spans(
 
 static DS4_MAYBE_UNUSED bool weights_model_map_glm_dsa_diagnostic_spans(
         const ds4_weights *w,
+        bool               include_2d_q8,
         bool               include_3d_q8_k,
         bool               include_3d_q8_v,
+        bool               include_routed_moe,
         ds4_model_map_span_vec *spans) {
     if (!w || !spans) return false;
     memset(spans, 0, sizeof(*spans));
+    const char *prompt_embed_tensor =
+        getenv("DS4_GLM_DSA_ENABLE_METAL_PROMPT_EMBED_TENSOR");
+    const char *decode_embed_tensor =
+        getenv("DS4_GLM_DSA_ENABLE_METAL_DECODE_EMBED_TENSOR");
+    const char *strict_full_graph =
+        getenv("DS4_GLM_DSA_REQUIRE_METAL_FULL_GRAPH");
+    const char *strict_full_graph_alias =
+        getenv("DS4_GLM_DSA_STRICT_GPU");
+    if ((prompt_embed_tensor && prompt_embed_tensor[0] &&
+         strcmp(prompt_embed_tensor, "0") != 0) ||
+        (decode_embed_tensor && decode_embed_tensor[0] &&
+         strcmp(decode_embed_tensor, "0") != 0) ||
+        (strict_full_graph && strict_full_graph[0] &&
+         strcmp(strict_full_graph, "0") != 0) ||
+        (strict_full_graph_alias && strict_full_graph_alias[0] &&
+         strcmp(strict_full_graph_alias, "0") != 0)) {
+        model_map_span_vec_include_one(spans, w->token_embd);
+    }
     model_map_span_vec_include_one(spans, w->output_norm);
     model_map_span_vec_include_one(spans, w->output);
+    if (include_2d_q8) {
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+            const ds4_layer_weights *l = &w->layer[il];
+            model_map_span_vec_include_one(spans, l->attn_norm);
+            model_map_span_vec_include_one(spans, l->attn_q_a);
+            model_map_span_vec_include_one(spans, l->attn_q_a_norm);
+            model_map_span_vec_include_one(spans, l->attn_q_b);
+            model_map_span_vec_include_one(spans, l->glm_attn_kv_a_mqa);
+            model_map_span_vec_include_one(spans, l->attn_kv_a_norm);
+            model_map_span_vec_include_one(spans, l->glm_attn_output);
+            model_map_span_vec_include_one(spans, l->ffn_norm);
+            if (glm_dsa_layer_is_dense_ffn(il)) {
+                model_map_span_vec_include_one(spans, l->glm_ffn_gate);
+                model_map_span_vec_include_one(spans, l->glm_ffn_up);
+                model_map_span_vec_include_one(spans, l->glm_ffn_down);
+            }
+            model_map_span_vec_include_one(spans, l->ffn_gate_shexp);
+            model_map_span_vec_include_one(spans, l->ffn_up_shexp);
+            model_map_span_vec_include_one(spans, l->ffn_down_shexp);
+            model_map_span_vec_include_one(spans, l->ffn_gate_inp);
+            model_map_span_vec_include_one(spans, l->ffn_exp_probs_b);
+        }
+    }
+    if (include_routed_moe) {
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+            if (glm_dsa_layer_is_dense_ffn(il)) continue;
+            const ds4_layer_weights *l = &w->layer[il];
+            model_map_span_vec_include_one(spans, l->ffn_gate_exps);
+            model_map_span_vec_include_one(spans, l->ffn_up_exps);
+            model_map_span_vec_include_one(spans, l->ffn_down_exps);
+        }
+    }
     if (include_3d_q8_k || include_3d_q8_v) {
         for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
             if (include_3d_q8_k) {
@@ -12171,11 +12467,1144 @@ static void glm_matvec_q8_0_3d_heads_transposed(
     }
 }
 
+typedef struct glm_dsa_gpu_scratch glm_dsa_gpu_scratch;
+
 #ifndef DS4_NO_GPU
-#if !defined(__APPLE__)
+struct glm_dsa_gpu_scratch {
+    ds4_gpu_tensor *inp;
+    ds4_gpu_tensor *dst0;
+    ds4_gpu_tensor *dst1;
+    ds4_gpu_tensor *q_resid;
+    ds4_gpu_tensor *q_norm;
+    ds4_gpu_tensor *q_out;
+    ds4_gpu_tensor *kv;
+    ds4_gpu_tensor *kv_norm;
+    ds4_gpu_tensor *k_nope;
+    ds4_gpu_tensor *v_out;
+    ds4_gpu_tensor *attn_out;
+    ds4_gpu_tensor *after_attn;
+    ds4_gpu_tensor *ffn_norm;
+    ds4_gpu_tensor *ffn_gate;
+    ds4_gpu_tensor *ffn_up;
+    ds4_gpu_tensor *ffn_mid;
+    ds4_gpu_tensor *ffn_out;
+    ds4_gpu_tensor *layer_out;
+    ds4_gpu_tensor *moe_x;
+    ds4_gpu_tensor *moe_out;
+    ds4_gpu_tensor *moe_selected;
+    ds4_gpu_tensor *moe_weights;
+    ds4_gpu_tensor *router_tokens;
+    ds4_gpu_tensor *router_logits;
+    ds4_gpu_tensor *router_probs;
+    ds4_gpu_tensor *moe_gate;
+    ds4_gpu_tensor *moe_up;
+    ds4_gpu_tensor *moe_mid;
+    ds4_gpu_tensor *moe_down;
+    ds4_gpu_tensor *attn_q;
+    ds4_gpu_tensor *attn_heads;
+    ds4_gpu_tensor *layer_in;
+    uint64_t inp_bytes;
+    uint64_t dst0_bytes;
+    uint64_t dst1_bytes;
+    uint64_t q_resid_bytes;
+    uint64_t q_norm_bytes;
+    uint64_t q_out_bytes;
+    uint64_t kv_bytes;
+    uint64_t kv_norm_bytes;
+    uint64_t k_nope_bytes;
+    uint64_t v_out_bytes;
+    uint64_t attn_out_bytes;
+    uint64_t after_attn_bytes;
+    uint64_t ffn_norm_bytes;
+    uint64_t ffn_gate_bytes;
+    uint64_t ffn_up_bytes;
+    uint64_t ffn_mid_bytes;
+    uint64_t ffn_out_bytes;
+    uint64_t layer_out_bytes;
+    uint64_t moe_x_bytes;
+    uint64_t moe_out_bytes;
+    uint64_t moe_selected_bytes;
+    uint64_t moe_weights_bytes;
+    uint64_t router_tokens_bytes;
+    uint64_t router_logits_bytes;
+    uint64_t router_probs_bytes;
+    uint64_t moe_gate_bytes;
+    uint64_t moe_up_bytes;
+    uint64_t moe_mid_bytes;
+    uint64_t moe_down_bytes;
+    uint64_t attn_q_bytes;
+    uint64_t attn_heads_bytes;
+    uint64_t layer_in_bytes;
+};
+
+static void glm_dsa_gpu_scratch_free(glm_dsa_gpu_scratch *scratch) {
+    if (!scratch) return;
+    ds4_gpu_tensor_free(scratch->layer_in);
+    ds4_gpu_tensor_free(scratch->attn_heads);
+    ds4_gpu_tensor_free(scratch->attn_q);
+    ds4_gpu_tensor_free(scratch->moe_down);
+    ds4_gpu_tensor_free(scratch->moe_mid);
+    ds4_gpu_tensor_free(scratch->moe_up);
+    ds4_gpu_tensor_free(scratch->moe_gate);
+    ds4_gpu_tensor_free(scratch->moe_weights);
+    ds4_gpu_tensor_free(scratch->router_tokens);
+    ds4_gpu_tensor_free(scratch->moe_selected);
+    ds4_gpu_tensor_free(scratch->router_probs);
+    ds4_gpu_tensor_free(scratch->router_logits);
+    ds4_gpu_tensor_free(scratch->moe_out);
+    ds4_gpu_tensor_free(scratch->moe_x);
+    ds4_gpu_tensor_free(scratch->layer_out);
+    ds4_gpu_tensor_free(scratch->ffn_out);
+    ds4_gpu_tensor_free(scratch->ffn_mid);
+    ds4_gpu_tensor_free(scratch->ffn_up);
+    ds4_gpu_tensor_free(scratch->ffn_gate);
+    ds4_gpu_tensor_free(scratch->ffn_norm);
+    ds4_gpu_tensor_free(scratch->after_attn);
+    ds4_gpu_tensor_free(scratch->attn_out);
+    ds4_gpu_tensor_free(scratch->v_out);
+    ds4_gpu_tensor_free(scratch->k_nope);
+    ds4_gpu_tensor_free(scratch->kv_norm);
+    ds4_gpu_tensor_free(scratch->kv);
+    ds4_gpu_tensor_free(scratch->q_out);
+    ds4_gpu_tensor_free(scratch->q_norm);
+    ds4_gpu_tensor_free(scratch->q_resid);
+    ds4_gpu_tensor_free(scratch->dst1);
+    ds4_gpu_tensor_free(scratch->dst0);
+    ds4_gpu_tensor_free(scratch->inp);
+    memset(scratch, 0, sizeof(*scratch));
+}
+
+static bool glm_dsa_gpu_scratch_ensure(
+        ds4_gpu_tensor **tensor,
+        uint64_t        *cap_bytes,
+        uint64_t         bytes) {
+    if (bytes == 0) return false;
+    if (*tensor && *cap_bytes >= bytes) return true;
+
+    ds4_gpu_tensor *next = ds4_gpu_tensor_alloc(bytes);
+    if (!next) return false;
+
+    ds4_gpu_tensor_free(*tensor);
+    *tensor = next;
+    *cap_bytes = bytes;
+    return true;
+}
+
 static float max_abs_diff(const float *a, const float *b, uint64_t n);
 static float rms_abs_diff(const float *a, const float *b, uint64_t n);
+static uint64_t argmax_f32(const float *x, uint64_t n);
 
+static bool glm_dsa_env_truthy(const char *name) {
+    const char *v = getenv(name);
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+static bool glm_dsa_metal_full_graph_env_enabled(void) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    return glm_dsa_env_truthy("DS4_GLM_DSA_REQUIRE_METAL_FULL_GRAPH") ||
+           glm_dsa_env_truthy("DS4_GLM_DSA_STRICT_GPU");
+#else
+    return false;
+#endif
+}
+
+static bool glm_dsa_require_metal_full_graph(ds4_backend backend) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    return backend == DS4_BACKEND_METAL &&
+           glm_dsa_metal_full_graph_env_enabled();
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static bool glm_dsa_backend_q8_2d_enabled(ds4_backend backend) {
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_BACKEND_Q8_2D");
+    return backend != DS4_BACKEND_CPU &&
+           getenv("DS4_GLM_DSA_DISABLE_BACKEND_Q8_2D") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            glm_dsa_require_metal_full_graph(backend));
+}
+
+static bool glm_dsa_backend_q8_2d_check_enabled(void) {
+    return getenv("DS4_GLM_DSA_BACKEND_Q8_2D_CHECK") != NULL;
+}
+
+static bool glm_dsa_backend_q8_2d_cpu_q_enabled(ds4_backend backend) {
+#if defined(__APPLE__)
+    (void)backend;
+    const char *v = getenv("DS4_GLM_DSA_BACKEND_Q8_2D_CPU_Q");
+    return v && v[0] && strcmp(v, "0") != 0;
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static bool glm_dsa_backend_q8_2d_cpu_q_a_enabled(ds4_backend backend) {
+#if defined(__APPLE__)
+    (void)backend;
+    const char *v = getenv("DS4_GLM_DSA_BACKEND_Q8_2D_CPU_Q_A");
+    return (v && v[0] && strcmp(v, "0") != 0) ||
+           glm_dsa_backend_q8_2d_cpu_q_enabled(backend);
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static bool glm_dsa_backend_q8_2d_cpu_q_b_enabled(ds4_backend backend) {
+#if defined(__APPLE__)
+    (void)backend;
+    const char *v = getenv("DS4_GLM_DSA_BACKEND_Q8_2D_CPU_Q_B");
+    return (v && v[0] && strcmp(v, "0") != 0) ||
+           glm_dsa_backend_q8_2d_cpu_q_enabled(backend);
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static bool glm_dsa_backend_q8_2d_cpu_label(
+        ds4_backend backend,
+        const char *label) {
+    if (!label) return false;
+    if (strcmp(label, "attn_q_a") == 0) {
+        return glm_dsa_backend_q8_2d_cpu_q_a_enabled(backend);
+    }
+    if (strcmp(label, "attn_q_b") == 0) {
+        return glm_dsa_backend_q8_2d_cpu_q_b_enabled(backend);
+    }
+    return false;
+}
+
+static bool glm_dsa_metal_3d_q8_enabled(ds4_backend backend) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_3D_Q8");
+    return backend == DS4_BACKEND_METAL &&
+           (!v || !v[0] || strcmp(v, "0") != 0) &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_3D_Q8") == NULL;
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_q_path_enabled(ds4_backend backend) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_Q_PATH");
+    return backend == DS4_BACKEND_METAL &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_Q_PATH") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            glm_dsa_require_metal_full_graph(backend));
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_3d_q8_k_enabled(ds4_backend backend) {
+    return glm_dsa_metal_3d_q8_enabled(backend) &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_3D_Q8_K") == NULL;
+}
+
+static bool glm_dsa_metal_3d_q8_v_enabled(ds4_backend backend) {
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_3D_Q8_V");
+    return glm_dsa_metal_3d_q8_enabled(backend) &&
+           (!v || !v[0] || strcmp(v, "0") != 0) &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_3D_Q8_V") == NULL;
+}
+
+static bool glm_dsa_metal_3d_q8_check_enabled(void) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    return getenv("DS4_GLM_DSA_METAL_3D_CHECK") != NULL ||
+           getenv("DS4_GLM_DSA_METAL_CHECK") != NULL;
+#else
+    return false;
+#endif
+}
+
+static float glm_dsa_metal_3d_q8_check_tolerance(void) {
+    const char *v = getenv("DS4_GLM_DSA_METAL_3D_CHECK_TOL");
+    if (!v || !v[0]) return 1.0e-1f;
+    char *end = NULL;
+    const float tol = strtof(v, &end);
+    if (end == v || tol < 0.0f || !isfinite(tol)) return 1.0e-1f;
+    return tol;
+}
+
+static bool glm_dsa_backend_moe_enabled(ds4_backend backend) {
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_BACKEND_MOE");
+    return backend != DS4_BACKEND_CPU &&
+           getenv("DS4_GLM_DSA_DISABLE_BACKEND_MOE") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            glm_dsa_require_metal_full_graph(backend));
+}
+
+static bool glm_dsa_backend_moe_full_map_enabled(void) {
+    const char *v = getenv("DS4_GLM_DSA_BACKEND_MOE_FULL_MAP");
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+static bool glm_dsa_backend_moe_streaming_enabled(
+        ds4_backend backend,
+        bool        backend_moe,
+        bool        backend_moe_full_map) {
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_BACKEND_MOE_STREAMING");
+    return backend == DS4_BACKEND_METAL &&
+           backend_moe &&
+           !backend_moe_full_map &&
+           (!v || !v[0] || strcmp(v, "0") != 0) &&
+           getenv("DS4_GLM_DSA_DISABLE_BACKEND_MOE_STREAMING") == NULL;
+}
+
+static bool glm_dsa_backend_moe_pageable_cache_enabled(void) {
+    const char *v = getenv("DS4_GLM_DSA_BACKEND_MOE_PAGEABLE_CACHE");
+    if (v && v[0] && strcmp(v, "0") != 0) return true;
+    if (glm_dsa_metal_full_graph_env_enabled() &&
+        getenv("DS4_GLM_DSA_DISABLE_BACKEND_MOE_PAGEABLE_CACHE") == NULL) {
+        return true;
+    }
+    v = getenv("DS4_METAL_STREAMING_EXPERT_PAGEABLE_CACHE");
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+#define DS4_GLM_DSA_BACKEND_MOE_STREAMING_DEFAULT_CACHE_EXPERTS 768u
+
+static uint32_t glm_dsa_backend_moe_streaming_auto_cache_experts(
+        const ds4_weights *weights) {
+    uint64_t budget_bytes = ds4_streaming_manual_cache_safe_bytes();
+    if (budget_bytes == 0) return 0;
+
+    const uint64_t gib = 1024ull * 1024ull * 1024ull;
+    const bool pageable_cache = glm_dsa_backend_moe_pageable_cache_enabled();
+    if (pageable_cache) {
+        const uint64_t recommended = ds4_gpu_recommended_working_set_size();
+        if (recommended != 0) {
+            budget_bytes = (recommended * 6ull) / 10ull;
+            budget_bytes = (budget_bytes / gib) * gib;
+            if (recommended <= 64ull * gib && budget_bytes > 30ull * gib) {
+                budget_bytes = 30ull * gib;
+            }
+        }
+    } else {
+        const uint64_t lockable_cap = 26ull * gib;
+        /* Leave headroom below the observed macOS mlock ceiling on 64 GiB Macs. */
+        if (budget_bytes > lockable_cap) budget_bytes = lockable_cap;
+    }
+
+    uint64_t per_expert_bytes = 0;
+    const uint32_t experts =
+        ds4_streaming_cache_experts_for_byte_budget(weights,
+                                                    budget_bytes,
+                                                    &per_expert_bytes);
+    if (experts == 0 || per_expert_bytes == 0) return 0;
+
+    fprintf(stderr,
+            "ds4: GLM-DSA routed MoE streaming %sauto cache budget %.2f GiB / "
+            "%.2f MiB per expert = %u experts%s\n",
+            pageable_cache ? "pageable RAM " : "",
+            (double)budget_bytes / 1073741824.0,
+            (double)per_expert_bytes / 1048576.0,
+            experts,
+            pageable_cache ? " (mlock cap disabled)" : "");
+    return experts;
+}
+
+static uint64_t glm_dsa_backend_moe_manual_cache_cap_bytes(void) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const uint64_t gib = 1024ull * 1024ull * 1024ull;
+    if (!glm_dsa_metal_full_graph_env_enabled() ||
+        !glm_dsa_backend_moe_pageable_cache_enabled() ||
+        glm_dsa_env_truthy("DS4_GLM_DSA_ALLOW_UNSAFE_CACHE_EXPERTS")) {
+        return 0;
+    }
+
+    const uint64_t recommended = ds4_gpu_recommended_working_set_size();
+    if (recommended != 0 && recommended <= 64ull * gib) {
+        return 30ull * gib;
+    }
+#endif
+    return 0;
+}
+
+static uint64_t glm_dsa_backend_moe_clamp_manual_cache_bytes(
+        uint64_t    requested_bytes,
+        const char *source) {
+    const uint64_t cap_bytes = glm_dsa_backend_moe_manual_cache_cap_bytes();
+    if (cap_bytes == 0 ||
+        requested_bytes == 0 ||
+        requested_bytes <= cap_bytes) {
+        return requested_bytes;
+    }
+
+    fprintf(stderr,
+            "ds4: warning: GLM-DSA routed MoE %s cache budget %.2f GiB is "
+            "unsafe on this 64 GiB Metal strict/pageable path; clamping to "
+            "%.2f GiB. Set DS4_GLM_DSA_ALLOW_UNSAFE_CACHE_EXPERTS=1 to "
+            "override.\n",
+            source ? source : "manual",
+            (double)requested_bytes / 1073741824.0,
+            (double)cap_bytes / 1073741824.0);
+    return cap_bytes;
+}
+
+static uint32_t glm_dsa_backend_moe_clamp_manual_cache_experts(
+        const ds4_weights *weights,
+        uint32_t           experts,
+        const char        *source) {
+    uint64_t per_expert_bytes = 0;
+    const uint64_t cap_bytes = glm_dsa_backend_moe_manual_cache_cap_bytes();
+    if (experts == 0 ||
+        cap_bytes == 0 ||
+        !ds4_streaming_routed_expert_bytes(weights, &per_expert_bytes) ||
+        per_expert_bytes == 0) {
+        return experts;
+    }
+
+    const uint64_t requested_bytes =
+        experts > UINT64_MAX / per_expert_bytes ?
+            UINT64_MAX :
+            (uint64_t)experts * per_expert_bytes;
+    if (requested_bytes <= cap_bytes) return experts;
+
+    const uint32_t capped =
+        ds4_streaming_cache_experts_for_byte_budget(weights,
+                                                    cap_bytes,
+                                                    &per_expert_bytes);
+    if (capped == 0) return experts;
+
+    fprintf(stderr,
+            "ds4: warning: GLM-DSA routed MoE %s cache request %u experts "
+            "(%.2f GiB) is unsafe on this 64 GiB Metal strict/pageable path; "
+            "clamping to %u experts (%.2f GiB). Set "
+            "DS4_GLM_DSA_ALLOW_UNSAFE_CACHE_EXPERTS=1 to override.\n",
+            source ? source : "manual",
+            experts,
+            (double)requested_bytes / 1073741824.0,
+            capped,
+            (double)cap_bytes / 1073741824.0);
+    return capped;
+}
+
+static uint32_t glm_dsa_backend_moe_streaming_cache_experts(
+        const ds4_weights *weights,
+        uint32_t           configured,
+        uint64_t           configured_bytes) {
+    const char *env = getenv("DS4_GLM_DSA_BACKEND_MOE_CACHE_EXPERTS");
+    if (env && env[0]) {
+        uint32_t env_experts = 0;
+        uint64_t env_bytes = 0;
+        if (ds4_parse_streaming_cache_experts_arg(env, &env_experts, &env_bytes)) {
+            if (env_experts != 0) {
+                return glm_dsa_backend_moe_clamp_manual_cache_experts(
+                        weights,
+                        env_experts,
+                        "environment");
+            }
+            configured_bytes = env_bytes;
+        } else {
+            fprintf(stderr,
+                    "ds4: warning: invalid DS4_GLM_DSA_BACKEND_MOE_CACHE_EXPERTS=%s; "
+                    "expected a positive count or <number>GB\n",
+                    env);
+        }
+    }
+    if (configured_bytes != 0) {
+        configured_bytes =
+            glm_dsa_backend_moe_clamp_manual_cache_bytes(configured_bytes,
+                                                         "manual byte");
+        uint64_t per_expert_bytes = 0;
+        const uint32_t experts =
+            ds4_streaming_cache_experts_for_byte_budget(weights,
+                                                        configured_bytes,
+                                                        &per_expert_bytes);
+        if (experts != 0 && per_expert_bytes != 0) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA routed MoE streaming cache byte budget %.2f GiB / "
+                    "%.2f MiB per expert = %u experts\n",
+                    (double)configured_bytes / 1073741824.0,
+                    (double)per_expert_bytes / 1048576.0,
+                    experts);
+            return experts;
+        }
+        fprintf(stderr,
+                "ds4: warning: GLM-DSA routed MoE streaming cache byte budget %.2f GiB "
+                "is too small or invalid for this model; using count fallback\n",
+                (double)configured_bytes / 1073741824.0);
+    }
+    if (configured != 0) {
+        return glm_dsa_backend_moe_clamp_manual_cache_experts(weights,
+                                                             configured,
+                                                             "manual count");
+    }
+
+    const uint32_t auto_experts =
+        glm_dsa_backend_moe_streaming_auto_cache_experts(weights);
+    return auto_experts != 0 ?
+        auto_experts :
+        DS4_GLM_DSA_BACKEND_MOE_STREAMING_DEFAULT_CACHE_EXPERTS;
+}
+
+static bool glm_dsa_backend_moe_check_enabled(void) {
+    return getenv("DS4_GLM_DSA_BACKEND_MOE_CHECK") != NULL;
+}
+
+static float glm_dsa_backend_moe_check_tolerance(ds4_backend backend) {
+    const char *v = getenv("DS4_GLM_DSA_BACKEND_MOE_CHECK_TOL");
+#ifdef __APPLE__
+    const float def = backend == DS4_BACKEND_METAL ? 1.5f : 5.0e-2f;
+#else
+    const float def = backend == DS4_BACKEND_CUDA ? 5.0e-2f : 5.0e-1f;
+#endif
+    if (!v || !v[0]) return def;
+    char *end = NULL;
+    const float tol = strtof(v, &end);
+    if (end == v || tol < 0.0f || !isfinite(tol)) return def;
+    return tol;
+}
+
+static float glm_dsa_backend_q8_2d_check_tolerance(ds4_backend backend) {
+    const char *v = getenv("DS4_GLM_DSA_BACKEND_Q8_2D_CHECK_TOL");
+#ifdef __APPLE__
+    const float def = backend == DS4_BACKEND_METAL ? 1.0e-1f : 1.0e-3f;
+#else
+    const float def = backend == DS4_BACKEND_CUDA ? 1.0e-3f : 1.0e-1f;
+#endif
+    if (!v || !v[0]) return def;
+    char *end = NULL;
+    const float tol = strtof(v, &end);
+    if (end == v || tol < 0.0f || !isfinite(tol)) return def;
+    return tol;
+}
+
+static bool glm_matvec_q8_0_gpu(
+        float            *out,
+        const ds4_model  *model,
+        const ds4_tensor *w,
+        const float      *x,
+        glm_dsa_gpu_scratch *scratch) {
+    if (!out || !model || !w || !x || w->type != DS4_TENSOR_Q8_0 ||
+        w->ndim != 2) {
+        return false;
+    }
+    const uint64_t in_dim = w->dim[0];
+    const uint64_t out_dim = w->dim[1];
+    if (in_dim > UINT64_MAX / sizeof(float) ||
+        out_dim > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+    glm_dsa_gpu_scratch local_scratch = {0};
+    bool owns_scratch = false;
+    if (!scratch) {
+        scratch = &local_scratch;
+        owns_scratch = true;
+    }
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->inp, &scratch->inp_bytes,
+                                   in_dim * sizeof(float)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->dst0, &scratch->dst0_bytes,
+                                   out_dim * sizeof(float));
+    if (ok) {
+        ok = ds4_gpu_tensor_write(scratch->inp, 0,
+                                  x, in_dim * sizeof(float)) != 0;
+    }
+    if (ok) ok = ds4_gpu_matmul_q8_0_tensor(scratch->dst0,
+                                             model->map,
+                                             model->size,
+                                             w->abs_offset,
+                                             in_dim,
+                                             out_dim,
+                                             scratch->inp,
+                                             1) != 0;
+    if (ok) {
+        ok = ds4_gpu_tensor_read(scratch->dst0, 0,
+                                 out, out_dim * sizeof(float)) != 0;
+    }
+    if (owns_scratch) glm_dsa_gpu_scratch_free(scratch);
+    return ok;
+}
+
+static bool glm_matvec_q8_0_batch_gpu(
+        float            *out,
+        const ds4_model  *model,
+        const ds4_tensor *w,
+        const float      *x,
+        uint32_t          n_tok,
+        glm_dsa_gpu_scratch *scratch) {
+    if (!out || !model || !w || !x || n_tok == 0 ||
+        w->type != DS4_TENSOR_Q8_0 || w->ndim != 2) {
+        return false;
+    }
+    const uint64_t in_dim = w->dim[0];
+    const uint64_t out_dim = w->dim[1];
+    if (in_dim > UINT64_MAX / n_tok ||
+        out_dim > UINT64_MAX / n_tok) {
+        return false;
+    }
+    const uint64_t in_count = (uint64_t)n_tok * in_dim;
+    const uint64_t out_count = (uint64_t)n_tok * out_dim;
+    if (in_count > UINT64_MAX / sizeof(float) ||
+        out_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+
+    glm_dsa_gpu_scratch local_scratch = {0};
+    bool owns_scratch = false;
+    if (!scratch) {
+        scratch = &local_scratch;
+        owns_scratch = true;
+    }
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->inp, &scratch->inp_bytes,
+                                   in_count * sizeof(float)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->dst0, &scratch->dst0_bytes,
+                                   out_count * sizeof(float));
+    if (ok) {
+        ok = ds4_gpu_tensor_write(scratch->inp, 0,
+                                  x, in_count * sizeof(float)) != 0;
+    }
+    if (ok) ok = ds4_gpu_matmul_q8_0_tensor(scratch->dst0,
+                                             model->map,
+                                             model->size,
+                                             w->abs_offset,
+                                             in_dim,
+                                             out_dim,
+                                             scratch->inp,
+                                             n_tok) != 0;
+    if (ok) {
+        ok = ds4_gpu_tensor_read(scratch->dst0, 0,
+                                 out, out_count * sizeof(float)) != 0;
+    }
+    if (owns_scratch) glm_dsa_gpu_scratch_free(scratch);
+    return ok;
+}
+
+static bool glm_q_projection_rope_gpu_tensor(
+        ds4_gpu_tensor          *q_out,
+        ds4_gpu_tensor          *q_resid,
+        ds4_gpu_tensor          *q_norm,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const ds4_gpu_tensor    *norm,
+        uint32_t                 n_tok,
+        uint32_t                 pos0,
+        uint32_t                 il) {
+    if (!q_out || !q_resid || !q_norm || !model || !layer || !norm ||
+        n_tok == 0 ||
+        !layer->attn_q_a || !layer->attn_q_a_norm || !layer->attn_q_b ||
+        layer->attn_q_a->type != DS4_TENSOR_Q8_0 ||
+        layer->attn_q_b->type != DS4_TENSOR_Q8_0 ||
+        layer->attn_q_a->ndim != 2 ||
+        layer->attn_q_b->ndim != 2) {
+        return false;
+    }
+
+    const uint64_t q_resid_dim = layer->attn_q_a->dim[1];
+    const uint64_t q_in_dim = layer->attn_q_a->dim[0];
+    const uint64_t q_b_in_dim = layer->attn_q_b->dim[0];
+    const uint64_t q_dim = layer->attn_q_b->dim[1];
+    const uint64_t expected_q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    if (q_in_dim != DS4_N_EMBD ||
+        q_resid_dim != DS4_N_LORA_Q ||
+        q_b_in_dim != q_resid_dim ||
+        q_dim != expected_q_dim ||
+        layer->attn_q_a_norm->dim[0] != q_resid_dim) {
+        return false;
+    }
+    if (n_tok > UINT32_MAX ||
+        (uint64_t)n_tok > UINT64_MAX / DS4_N_EMBD ||
+        (uint64_t)n_tok > UINT64_MAX / q_resid_dim ||
+        (uint64_t)n_tok > UINT64_MAX / q_dim) {
+        return false;
+    }
+
+    const uint64_t norm_count = (uint64_t)n_tok * DS4_N_EMBD;
+    const uint64_t q_resid_count = (uint64_t)n_tok * q_resid_dim;
+    const uint64_t q_count = (uint64_t)n_tok * q_dim;
+    if (norm_count > UINT64_MAX / sizeof(float) ||
+        q_resid_count > UINT64_MAX / sizeof(float) ||
+        q_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+    if (ds4_gpu_tensor_bytes(norm) < norm_count * sizeof(float) ||
+        ds4_gpu_tensor_bytes(q_resid) < q_resid_count * sizeof(float) ||
+        ds4_gpu_tensor_bytes(q_norm) < q_resid_count * sizeof(float) ||
+        ds4_gpu_tensor_bytes(q_out) < q_count * sizeof(float)) {
+        return false;
+    }
+
+    const bool compressed = ds4_layer_compress_ratio(il) != 0;
+    const float freq_base = layer_rope_freq_base(il);
+    const float freq_scale = layer_rope_freq_scale(il);
+    const float ext_factor =
+        compressed && DS4_ROPE_SCALE_FACTOR > 1.0f ? 1.0f : 0.0f;
+    float attn_factor = 1.0f;
+    if (ext_factor != 0.0f && freq_scale > 0.0f) {
+        attn_factor /= 1.0f + 0.1f * logf(1.0f / freq_scale);
+    }
+
+    bool ok = true;
+    const bool owns_batch = ds4_gpu_commands_active() == 0;
+    if (owns_batch) {
+        ok = ds4_gpu_begin_commands() != 0;
+    }
+    if (ok) {
+        ok = ds4_gpu_matmul_q8_0_tensor(q_resid,
+                                         model->map,
+                                         model->size,
+                                         layer->attn_q_a->abs_offset,
+                                         q_in_dim,
+                                         q_resid_dim,
+                                         norm,
+                                         n_tok) != 0;
+    }
+    if (ok) {
+        ok = ds4_gpu_rms_norm_weight_rows_tensor(q_norm,
+                                                  q_resid,
+                                                  model->map,
+                                                  model->size,
+                                                  layer->attn_q_a_norm->abs_offset,
+                                                  (uint32_t)q_resid_dim,
+                                                  n_tok,
+                                                  DS4_RMS_EPS) != 0;
+    }
+    if (ok) {
+        ok = ds4_gpu_matmul_q8_0_tensor(q_out,
+                                         model->map,
+                                         model->size,
+                                         layer->attn_q_b->abs_offset,
+                                         q_resid_dim,
+                                         q_dim,
+                                         q_norm,
+                                         n_tok) != 0;
+    }
+    if (ok) {
+        ok = ds4_gpu_rope_tail_tensor(q_out,
+                                       n_tok,
+                                       DS4_N_HEAD,
+                                       DS4_N_HEAD_DIM,
+                                       DS4_N_ROT,
+                                       pos0,
+                                       compressed ? (uint32_t)DS4_ROPE_ORIG_CTX : 0,
+                                       false,
+                                       freq_base,
+                                       freq_scale,
+                                       ext_factor,
+                                       attn_factor,
+                                       DS4_ROPE_YARN_BETA_FAST,
+                                       DS4_ROPE_YARN_BETA_SLOW) != 0;
+    }
+    if (owns_batch) {
+        ok = ds4_gpu_end_commands() != 0 && ok;
+    }
+    return ok;
+}
+
+static bool glm_q_projection_rope_gpu_prepare_tensor(
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const float             *norm,
+        uint32_t                 n_tok,
+        uint32_t                 pos0,
+        uint32_t                 il,
+        glm_dsa_gpu_scratch     *scratch) {
+    if (!model || !layer || !norm || !scratch || n_tok == 0 ||
+        !layer->attn_q_a || !layer->attn_q_b ||
+        layer->attn_q_a->ndim != 2 ||
+        layer->attn_q_b->ndim != 2) {
+        return false;
+    }
+
+    const uint64_t q_resid_dim = layer->attn_q_a->dim[1];
+    const uint64_t q_dim = layer->attn_q_b->dim[1];
+    if ((uint64_t)n_tok > UINT64_MAX / DS4_N_EMBD ||
+        (uint64_t)n_tok > UINT64_MAX / q_resid_dim ||
+        (uint64_t)n_tok > UINT64_MAX / q_dim) {
+        return false;
+    }
+    const uint64_t norm_count = (uint64_t)n_tok * DS4_N_EMBD;
+    const uint64_t q_resid_count = (uint64_t)n_tok * q_resid_dim;
+    const uint64_t q_count = (uint64_t)n_tok * q_dim;
+    if (norm_count > UINT64_MAX / sizeof(float) ||
+        q_resid_count > UINT64_MAX / sizeof(float) ||
+        q_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->inp, &scratch->inp_bytes,
+                                   norm_count * sizeof(float)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->q_resid, &scratch->q_resid_bytes,
+                                   q_resid_count * sizeof(float)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->q_norm, &scratch->q_norm_bytes,
+                                   q_resid_count * sizeof(float)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->q_out, &scratch->q_out_bytes,
+                                   q_count * sizeof(float));
+    if (ok) {
+        ok = ds4_gpu_tensor_write(scratch->inp, 0,
+                                  norm, norm_count * sizeof(float)) != 0;
+    }
+    if (ok) {
+        ok = glm_q_projection_rope_gpu_tensor(scratch->q_out,
+                                              scratch->q_resid,
+                                              scratch->q_norm,
+                                              model,
+                                              layer,
+                                              scratch->inp,
+                                              n_tok,
+                                              pos0,
+                                              il);
+    }
+    return ok;
+}
+
+static bool glm_matvec_q8_0_pair_gpu(
+        float            *out0,
+        float            *out1,
+        const ds4_model  *model,
+        const ds4_tensor *w0,
+        const ds4_tensor *w1,
+        const float      *x,
+        glm_dsa_gpu_scratch *scratch) {
+    if (!out0 || !out1 || !model || !w0 || !w1 || !x ||
+        w0->type != DS4_TENSOR_Q8_0 ||
+        w1->type != DS4_TENSOR_Q8_0 ||
+        w0->ndim != 2 || w1->ndim != 2 ||
+        w0->dim[0] != w1->dim[0]) {
+        return false;
+    }
+    const uint64_t in_dim = w0->dim[0];
+    const uint64_t out0_dim = w0->dim[1];
+    const uint64_t out1_dim = w1->dim[1];
+    if (in_dim > UINT64_MAX / sizeof(float) ||
+        out0_dim > UINT64_MAX / sizeof(float) ||
+        out1_dim > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+    glm_dsa_gpu_scratch local_scratch = {0};
+    bool owns_scratch = false;
+    if (!scratch) {
+        scratch = &local_scratch;
+        owns_scratch = true;
+    }
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->inp, &scratch->inp_bytes,
+                                   in_dim * sizeof(float)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->dst0, &scratch->dst0_bytes,
+                                   out0_dim * sizeof(float)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->dst1, &scratch->dst1_bytes,
+                                   out1_dim * sizeof(float));
+    if (ok) {
+        ok = ds4_gpu_tensor_write(scratch->inp, 0,
+                                  x, in_dim * sizeof(float)) != 0;
+    }
+    if (ok) {
+        ok = ds4_gpu_matmul_q8_0_pair_tensor(scratch->dst0,
+                                             scratch->dst1,
+                                             model->map,
+                                             model->size,
+                                             w0->abs_offset,
+                                             w1->abs_offset,
+                                             in_dim,
+                                             out0_dim,
+                                             out1_dim,
+                                             scratch->inp,
+                                             1) != 0;
+        if (!ok) {
+            ok = ds4_gpu_matmul_q8_0_tensor(scratch->dst0,
+                                             model->map,
+                                             model->size,
+                                             w0->abs_offset,
+                                             in_dim,
+                                             out0_dim,
+                                             scratch->inp,
+                                             1) != 0 &&
+                 ds4_gpu_matmul_q8_0_tensor(scratch->dst1,
+                                             model->map,
+                                             model->size,
+                                             w1->abs_offset,
+                                             in_dim,
+                                             out1_dim,
+                                             scratch->inp,
+                                             1) != 0;
+        }
+    }
+    if (ok) {
+        ok = ds4_gpu_tensor_read(scratch->dst0, 0,
+                                 out0, out0_dim * sizeof(float)) != 0 &&
+             ds4_gpu_tensor_read(scratch->dst1, 0,
+                                 out1, out1_dim * sizeof(float)) != 0;
+    }
+    if (owns_scratch) glm_dsa_gpu_scratch_free(scratch);
+    return ok;
+}
+
+static void glm_matvec_q8_0_backend(
+        float            *out,
+        const ds4_model  *model,
+        const ds4_tensor *w,
+        const float      *x,
+        ds4_backend       backend,
+        const char       *label,
+        glm_dsa_gpu_scratch *scratch) {
+    if (glm_dsa_backend_q8_2d_cpu_label(backend, label)) {
+        matvec_q8_0(out, model, w, x);
+        return;
+    }
+    if (glm_dsa_backend_q8_2d_enabled(backend)) {
+        static bool notice_printed = false;
+        if (!notice_printed) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA session/diagnostic using backend Q8_0 2D projections\n");
+            notice_printed = true;
+        }
+        float *cpu_ref = NULL;
+        const uint64_t out_dim = w ? w->dim[1] : 0;
+        if (glm_dsa_backend_q8_2d_check_enabled() && out_dim != 0) {
+            cpu_ref = xmalloc((size_t)out_dim * sizeof(cpu_ref[0]));
+            matvec_q8_0(cpu_ref, model, w, x);
+        }
+        if (!glm_matvec_q8_0_gpu(out, model, w, x, scratch)) {
+            free(cpu_ref);
+            ds4_die("GLM-DSA backend Q8_0 2D projection failed");
+        }
+        if (cpu_ref) {
+            const float max_diff = max_abs_diff(cpu_ref, out, out_dim);
+            const float rms_diff = rms_abs_diff(cpu_ref, out, out_dim);
+            const float tol = glm_dsa_backend_q8_2d_check_tolerance(backend);
+            static uint32_t printed;
+            if (printed < 8) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA backend Q8_0 2D check %s max=%g rms=%g tol=%g\n",
+                        label ? label : "matvec",
+                        max_diff,
+                        rms_diff,
+                        tol);
+                printed++;
+            }
+            free(cpu_ref);
+            if (max_diff > tol) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA backend Q8_0 2D check failed for %s: max=%g rms=%g tol=%g\n",
+                        label ? label : "matvec",
+                        max_diff,
+                        rms_diff,
+                        tol);
+                ds4_die("GLM-DSA backend Q8_0 2D projection check failed");
+            }
+        }
+        return;
+    }
+
+    matvec_q8_0(out, model, w, x);
+}
+
+static void glm_matvec_q8_0_batch_backend(
+        float            *out,
+        const ds4_model  *model,
+        const ds4_tensor *w,
+        const float      *x,
+        uint32_t          n_tok,
+        ds4_backend       backend,
+        const char       *label,
+        glm_dsa_gpu_scratch *scratch) {
+    if (n_tok == 0) return;
+    const uint64_t in_dim = w ? w->dim[0] : 0;
+    const uint64_t out_dim = w ? w->dim[1] : 0;
+    if (glm_dsa_backend_q8_2d_cpu_label(backend, label)) {
+        for (uint32_t t = 0; t < n_tok; t++) {
+            matvec_q8_0(out + (uint64_t)t * out_dim,
+                        model,
+                        w,
+                        x + (uint64_t)t * in_dim);
+        }
+        return;
+    }
+    if (glm_dsa_backend_q8_2d_enabled(backend) && n_tok > 1) {
+        float *cpu_ref = NULL;
+        const uint64_t out_count = (uint64_t)n_tok * out_dim;
+        if (glm_dsa_backend_q8_2d_check_enabled() && out_count != 0) {
+            cpu_ref = xmalloc((size_t)out_count * sizeof(cpu_ref[0]));
+            for (uint32_t t = 0; t < n_tok; t++) {
+                matvec_q8_0(cpu_ref + (uint64_t)t * out_dim,
+                            model,
+                            w,
+                            x + (uint64_t)t * in_dim);
+            }
+        }
+        if (!glm_matvec_q8_0_batch_gpu(out, model, w, x, n_tok, scratch)) {
+            free(cpu_ref);
+            ds4_die("GLM-DSA backend batched Q8_0 2D projection failed");
+        }
+        if (cpu_ref) {
+            const float max_diff = max_abs_diff(cpu_ref, out, out_count);
+            const float rms_diff = rms_abs_diff(cpu_ref, out, out_count);
+            const float tol = glm_dsa_backend_q8_2d_check_tolerance(backend);
+            static uint32_t printed;
+            if (printed < 8) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA backend Q8_0 2D batch check %s tok=%u max=%g rms=%g tol=%g\n",
+                        label ? label : "batch",
+                        n_tok,
+                        max_diff,
+                        rms_diff,
+                        tol);
+                printed++;
+            }
+            free(cpu_ref);
+            if (max_diff > tol) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA backend Q8_0 2D batch check failed for %s: tok=%u max=%g rms=%g tol=%g\n",
+                        label ? label : "batch",
+                        n_tok,
+                        max_diff,
+                        rms_diff,
+                        tol);
+                ds4_die("GLM-DSA backend batched Q8_0 2D projection check failed");
+            }
+        }
+        return;
+    }
+
+    for (uint32_t t = 0; t < n_tok; t++) {
+        glm_matvec_q8_0_backend(out + (uint64_t)t * out_dim,
+                                model,
+                                w,
+                                x + (uint64_t)t * in_dim,
+                                backend,
+                                label,
+                                scratch);
+    }
+}
+
+static void glm_matvec_q8_0_pair_backend(
+        float            *out0,
+        float            *out1,
+        const ds4_model  *model,
+        const ds4_tensor *w0,
+        const ds4_tensor *w1,
+        const float      *x,
+        ds4_backend       backend,
+        const char       *label,
+        glm_dsa_gpu_scratch *scratch) {
+    if (glm_dsa_backend_q8_2d_enabled(backend)) {
+        const uint64_t out0_dim = w0 ? w0->dim[1] : 0;
+        const uint64_t out1_dim = w1 ? w1->dim[1] : 0;
+        float *cpu0 = NULL;
+        float *cpu1 = NULL;
+        if (glm_dsa_backend_q8_2d_check_enabled() &&
+            out0_dim != 0 && out1_dim != 0) {
+            cpu0 = xmalloc((size_t)out0_dim * sizeof(cpu0[0]));
+            cpu1 = xmalloc((size_t)out1_dim * sizeof(cpu1[0]));
+            matvec_q8_0(cpu0, model, w0, x);
+            matvec_q8_0(cpu1, model, w1, x);
+        }
+        if (!glm_matvec_q8_0_pair_gpu(out0, out1, model, w0, w1, x,
+                                      scratch)) {
+            free(cpu1);
+            free(cpu0);
+            ds4_die("GLM-DSA backend paired Q8_0 2D projection failed");
+        }
+        if (cpu0 && cpu1) {
+            const float max0 = max_abs_diff(cpu0, out0, out0_dim);
+            const float rms0 = rms_abs_diff(cpu0, out0, out0_dim);
+            const float max1 = max_abs_diff(cpu1, out1, out1_dim);
+            const float rms1 = rms_abs_diff(cpu1, out1, out1_dim);
+            const float tol = glm_dsa_backend_q8_2d_check_tolerance(backend);
+            static uint32_t printed;
+            if (printed < 8) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA backend Q8_0 2D pair check %s max=(%g,%g) rms=(%g,%g) tol=%g\n",
+                        label ? label : "pair",
+                        max0,
+                        max1,
+                        rms0,
+                        rms1,
+                        tol);
+                printed++;
+            }
+            free(cpu1);
+            free(cpu0);
+            if (max0 > tol || max1 > tol) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA backend Q8_0 2D pair check failed for %s: max=(%g,%g) rms=(%g,%g) tol=%g\n",
+                        label ? label : "pair",
+                        max0,
+                        max1,
+                        rms0,
+                        rms1,
+                        tol);
+                ds4_die("GLM-DSA backend paired Q8_0 2D projection check failed");
+            }
+        }
+        return;
+    }
+
+    const uint64_t blocks = (w0->dim[0] + 31) / 32;
+    int8_t *xq = xmalloc((size_t)blocks * 32);
+    float *xscale = xmalloc((size_t)blocks * sizeof(xscale[0]));
+    quantize_q8_0_activation(x, xq, xscale, w0->dim[0]);
+    matvec_q8_0_pair_prequant(out0, out1, model, w0, w1, xq, xscale);
+    free(xscale);
+    free(xq);
+}
+
+static bool glm_matvec_q8_0_3d_heads_gpu(
+        float               *out,
+        const ds4_model     *m,
+        const ds4_tensor    *w,
+        const float         *x,
+        bool                 transposed,
+        glm_dsa_gpu_scratch *scratch) {
+    if (!out || !m || !w || !x || w->type != DS4_TENSOR_Q8_0 || w->ndim != 3) {
+        return false;
+    }
+
+    const uint64_t out_dim = transposed ? w->dim[0] : w->dim[1];
+    const uint64_t in_dim = transposed ? w->dim[1] : w->dim[0];
+    const uint64_t n_head = w->dim[2];
+    if (in_dim > UINT64_MAX / sizeof(float) ||
+        out_dim > UINT64_MAX / n_head) {
+        return false;
+    }
+    const uint64_t out_count = n_head * out_dim;
+    if (out_count > UINT64_MAX / sizeof(float)) return false;
+
+    glm_dsa_gpu_scratch local_scratch = {0};
+    bool owns_scratch = false;
+    if (!scratch) {
+        scratch = &local_scratch;
+        owns_scratch = true;
+    }
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->inp, &scratch->inp_bytes,
+                                   in_dim * sizeof(float)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->dst0, &scratch->dst0_bytes,
+                                   out_count * sizeof(float));
+    if (ok) ok = ds4_gpu_tensor_write(scratch->inp, 0, x,
+                                      in_dim * sizeof(float)) != 0;
+    if (ok) ok = ds4_gpu_glm_matmul_q8_0_3d_heads_tensor(scratch->dst0,
+                                                          m->map,
+                                                          m->size,
+                                                          w->abs_offset,
+                                                          in_dim,
+                                                          out_dim,
+                                                          n_head,
+                                                          scratch->inp,
+                                                          transposed) != 0;
+    if (ok) ok = ds4_gpu_tensor_read(scratch->dst0, 0, out,
+                                     out_count * sizeof(float)) != 0;
+
+    if (owns_scratch) glm_dsa_gpu_scratch_free(scratch);
+    return ok;
+}
+
+#if !defined(__APPLE__)
 static bool glm_dsa_cuda_3d_q8_disabled(void) {
     return getenv("DS4_GLM_DSA_DISABLE_CUDA_3D_Q8") != NULL;
 }
@@ -12209,38 +13638,7 @@ static bool glm_matvec_q8_0_3d_heads_cuda(
         const ds4_tensor *w,
         const float      *x,
         bool              transposed) {
-    if (!out || !m || !w || !x || w->type != DS4_TENSOR_Q8_0 || w->ndim != 3) {
-        return false;
-    }
-
-    const uint64_t out_dim = transposed ? w->dim[0] : w->dim[1];
-    const uint64_t in_dim = transposed ? w->dim[1] : w->dim[0];
-    const uint64_t n_head = w->dim[2];
-    if (in_dim > UINT64_MAX / sizeof(float) ||
-        out_dim > UINT64_MAX / n_head) {
-        return false;
-    }
-    const uint64_t out_count = n_head * out_dim;
-    if (out_count > UINT64_MAX / sizeof(float)) return false;
-
-    ds4_gpu_tensor *inp = ds4_gpu_tensor_alloc(in_dim * sizeof(float));
-    ds4_gpu_tensor *dst = ds4_gpu_tensor_alloc(out_count * sizeof(float));
-    bool ok = inp && dst;
-    if (ok) ok = ds4_gpu_tensor_write(inp, 0, x, in_dim * sizeof(float)) != 0;
-    if (ok) ok = ds4_gpu_glm_matmul_q8_0_3d_heads_tensor(dst,
-                                                           m->map,
-                                                           m->size,
-                                                           w->abs_offset,
-                                                           in_dim,
-                                                           out_dim,
-                                                           n_head,
-                                                           inp,
-                                                           transposed) != 0;
-    if (ok) ok = ds4_gpu_tensor_read(dst, 0, out, out_count * sizeof(float)) != 0;
-
-    ds4_gpu_tensor_free(dst);
-    ds4_gpu_tensor_free(inp);
-    return ok;
+    return glm_matvec_q8_0_3d_heads_gpu(out, m, w, x, transposed, NULL);
 }
 
 static void glm_dsa_cuda_3d_q8_check(
@@ -12273,6 +13671,65 @@ static void glm_dsa_cuda_3d_q8_check(
     }
 }
 #endif
+#else
+static void glm_matvec_q8_0_backend(
+        float            *out,
+        const ds4_model  *model,
+        const ds4_tensor *w,
+        const float      *x,
+        ds4_backend       backend,
+        const char       *label,
+        glm_dsa_gpu_scratch *scratch) {
+    (void)backend;
+    (void)label;
+    (void)scratch;
+    matvec_q8_0(out, model, w, x);
+}
+
+static void glm_matvec_q8_0_batch_backend(
+        float            *out,
+        const ds4_model  *model,
+        const ds4_tensor *w,
+        const float      *x,
+        uint32_t          n_tok,
+        ds4_backend       backend,
+        const char       *label,
+        glm_dsa_gpu_scratch *scratch) {
+    (void)backend;
+    (void)label;
+    (void)scratch;
+    if (n_tok == 0) return;
+    const uint64_t in_dim = w->dim[0];
+    const uint64_t out_dim = w->dim[1];
+    for (uint32_t t = 0; t < n_tok; t++) {
+        matvec_q8_0(out + (uint64_t)t * out_dim,
+                    model,
+                    w,
+                    x + (uint64_t)t * in_dim);
+    }
+}
+
+static void glm_matvec_q8_0_pair_backend(
+        float            *out0,
+        float            *out1,
+        const ds4_model  *model,
+        const ds4_tensor *w0,
+        const ds4_tensor *w1,
+        const float      *x,
+        ds4_backend       backend,
+        const char       *label,
+        glm_dsa_gpu_scratch *scratch) {
+    (void)backend;
+    (void)label;
+    (void)scratch;
+    const uint64_t blocks = (w0->dim[0] + 31) / 32;
+    int8_t *xq = xmalloc((size_t)blocks * 32);
+    float *xscale = xmalloc((size_t)blocks * sizeof(xscale[0]));
+    quantize_q8_0_activation(x, xq, xscale, w0->dim[0]);
+    matvec_q8_0_pair_prequant(out0, out1, model, w0, w1, xq, xscale);
+    free(xscale);
+    free(xq);
+}
 #endif
 
 static void glm_matvec_q8_0_3d_heads_backend(
@@ -12280,7 +13737,8 @@ static void glm_matvec_q8_0_3d_heads_backend(
         const ds4_model  *m,
         const ds4_tensor *w,
         const float      *x,
-        ds4_backend       backend) {
+        ds4_backend       backend,
+        glm_dsa_gpu_scratch *scratch) {
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)
     if (backend == DS4_BACKEND_CUDA && glm_dsa_cuda_3d_q8_v_enabled()) {
         static bool notice_printed = false;
@@ -12306,9 +13764,61 @@ static void glm_matvec_q8_0_3d_heads_backend(
         }
         return;
     }
+#elif !defined(DS4_NO_GPU) && defined(__APPLE__)
+    if (glm_dsa_metal_3d_q8_v_enabled(backend)) {
+        static bool notice_printed = false;
+        if (!notice_printed) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA diagnostic using Metal GLM Q8_0 3D V projections\n");
+            notice_printed = true;
+        }
+        float *cpu_ref = NULL;
+        const uint64_t n = w->dim[2] * w->dim[1];
+        if (glm_dsa_metal_3d_q8_check_enabled()) {
+            cpu_ref = xmalloc((size_t)n * sizeof(cpu_ref[0]));
+            glm_matvec_q8_0_3d_heads(cpu_ref, m, w, x);
+        }
+        if (!glm_matvec_q8_0_3d_heads_gpu(out, m, w, x, false, scratch)) {
+            free(cpu_ref);
+            ds4_die("GLM-DSA Metal GLM Q8_0 3D V projection failed");
+        }
+        if (cpu_ref) {
+            const float max_diff = max_abs_diff(cpu_ref, out, n);
+            const float rms_diff = rms_abs_diff(cpu_ref, out, n);
+            const float tol = glm_dsa_metal_3d_q8_check_tolerance();
+            static bool printed;
+            if (!printed) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA Metal 3D Q8_0 check heads max=%g rms=%g values=%llu tol=%g\n",
+                        max_diff,
+                        rms_diff,
+                        (unsigned long long)n,
+                        tol);
+                printed = true;
+            }
+            free(cpu_ref);
+            if (max_diff > tol) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA Metal 3D Q8_0 check failed for heads: max=%g rms=%g tol=%g\n",
+                        max_diff,
+                        rms_diff,
+                        tol);
+                ds4_die("GLM-DSA Metal 3D Q8_0 V projection check failed");
+            }
+        }
+        return;
+    } else if (glm_dsa_metal_3d_q8_enabled(backend)) {
+        static bool notice_printed = false;
+        if (!notice_printed) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA Metal 3D Q8_0 V projections requested but not enabled yet; using CPU V path\n");
+            notice_printed = true;
+        }
+    }
 #else
     (void)backend;
 #endif
+    (void)scratch;
     glm_matvec_q8_0_3d_heads(out, m, w, x);
 }
 
@@ -12317,7 +13827,8 @@ static void glm_matvec_q8_0_3d_heads_transposed_backend(
         const ds4_model  *m,
         const ds4_tensor *w,
         const float      *x,
-        ds4_backend       backend) {
+        ds4_backend       backend,
+        glm_dsa_gpu_scratch *scratch) {
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)
     if (backend == DS4_BACKEND_CUDA && glm_dsa_cuda_3d_q8_k_enabled()) {
         float *cpu_ref = NULL;
@@ -12336,25 +13847,242 @@ static void glm_matvec_q8_0_3d_heads_transposed_backend(
         }
         return;
     }
+#elif !defined(DS4_NO_GPU) && defined(__APPLE__)
+    if (glm_dsa_metal_3d_q8_k_enabled(backend)) {
+        static bool notice_printed = false;
+        if (!notice_printed) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA diagnostic using Metal GLM Q8_0 3D K projections\n");
+            notice_printed = true;
+        }
+
+        float *cpu_ref = NULL;
+        const uint64_t n = w->dim[2] * w->dim[0];
+        if (glm_dsa_metal_3d_q8_check_enabled()) {
+            cpu_ref = xmalloc((size_t)n * sizeof(cpu_ref[0]));
+            glm_matvec_q8_0_3d_heads_transposed(cpu_ref, m, w, x);
+        }
+        if (!glm_matvec_q8_0_3d_heads_gpu(out, m, w, x, true, scratch)) {
+            free(cpu_ref);
+            ds4_die("GLM-DSA Metal GLM Q8_0 transposed 3D projection failed");
+        }
+        if (cpu_ref) {
+            const float max_diff = max_abs_diff(cpu_ref, out, n);
+            const float rms_diff = rms_abs_diff(cpu_ref, out, n);
+            const float tol = glm_dsa_metal_3d_q8_check_tolerance();
+            static bool printed;
+            if (!printed) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA Metal 3D Q8_0 check heads_transposed max=%g rms=%g values=%llu tol=%g\n",
+                        max_diff,
+                        rms_diff,
+                        (unsigned long long)n,
+                        tol);
+                printed = true;
+            }
+            free(cpu_ref);
+            if (max_diff > tol) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA Metal 3D Q8_0 check failed for heads_transposed: max=%g rms=%g tol=%g\n",
+                        max_diff,
+                        rms_diff,
+                        tol);
+                ds4_die("GLM-DSA Metal 3D Q8_0 projection check failed");
+            }
+        }
+        return;
+    }
 #else
     (void)backend;
 #endif
+    (void)scratch;
     glm_matvec_q8_0_3d_heads_transposed(out, m, w, x);
+}
+
+typedef enum {
+    GLM_DSA_STAGE_LAYER = 0,
+    GLM_DSA_STAGE_ATTENTION,
+    GLM_DSA_STAGE_FFN,
+    GLM_DSA_STAGE_DENSE_FFN,
+    GLM_DSA_STAGE_SHARED_FFN,
+    GLM_DSA_STAGE_ROUTED_MOE,
+    GLM_DSA_STAGE_OUTPUT,
+    GLM_DSA_STAGE_TOTAL,
+    GLM_DSA_STAGE_COUNT
+} glm_dsa_stage_id;
+
+typedef struct {
+    uint64_t calls;
+    double seconds;
+} glm_dsa_stage_counter;
+
+typedef struct {
+    bool active;
+    const char *scope;
+    uint32_t tokens;
+    glm_dsa_stage_counter stage[GLM_DSA_STAGE_COUNT];
+} glm_dsa_stage_profile;
+
+static glm_dsa_stage_profile g_glm_dsa_stage_profile;
+
+typedef enum {
+    GLM_DSA_ATTN_NORM = 0,
+    GLM_DSA_ATTN_Q,
+    GLM_DSA_ATTN_Q_A,
+    GLM_DSA_ATTN_Q_NORM,
+    GLM_DSA_ATTN_Q_B,
+    GLM_DSA_ATTN_Q_ROPE,
+    GLM_DSA_ATTN_KV_A,
+    GLM_DSA_ATTN_KV_NORM,
+    GLM_DSA_ATTN_K_3D,
+    GLM_DSA_ATTN_V_3D,
+    GLM_DSA_ATTN_LOOP,
+    GLM_DSA_ATTN_OUT_PROJ,
+    GLM_DSA_ATTN_PROFILE_COUNT
+} glm_dsa_attn_profile_id;
+
+typedef struct {
+    bool active;
+    glm_dsa_stage_counter stage[GLM_DSA_ATTN_PROFILE_COUNT];
+} glm_dsa_attn_profile;
+
+static glm_dsa_attn_profile g_glm_dsa_attn_profile;
+
+static bool glm_dsa_stage_profile_requested(void) {
+    const char *v = getenv("DS4_GLM_DSA_STAGE_PROFILE");
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+static bool glm_dsa_attn_profile_requested(void) {
+    const char *v = getenv("DS4_GLM_DSA_ATTENTION_PROFILE");
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+static void glm_dsa_stage_profile_reset(const char *scope, uint32_t tokens) {
+    memset(&g_glm_dsa_stage_profile, 0, sizeof(g_glm_dsa_stage_profile));
+    memset(&g_glm_dsa_attn_profile, 0, sizeof(g_glm_dsa_attn_profile));
+    g_glm_dsa_stage_profile.scope = scope;
+    g_glm_dsa_stage_profile.tokens = tokens;
+    g_glm_dsa_attn_profile.active = glm_dsa_attn_profile_requested();
+    if (glm_dsa_stage_profile_requested()) {
+        g_glm_dsa_stage_profile.active = true;
+    }
+}
+
+static double glm_dsa_stage_profile_begin(void) {
+    return g_glm_dsa_stage_profile.active ? now_sec() : 0.0;
+}
+
+static void glm_dsa_stage_profile_add(glm_dsa_stage_id id, double start) {
+    if (!g_glm_dsa_stage_profile.active || start == 0.0 ||
+        id < 0 || id >= GLM_DSA_STAGE_COUNT) {
+        return;
+    }
+    g_glm_dsa_stage_profile.stage[id].calls++;
+    g_glm_dsa_stage_profile.stage[id].seconds += now_sec() - start;
+}
+
+static double glm_dsa_attn_profile_begin(void) {
+    return g_glm_dsa_attn_profile.active ? now_sec() : 0.0;
+}
+
+static void glm_dsa_attn_profile_add(glm_dsa_attn_profile_id id, double start) {
+    if (!g_glm_dsa_attn_profile.active || start == 0.0 ||
+        id < 0 || id >= GLM_DSA_ATTN_PROFILE_COUNT) {
+        return;
+    }
+    g_glm_dsa_attn_profile.stage[id].calls++;
+    g_glm_dsa_attn_profile.stage[id].seconds += now_sec() - start;
+}
+
+static const char *glm_dsa_stage_name(glm_dsa_stage_id id) {
+    switch (id) {
+    case GLM_DSA_STAGE_LAYER:      return "layer";
+    case GLM_DSA_STAGE_ATTENTION:  return "attention";
+    case GLM_DSA_STAGE_FFN:        return "ffn";
+    case GLM_DSA_STAGE_DENSE_FFN:  return "dense_ffn";
+    case GLM_DSA_STAGE_SHARED_FFN: return "shared_ffn";
+    case GLM_DSA_STAGE_ROUTED_MOE: return "routed_moe";
+    case GLM_DSA_STAGE_OUTPUT:     return "output";
+    case GLM_DSA_STAGE_TOTAL:      return "total";
+    default:                       return "unknown";
+    }
+}
+
+static const char *glm_dsa_attn_profile_name(glm_dsa_attn_profile_id id) {
+    switch (id) {
+    case GLM_DSA_ATTN_NORM:     return "norm";
+    case GLM_DSA_ATTN_Q:        return "q_proj";
+    case GLM_DSA_ATTN_Q_A:      return "q_a";
+    case GLM_DSA_ATTN_Q_NORM:   return "q_norm";
+    case GLM_DSA_ATTN_Q_B:      return "q_b";
+    case GLM_DSA_ATTN_Q_ROPE:   return "q_rope";
+    case GLM_DSA_ATTN_KV_A:     return "kv_a";
+    case GLM_DSA_ATTN_KV_NORM:  return "kv_norm";
+    case GLM_DSA_ATTN_K_3D:     return "k_3d";
+    case GLM_DSA_ATTN_V_3D:     return "v_3d";
+    case GLM_DSA_ATTN_LOOP:     return "attn_loop";
+    case GLM_DSA_ATTN_OUT_PROJ: return "out_proj";
+    default:                    return "unknown";
+    }
+}
+
+static void glm_dsa_attn_profile_report(const char *scope, uint32_t tokens) {
+    if (!g_glm_dsa_attn_profile.active) return;
+    fprintf(stderr,
+            "ds4: GLM-DSA attention profile %s tokens=%u\n",
+            scope ? scope : "forward",
+            tokens);
+    for (glm_dsa_attn_profile_id id = 0; id < GLM_DSA_ATTN_PROFILE_COUNT; id++) {
+        const glm_dsa_stage_counter *c = &g_glm_dsa_attn_profile.stage[id];
+        if (c->calls == 0) continue;
+        fprintf(stderr,
+                "ds4:   %-11s calls=%llu total=%.3f ms avg=%.3f ms\n",
+                glm_dsa_attn_profile_name(id),
+                (unsigned long long)c->calls,
+                c->seconds * 1000.0,
+                c->seconds * 1000.0 / (double)c->calls);
+    }
+    g_glm_dsa_attn_profile.active = false;
+}
+
+static void glm_dsa_stage_profile_report(void) {
+    const char *scope = g_glm_dsa_stage_profile.scope ?
+        g_glm_dsa_stage_profile.scope : "forward";
+    const uint32_t tokens = g_glm_dsa_stage_profile.tokens;
+    if (g_glm_dsa_stage_profile.active) {
+        fprintf(stderr,
+                "ds4: GLM-DSA stage profile %s tokens=%u\n",
+                scope,
+                tokens);
+        for (glm_dsa_stage_id id = 0; id < GLM_DSA_STAGE_COUNT; id++) {
+            const glm_dsa_stage_counter *c = &g_glm_dsa_stage_profile.stage[id];
+            if (c->calls == 0) continue;
+            fprintf(stderr,
+                    "ds4:   %-11s calls=%llu total=%.3f ms avg=%.3f ms\n",
+                    glm_dsa_stage_name(id),
+                    (unsigned long long)c->calls,
+                    c->seconds * 1000.0,
+                    c->seconds * 1000.0 / (double)c->calls);
+        }
+        g_glm_dsa_stage_profile.active = false;
+    }
+    glm_dsa_attn_profile_report(scope, tokens);
 }
 
 static void glm_dense_ffn_one(
         float                   *out,
         const ds4_model         *model,
         const ds4_layer_weights *layer,
-        const float             *x) {
+        const float             *x,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    const double t_profile = glm_dsa_stage_profile_begin();
     const uint64_t hidden = layer->glm_ffn_gate->dim[1];
     const uint64_t in_dim = layer->glm_ffn_gate->dim[0];
-    const uint64_t blocks = (in_dim + 31) / 32;
     float *gate = xmalloc((size_t)hidden * sizeof(gate[0]));
     float *up = xmalloc((size_t)hidden * sizeof(up[0]));
     float *mid = xmalloc((size_t)hidden * sizeof(mid[0]));
-    int8_t *xq = xmalloc((size_t)blocks * 32);
-    float *xscale = xmalloc((size_t)blocks * sizeof(xscale[0]));
 
     if (layer->glm_ffn_up->type != DS4_TENSOR_Q8_0 ||
         layer->glm_ffn_gate->type != DS4_TENSOR_Q8_0 ||
@@ -12365,34 +14093,36 @@ static void glm_dense_ffn_one(
         ds4_die("GLM dense FFN tensors do not share the expected Q8_0 layout");
     }
 
-    quantize_q8_0_activation(x, xq, xscale, in_dim);
-    matvec_q8_0_pair_prequant(gate, up, model,
-                              layer->glm_ffn_gate,
-                              layer->glm_ffn_up,
-                              xq, xscale);
+    glm_matvec_q8_0_pair_backend(gate, up, model,
+                                 layer->glm_ffn_gate,
+                                 layer->glm_ffn_up,
+                                 x,
+                                 backend,
+                                 "dense_ffn_gate_up",
+                                 scratch);
     swiglu(mid, gate, up, hidden, 0.0f);
-    matvec_q8_0(out, model, layer->glm_ffn_down, mid);
+    glm_matvec_q8_0_backend(out, model, layer->glm_ffn_down, mid,
+                            backend, "dense_ffn_down", scratch);
 
-    free(xscale);
-    free(xq);
     free(mid);
     free(up);
     free(gate);
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_DENSE_FFN, t_profile);
 }
 
 static void glm_shared_ffn_one(
         float                   *out,
         const ds4_model         *model,
         const ds4_layer_weights *layer,
-        const float             *x) {
+        const float             *x,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    const double t_profile = glm_dsa_stage_profile_begin();
     const uint64_t hidden = layer->ffn_gate_shexp->dim[1];
     const uint64_t in_dim = layer->ffn_gate_shexp->dim[0];
-    const uint64_t blocks = (in_dim + 31) / 32;
     float *gate = xmalloc((size_t)hidden * sizeof(gate[0]));
     float *up = xmalloc((size_t)hidden * sizeof(up[0]));
     float *mid = xmalloc((size_t)hidden * sizeof(mid[0]));
-    int8_t *xq = xmalloc((size_t)blocks * 32);
-    float *xscale = xmalloc((size_t)blocks * sizeof(xscale[0]));
 
     if (layer->ffn_up_shexp->type != DS4_TENSOR_Q8_0 ||
         layer->ffn_gate_shexp->type != DS4_TENSOR_Q8_0 ||
@@ -12403,20 +14133,271 @@ static void glm_shared_ffn_one(
         ds4_die("GLM shared expert tensors do not share the expected Q8_0 layout");
     }
 
-    quantize_q8_0_activation(x, xq, xscale, in_dim);
-    matvec_q8_0_pair_prequant(gate, up, model,
-                              layer->ffn_gate_shexp,
-                              layer->ffn_up_shexp,
-                              xq, xscale);
+    glm_matvec_q8_0_pair_backend(gate, up, model,
+                                 layer->ffn_gate_shexp,
+                                 layer->ffn_up_shexp,
+                                 x,
+                                 backend,
+                                 "shared_ffn_gate_up",
+                                 scratch);
     swiglu(mid, gate, up, hidden, 0.0f);
-    matvec_q8_0(out, model, layer->ffn_down_shexp, mid);
+    glm_matvec_q8_0_backend(out, model, layer->ffn_down_shexp, mid,
+                            backend, "shared_ffn_down", scratch);
 
-    free(xscale);
-    free(xq);
     free(mid);
     free(up);
     free(gate);
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_SHARED_FFN, t_profile);
 }
+
+static void glm_routed_moe_cpu_from_selection(
+        float                   *out,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const float             *x,
+        const int                selected[DS4_MAX_EXPERT_USED],
+        const float              expert_weight[DS4_MAX_EXPERT_USED]) {
+    const uint64_t expert_in_dim = layer->ffn_gate_exps->dim[0];
+    const uint64_t down_in_dim = layer->ffn_down_exps->dim[0];
+    if (expert_in_dim % QK_K != 0) ds4_die("GLM routed expert input is not QK_K aligned");
+    if (down_in_dim != DS4_N_FF_EXP || down_in_dim % QK_K != 0) {
+        ds4_die("GLM routed expert down input has an unexpected layout");
+    }
+
+    float *mid_all = xmalloc((size_t)DS4_N_EXPERT_USED * DS4_N_FF_EXP * sizeof(mid_all[0]));
+    block_q8_K *xq = xmalloc((size_t)(expert_in_dim / QK_K) * sizeof(xq[0]));
+    block_q8_K *midq = xmalloc((size_t)DS4_N_EXPERT_USED * (down_in_dim / QK_K) * sizeof(midq[0]));
+
+    memset(out, 0, (size_t)DS4_N_EMBD * sizeof(out[0]));
+    ds4_quantize_row_q8_K(x, xq, (int64_t)expert_in_dim);
+    matvec_experts_mid_prequant(mid_all, model,
+                                layer->ffn_gate_exps,
+                                layer->ffn_up_exps,
+                                xq,
+                                selected,
+                                expert_weight,
+                                DS4_N_EXPERT_USED,
+                                0.0f);
+    for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
+        ds4_quantize_row_q8_K(mid_all + (uint64_t)i * down_in_dim,
+                              midq + (uint64_t)i * (down_in_dim / QK_K),
+                              (int64_t)down_in_dim);
+    }
+    matvec_experts_down_accum_prequant(out, model, layer->ffn_down_exps, midq,
+                                       selected, DS4_N_EXPERT_USED);
+
+    free(midq);
+    free(xq);
+    free(mid_all);
+}
+
+#ifndef DS4_NO_GPU
+static bool glm_routed_moe_gpu_tensor_from_selection_tensors(
+        ds4_gpu_tensor          *out_tensor,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const ds4_gpu_tensor    *x_tensor,
+        const ds4_gpu_tensor    *selected_tensor,
+        const ds4_gpu_tensor    *weights_tensor,
+        uint32_t                 il,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    if (!out_tensor || !model || !layer || !x_tensor ||
+        !selected_tensor || !weights_tensor ||
+        !scratch ||
+        !layer->ffn_gate_exps ||
+        !layer->ffn_up_exps ||
+        !layer->ffn_down_exps) {
+        return false;
+    }
+    if (backend == DS4_BACKEND_CPU) return false;
+    if (DS4_N_EXPERT_USED == 0 || DS4_N_EXPERT_USED > DS4_MAX_EXPERT_USED) return false;
+
+    const uint64_t expert_in_dim = layer->ffn_gate_exps->dim[0];
+    const uint64_t expert_mid_dim = layer->ffn_gate_exps->dim[1];
+    const uint64_t up_in_dim = layer->ffn_up_exps->dim[0];
+    const uint64_t up_mid_dim = layer->ffn_up_exps->dim[1];
+    const uint64_t down_in_dim = layer->ffn_down_exps->dim[0];
+    const uint64_t out_dim = layer->ffn_down_exps->dim[1];
+    const uint64_t n_total_expert = layer->ffn_gate_exps->dim[2];
+    if (expert_in_dim == 0 || expert_mid_dim == 0 || out_dim == 0 ||
+        up_in_dim != expert_in_dim ||
+        up_mid_dim != expert_mid_dim ||
+        down_in_dim != expert_mid_dim ||
+        out_dim != DS4_N_EMBD ||
+        n_total_expert != DS4_N_EXPERT ||
+        layer->ffn_up_exps->dim[2] != n_total_expert ||
+        layer->ffn_down_exps->dim[2] != n_total_expert) {
+        return false;
+    }
+    if (expert_in_dim % QK_K != 0 || expert_mid_dim % QK_K != 0) return false;
+    if (layer->ffn_gate_exps->type != layer->ffn_up_exps->type) return false;
+
+    const uint64_t gate_row_bytes = routed_expert_row_bytes(layer->ffn_gate_exps);
+    const uint64_t up_row_bytes = routed_expert_row_bytes(layer->ffn_up_exps);
+    const uint64_t down_row_bytes = routed_expert_row_bytes(layer->ffn_down_exps);
+    if (gate_row_bytes != up_row_bytes) return false;
+    if (expert_mid_dim > UINT64_MAX / gate_row_bytes ||
+        out_dim > UINT64_MAX / down_row_bytes) {
+        return false;
+    }
+    const uint64_t gate_expert_bytes = expert_mid_dim * gate_row_bytes;
+    const uint64_t down_expert_bytes = out_dim * down_row_bytes;
+    if ((uint64_t)DS4_N_EXPERT_USED > UINT64_MAX / expert_mid_dim ||
+        (uint64_t)DS4_N_EXPERT_USED > UINT64_MAX / out_dim) {
+        return false;
+    }
+    const uint64_t pair_mid_count = (uint64_t)DS4_N_EXPERT_USED * expert_mid_dim;
+    const uint64_t pair_out_count = (uint64_t)DS4_N_EXPERT_USED * out_dim;
+    if (expert_in_dim > UINT64_MAX / sizeof(float) ||
+        out_dim > UINT64_MAX / sizeof(float) ||
+        pair_mid_count > UINT64_MAX / sizeof(float) ||
+        pair_out_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+
+    const uint64_t x_bytes = expert_in_dim * sizeof(float);
+    const uint64_t out_bytes = out_dim * sizeof(float);
+    const uint64_t selected_bytes = (uint64_t)DS4_N_EXPERT_USED * sizeof(int32_t);
+    const uint64_t weights_bytes = (uint64_t)DS4_N_EXPERT_USED * sizeof(float);
+    const uint64_t mid_bytes = pair_mid_count * sizeof(float);
+    const uint64_t down_bytes = pair_out_count * sizeof(float);
+    if (ds4_gpu_tensor_bytes(x_tensor) < x_bytes ||
+        ds4_gpu_tensor_bytes(out_tensor) < out_bytes ||
+        ds4_gpu_tensor_bytes(selected_tensor) < selected_bytes ||
+        ds4_gpu_tensor_bytes(weights_tensor) < weights_bytes) {
+        return false;
+    }
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_gate, &scratch->moe_gate_bytes, mid_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_up, &scratch->moe_up_bytes, mid_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_mid, &scratch->moe_mid_bytes, mid_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_down, &scratch->moe_down_bytes, down_bytes);
+    if (ok) {
+        ok = ds4_gpu_routed_moe_one_tensor(out_tensor,
+                                           scratch->moe_gate,
+                                           scratch->moe_up,
+                                           scratch->moe_mid,
+                                           scratch->moe_down,
+                                           model->map,
+                                           model->size,
+                                           layer->ffn_gate_exps->abs_offset,
+                                           layer->ffn_up_exps->abs_offset,
+                                           layer->ffn_down_exps->abs_offset,
+                                           layer->ffn_gate_exps->type,
+                                           layer->ffn_down_exps->type,
+                                           gate_expert_bytes,
+                                           gate_row_bytes,
+                                           down_expert_bytes,
+                                           down_row_bytes,
+                                           expert_in_dim,
+                                           expert_mid_dim,
+                                           out_dim,
+                                           selected_tensor,
+                                           weights_tensor,
+                                           n_total_expert,
+                                           DS4_N_EXPERT_USED,
+                                           0.0f,
+                                           x_tensor,
+                                           il) != 0;
+    }
+    return ok;
+}
+
+static bool glm_routed_moe_gpu_tensor(
+        ds4_gpu_tensor          *out_tensor,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const ds4_gpu_tensor    *x_tensor,
+        const int                selected[DS4_MAX_EXPERT_USED],
+        const float              expert_weight[DS4_MAX_EXPERT_USED],
+        uint32_t                 il,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    if (!out_tensor || !model || !layer || !x_tensor ||
+        !selected || !expert_weight ||
+        !scratch ||
+        DS4_N_EXPERT_USED == 0 ||
+        DS4_N_EXPERT_USED > DS4_MAX_EXPERT_USED) {
+        return false;
+    }
+
+    int32_t selected_i32[DS4_MAX_EXPERT_USED];
+    const uint64_t selected_bytes =
+        (uint64_t)DS4_N_EXPERT_USED * sizeof(selected_i32[0]);
+    const uint64_t weights_bytes =
+        (uint64_t)DS4_N_EXPERT_USED * sizeof(expert_weight[0]);
+    for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
+        if (selected[i] < 0 || (uint32_t)selected[i] >= DS4_N_EXPERT) return false;
+        selected_i32[i] = (int32_t)selected[i];
+    }
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_selected,
+                                   &scratch->moe_selected_bytes,
+                                   selected_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_weights,
+                                   &scratch->moe_weights_bytes,
+                                   weights_bytes) &&
+        ds4_gpu_tensor_write(scratch->moe_selected, 0,
+                             selected_i32, selected_bytes) != 0 &&
+        ds4_gpu_tensor_write(scratch->moe_weights, 0,
+                             expert_weight, weights_bytes) != 0 &&
+        ds4_gpu_routed_moe_set_selected_override(
+                selected_i32, DS4_N_EXPERT_USED) != 0;
+    if (!ok) return false;
+
+    return glm_routed_moe_gpu_tensor_from_selection_tensors(out_tensor,
+                                                            model,
+                                                            layer,
+                                                            x_tensor,
+                                                            scratch->moe_selected,
+                                                            scratch->moe_weights,
+                                                            il,
+                                                            backend,
+                                                            scratch);
+}
+
+static bool glm_routed_moe_gpu(
+        float                   *out,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const float             *x,
+        const int                selected[DS4_MAX_EXPERT_USED],
+        const float              expert_weight[DS4_MAX_EXPERT_USED],
+        uint32_t                 il,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    if (!out || !model || !layer || !x || !scratch ||
+        !layer->ffn_gate_exps || !layer->ffn_down_exps) {
+        return false;
+    }
+    const uint64_t x_bytes = layer->ffn_gate_exps->dim[0] * sizeof(float);
+    const uint64_t out_bytes = layer->ffn_down_exps->dim[1] * sizeof(float);
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_x,
+                                   &scratch->moe_x_bytes,
+                                   x_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_out,
+                                   &scratch->moe_out_bytes,
+                                   out_bytes) &&
+        ds4_gpu_tensor_write(scratch->moe_x, 0, x, x_bytes) != 0 &&
+        glm_routed_moe_gpu_tensor(scratch->moe_out,
+                                  model,
+                                  layer,
+                                  scratch->moe_x,
+                                  selected,
+                                  expert_weight,
+                                  il,
+                                  backend,
+                                  scratch);
+    if (ok) {
+        ok = ds4_gpu_tensor_read(scratch->moe_out, 0, out, out_bytes) != 0;
+    }
+    return ok;
+}
+#endif
 
 static void glm_router_selected_experts(
         int                     selected[DS4_MAX_EXPERT_USED],
@@ -12450,6 +14431,119 @@ static void glm_router_selected_experts(
     }
 }
 
+#ifndef DS4_NO_GPU
+static bool glm_router_selected_experts_gpu_tensor(
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const ds4_gpu_tensor    *x_tensor,
+        glm_dsa_gpu_scratch     *scratch) {
+    if (!model || !layer || !x_tensor ||
+        !scratch ||
+        !layer->ffn_gate_inp ||
+        DS4_N_EXPERT == 0 ||
+        DS4_N_EXPERT_USED == 0 ||
+        DS4_N_EXPERT_USED > DS4_MAX_EXPERT_USED ||
+        layer->ffn_gate_inp->type != DS4_TENSOR_F16 ||
+        layer->ffn_gate_inp->ndim != 2 ||
+        layer->ffn_gate_inp->dim[0] != DS4_N_EMBD ||
+        layer->ffn_gate_inp->dim[1] != DS4_N_EXPERT) {
+        return false;
+    }
+
+    const uint64_t logits_bytes = (uint64_t)DS4_N_EXPERT * sizeof(float);
+    const uint64_t selected_bytes =
+        (uint64_t)DS4_N_EXPERT_USED * sizeof(int32_t);
+    const uint64_t weights_bytes =
+        (uint64_t)DS4_N_EXPERT_USED * sizeof(float);
+    if (ds4_gpu_tensor_bytes(x_tensor) <
+        (uint64_t)DS4_N_EMBD * sizeof(float)) {
+        return false;
+    }
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->router_logits,
+                                   &scratch->router_logits_bytes,
+                                   logits_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->router_probs,
+                                   &scratch->router_probs_bytes,
+                                   logits_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_selected,
+                                   &scratch->moe_selected_bytes,
+                                   selected_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_weights,
+                                   &scratch->moe_weights_bytes,
+                                   weights_bytes);
+    if (ok) {
+        ok = ds4_gpu_matmul_f16_tensor(scratch->router_logits,
+                                       model->map,
+                                       model->size,
+                                       layer->ffn_gate_inp->abs_offset,
+                                       DS4_N_EMBD,
+                                       DS4_N_EXPERT,
+                                       x_tensor,
+                                       1) != 0;
+    }
+    if (ok) {
+        ok = ds4_gpu_glm_router_select_tensor(
+                scratch->moe_selected,
+                scratch->moe_weights,
+                scratch->router_probs,
+                model->map,
+                model->size,
+                layer->ffn_exp_probs_b ? layer->ffn_exp_probs_b->abs_offset : 0,
+                DS4_N_EXPERT,
+                DS4_N_EXPERT_USED,
+                DS4_EXPERT_WEIGHT_SCALE,
+                layer->ffn_exp_probs_b != NULL,
+                scratch->router_logits) != 0;
+    }
+    return ok;
+}
+
+static bool glm_router_selected_experts_gpu_readback(
+        int                     selected[DS4_MAX_EXPERT_USED],
+        float                   expert_weight[DS4_MAX_EXPERT_USED],
+        glm_dsa_gpu_scratch     *scratch) {
+    if (!selected || !expert_weight || !scratch ||
+        !scratch->moe_selected || !scratch->moe_weights ||
+        DS4_N_EXPERT_USED == 0 ||
+        DS4_N_EXPERT_USED > DS4_MAX_EXPERT_USED) {
+        return false;
+    }
+
+    const uint64_t selected_bytes =
+        (uint64_t)DS4_N_EXPERT_USED * sizeof(int32_t);
+    const uint64_t weights_bytes =
+        (uint64_t)DS4_N_EXPERT_USED * sizeof(expert_weight[0]);
+    if (ds4_gpu_tensor_bytes(scratch->moe_selected) < selected_bytes ||
+        ds4_gpu_tensor_bytes(scratch->moe_weights) < weights_bytes) {
+        return false;
+    }
+
+    bool ok = true;
+    if (ok) {
+        int32_t selected_i32[DS4_MAX_EXPERT_USED] = {0};
+        ok = ds4_gpu_tensor_read(scratch->moe_selected, 0,
+                                 selected_i32, selected_bytes) != 0 &&
+             ds4_gpu_tensor_read(scratch->moe_weights, 0,
+                                 expert_weight, weights_bytes) != 0;
+        if (ok) {
+            for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
+                selected[i] = (int)selected_i32[i];
+            }
+        }
+    }
+    if (!ok) return false;
+    for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
+        if (selected[i] < 0 || (uint32_t)selected[i] >= DS4_N_EXPERT) {
+            return false;
+        }
+    }
+    return true;
+}
+
+#endif
+
 static void glm_routed_moe_one(
         float                   *out,
         const ds4_model         *model,
@@ -12457,21 +14551,13 @@ static void glm_routed_moe_one(
         const float             *x,
         uint32_t                 il,
         uint32_t                 pos,
-        bool                     profile_router) {
+        bool                     profile_router,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    const double t_profile = glm_dsa_stage_profile_begin();
     int selected[DS4_MAX_EXPERT_USED];
     float expert_weight[DS4_MAX_EXPERT_USED];
-    const uint64_t expert_in_dim = layer->ffn_gate_exps->dim[0];
-    const uint64_t down_in_dim = layer->ffn_down_exps->dim[0];
-    if (expert_in_dim % QK_K != 0) ds4_die("GLM routed expert input is not QK_K aligned");
-    if (down_in_dim != DS4_N_FF_EXP || down_in_dim % QK_K != 0) {
-        ds4_die("GLM routed expert down input has an unexpected layout");
-    }
 
-    float *mid_all = xmalloc((size_t)DS4_N_EXPERT_USED * DS4_N_FF_EXP * sizeof(mid_all[0]));
-    block_q8_K *xq = xmalloc((size_t)(expert_in_dim / QK_K) * sizeof(xq[0]));
-    block_q8_K *midq = xmalloc((size_t)DS4_N_EXPERT_USED * (down_in_dim / QK_K) * sizeof(midq[0]));
-
-    memset(out, 0, (size_t)DS4_N_EMBD * sizeof(out[0]));
     glm_router_selected_experts(selected, expert_weight, model, layer, x);
     if (profile_router && g_expert_profile.active) {
         int32_t profile_selected[DS4_MAX_EXPERT_USED];
@@ -12481,26 +14567,62 @@ static void glm_routed_moe_one(
         ds4_expert_profile_record(il, pos, profile_selected,
                                   expert_weight, false);
     }
-    ds4_quantize_row_q8_K(x, xq, (int64_t)expert_in_dim);
-    matvec_experts_mid_prequant(mid_all, model,
-                                layer->ffn_gate_exps,
-                                layer->ffn_up_exps,
-                                xq,
-                                selected,
-                                expert_weight,
-                                DS4_N_EXPERT_USED,
-                                0.0f);
-    for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
-        ds4_quantize_row_q8_K(mid_all + (uint64_t)i * down_in_dim,
-                              midq + (uint64_t)i * (down_in_dim / QK_K),
-                              (int64_t)down_in_dim);
-    }
-    matvec_experts_down_accum_prequant(out, model, layer->ffn_down_exps, midq,
-                                       selected, DS4_N_EXPERT_USED);
 
-    free(midq);
-    free(xq);
-    free(mid_all);
+#ifndef DS4_NO_GPU
+    if (glm_dsa_backend_moe_enabled(backend)) {
+        static bool notice_printed = false;
+        if (!notice_printed) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA session/diagnostic using backend routed MoE\n");
+            notice_printed = true;
+        }
+        float *cpu_ref = NULL;
+        if (glm_dsa_backend_moe_check_enabled()) {
+            cpu_ref = xmalloc((size_t)DS4_N_EMBD * sizeof(cpu_ref[0]));
+            glm_routed_moe_cpu_from_selection(cpu_ref, model, layer, x,
+                                              selected, expert_weight);
+        }
+        if (!glm_routed_moe_gpu(out, model, layer, x, selected, expert_weight,
+                                il, backend, scratch)) {
+            free(cpu_ref);
+            ds4_die("GLM-DSA backend routed MoE failed");
+        }
+        if (cpu_ref) {
+            const float max_diff = max_abs_diff(cpu_ref, out, DS4_N_EMBD);
+            const float rms_diff = rms_abs_diff(cpu_ref, out, DS4_N_EMBD);
+            const float tol = glm_dsa_backend_moe_check_tolerance(backend);
+            static uint32_t printed;
+            if (printed < 8) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA backend routed MoE check layer=%u max=%g rms=%g tol=%g\n",
+                        il,
+                        max_diff,
+                        rms_diff,
+                        tol);
+                printed++;
+            }
+            free(cpu_ref);
+            if (max_diff > tol) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA backend routed MoE check failed layer=%u max=%g rms=%g tol=%g\n",
+                        il,
+                        max_diff,
+                        rms_diff,
+                        tol);
+                ds4_die("GLM-DSA backend routed MoE check failed");
+            }
+        }
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_ROUTED_MOE, t_profile);
+        return;
+    }
+#else
+    (void)backend;
+    (void)scratch;
+#endif
+
+    glm_routed_moe_cpu_from_selection(out, model, layer, x,
+                                      selected, expert_weight);
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_ROUTED_MOE, t_profile);
 }
 
 static void glm_sparse_ffn_one(
@@ -12510,12 +14632,15 @@ static void glm_sparse_ffn_one(
         const float             *x,
         uint32_t                 il,
         uint32_t                 pos,
-        bool                     profile_router) {
+        bool                     profile_router,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
     float *shared = xmalloc((size_t)DS4_N_EMBD * sizeof(shared[0]));
     float *routed = xmalloc((size_t)DS4_N_EMBD * sizeof(routed[0]));
 
-    glm_shared_ffn_one(shared, model, layer, x);
-    glm_routed_moe_one(routed, model, layer, x, il, pos, profile_router);
+    glm_shared_ffn_one(shared, model, layer, x, backend, scratch);
+    glm_routed_moe_one(routed, model, layer, x, il, pos, profile_router,
+                       backend, scratch);
     for (uint32_t i = 0; i < DS4_N_EMBD; i++) out[i] = shared[i] + routed[i];
 
     free(routed);
@@ -12561,11 +14686,21 @@ typedef struct {
     float *k_rot;
     float *v;
     uint32_t len;
+#ifndef DS4_NO_GPU
+    ds4_gpu_tensor *gpu_k_nope;
+    ds4_gpu_tensor *gpu_k_rot;
+    ds4_gpu_tensor *gpu_v;
+    uint32_t gpu_len;
+    bool cpu_stale;
+#endif
 } glm_dsa_layer_cache;
 
 typedef struct {
     glm_dsa_layer_cache layer[DS4_MAX_LAYER];
     uint32_t cap;
+#ifndef DS4_NO_GPU
+    glm_dsa_gpu_scratch gpu;
+#endif
 } glm_dsa_decode_cache;
 
 static void glm_dsa_decode_cache_init(glm_dsa_decode_cache *cache, uint32_t cap) {
@@ -12589,43 +14724,1042 @@ static void glm_dsa_decode_cache_init(glm_dsa_decode_cache *cache, uint32_t cap)
 static void glm_dsa_decode_cache_free(glm_dsa_decode_cache *cache) {
     if (!cache) return;
     for (uint32_t il = 0; il < DS4_MAX_LAYER; il++) {
+#ifndef DS4_NO_GPU
+        ds4_gpu_tensor_free(cache->layer[il].gpu_v);
+        ds4_gpu_tensor_free(cache->layer[il].gpu_k_rot);
+        ds4_gpu_tensor_free(cache->layer[il].gpu_k_nope);
+#endif
         free(cache->layer[il].v);
         free(cache->layer[il].k_rot);
         free(cache->layer[il].k_nope);
     }
+#ifndef DS4_NO_GPU
+    glm_dsa_gpu_scratch_free(&cache->gpu);
+#endif
     memset(cache, 0, sizeof(*cache));
 }
+
+static glm_dsa_gpu_scratch *glm_dsa_decode_cache_gpu_scratch(
+        glm_dsa_decode_cache *cache) {
+#ifndef DS4_NO_GPU
+    return cache ? &cache->gpu : NULL;
+#else
+    (void)cache;
+    return NULL;
+#endif
+}
+
+#ifndef DS4_NO_GPU
+static bool glm_dsa_decode_cache_cpu_stale_range(
+        const glm_dsa_decode_cache *cache,
+        uint32_t                    start_il,
+        uint32_t                    end_il) {
+    if (!cache) return false;
+    if (end_il > DS4_N_LAYER) end_il = DS4_N_LAYER;
+    for (uint32_t il = start_il; il < end_il; il++) {
+        if (cache->layer[il].cpu_stale) return true;
+    }
+    return false;
+}
+
+static bool glm_dsa_metal_attention_enabled(ds4_backend backend, uint32_t cap) {
+#if defined(__APPLE__)
+    if (backend != DS4_BACKEND_METAL ||
+        getenv("DS4_GLM_DSA_DISABLE_METAL_ATTENTION") != NULL) {
+        return false;
+    }
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_ATTENTION");
+    if (v && v[0]) return strcmp(v, "0") != 0;
+    if (glm_dsa_require_metal_full_graph(backend)) return true;
+
+    const uint32_t min_auto_ctx =
+        glm_dsa_env_u32_cap("DS4_GLM_DSA_METAL_ATTENTION_AUTO_MIN_CTX",
+                            256u,
+                            DS4_N_INDEXER_TOP_K);
+    const uint32_t max_auto_ctx =
+        glm_dsa_env_u32_cap("DS4_GLM_DSA_METAL_ATTENTION_AUTO_MAX_CTX",
+                            512u,
+                            DS4_N_INDEXER_TOP_K);
+    return cap >= min_auto_ctx && cap <= max_auto_ctx;
+#else
+    (void)backend;
+    (void)cap;
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_prompt_attention_enabled(ds4_backend backend, uint32_t cap) {
+#if defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_PROMPT_ATTENTION");
+    return getenv("DS4_GLM_DSA_DISABLE_METAL_PROMPT_ATTENTION") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            glm_dsa_require_metal_full_graph(backend)) &&
+           glm_dsa_metal_attention_enabled(backend, cap);
+#else
+    (void)backend;
+    (void)cap;
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_prompt_kv_batch_enabled(ds4_backend backend) {
+#if defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_PROMPT_KV_BATCH");
+    return backend == DS4_BACKEND_METAL &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_PROMPT_KV_BATCH") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            glm_dsa_require_metal_full_graph(backend));
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_prompt_gpu_kv_only_enabled(ds4_backend backend,
+                                                     uint32_t    cap) {
+#if defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_PROMPT_GPU_KV_ONLY");
+    return getenv("DS4_GLM_DSA_DISABLE_METAL_PROMPT_GPU_KV_ONLY") == NULL &&
+           getenv("DS4_GLM_DSA_KEEP_CPU_KV_SYNC") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            glm_dsa_require_metal_full_graph(backend)) &&
+           glm_dsa_metal_prompt_attention_enabled(backend, cap);
+#else
+    (void)backend;
+    (void)cap;
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_prompt_dense_ffn_enabled(ds4_backend backend) {
+#if defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_PROMPT_DENSE_FFN");
+    return backend == DS4_BACKEND_METAL &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_PROMPT_DENSE_FFN") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            glm_dsa_require_metal_full_graph(backend));
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_prompt_dense_ffn_check_enabled(void) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_PROMPT_DENSE_FFN_CHECK");
+    return v && v[0] && strcmp(v, "0") != 0;
+#else
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_prompt_dense_ffn_check_fatal_enabled(void) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_PROMPT_DENSE_FFN_CHECK_FATAL");
+    return v && v[0] && strcmp(v, "0") != 0;
+#else
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_prompt_dense_ffn_tokenwise_enabled(void) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_PROMPT_DENSE_FFN_TOKENWISE");
+    return v && v[0] && strcmp(v, "0") != 0;
+#else
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_prompt_dense_ffn_batch_mode_enabled(void) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_PROMPT_DENSE_FFN_BATCH");
+    return v && v[0] && strcmp(v, "0") != 0;
+#else
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_prompt_sparse_ffn_enabled(ds4_backend backend) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_PROMPT_SPARSE_FFN");
+    return backend == DS4_BACKEND_METAL &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_PROMPT_SPARSE_FFN") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            glm_dsa_require_metal_full_graph(backend)) &&
+           glm_dsa_backend_moe_enabled(backend);
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_prompt_sparse_ffn_batch_mode_enabled(void) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_PROMPT_SPARSE_FFN_BATCH");
+    return (v && v[0] && strcmp(v, "0") != 0) ||
+           glm_dsa_metal_full_graph_env_enabled();
+#else
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_prompt_layer_resident_enabled(ds4_backend backend) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_PROMPT_LAYER_RESIDENT");
+    return backend == DS4_BACKEND_METAL &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_PROMPT_LAYER_RESIDENT") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            glm_dsa_require_metal_full_graph(backend));
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_prompt_attention_tensor_enabled(ds4_backend backend) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_PROMPT_ATTENTION_TENSOR");
+    return backend == DS4_BACKEND_METAL &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_PROMPT_ATTENTION_TENSOR") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            glm_dsa_require_metal_full_graph(backend));
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_prompt_chain_resident_enabled(ds4_backend backend) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_PROMPT_CHAIN_RESIDENT");
+    return backend == DS4_BACKEND_METAL &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_PROMPT_CHAIN_RESIDENT") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            glm_dsa_require_metal_full_graph(backend));
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_prompt_chain_graph_enabled(ds4_backend backend) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_PROMPT_CHAIN_GRAPH");
+    return backend == DS4_BACKEND_METAL &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_PROMPT_CHAIN_GRAPH") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            glm_dsa_require_metal_full_graph(backend));
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_prompt_embed_tensor_enabled(ds4_backend backend) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_PROMPT_EMBED_TENSOR");
+    return backend == DS4_BACKEND_METAL &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_PROMPT_EMBED_TENSOR") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            glm_dsa_require_metal_full_graph(backend));
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_decode_embed_tensor_enabled(ds4_backend backend) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_DECODE_EMBED_TENSOR");
+    return backend == DS4_BACKEND_METAL &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_DECODE_EMBED_TENSOR") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            glm_dsa_require_metal_full_graph(backend));
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static float glm_dsa_metal_prompt_dense_ffn_check_tolerance(void) {
+    const char *v = getenv("DS4_GLM_DSA_PROMPT_DENSE_FFN_CHECK_TOL");
+    const float def = 1.0e-1f;
+    if (!v || !v[0]) return def;
+    char *end = NULL;
+    const float tol = strtof(v, &end);
+    if (end == v || tol < 0.0f || !isfinite(tol)) return def;
+    return tol;
+}
+
+static bool glm_dsa_metal_sparse_layer_enabled(ds4_backend backend) {
+#if defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_SPARSE_LAYER");
+    return backend == DS4_BACKEND_METAL &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_SPARSE_LAYER") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            glm_dsa_require_metal_full_graph(backend));
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_decode_graph_enabled(
+        ds4_backend backend,
+        uint32_t    cap,
+        bool        profile_router) {
+#if defined(__APPLE__)
+    const bool gpu_router_requested =
+        (glm_dsa_require_metal_full_graph(backend) ||
+         getenv("DS4_GLM_DSA_ENABLE_METAL_GLM_ROUTER") != NULL) &&
+        getenv("DS4_GLM_DSA_DISABLE_METAL_GLM_ROUTER") == NULL;
+    const bool profile_selection = profile_router && g_expert_profile.active;
+
+    return backend == DS4_BACKEND_METAL &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_DECODE_GRAPH") == NULL &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_LAYER_CHAIN") == NULL &&
+           getenv("DS4_GLM_DSA_DISABLE_METAL_DENSE_CHAIN") == NULL &&
+           getenv("DS4_GLM_DSA_KEEP_CPU_KV_SYNC") == NULL &&
+           getenv("DS4_GLM_DSA_SPARSE_TENSOR_CHECK") == NULL &&
+           getenv("DS4_GLM_DSA_SPARSE_BACKEND_CHECK") == NULL &&
+           getenv("DS4_GLM_DSA_GLM_ROUTER_CHECK") == NULL &&
+           getenv("DS4_GLM_DSA_BACKEND_MOE_CHECK") == NULL &&
+           !profile_selection &&
+           gpu_router_requested &&
+           glm_dsa_metal_attention_enabled(backend, cap) &&
+           glm_dsa_metal_q_path_enabled(backend) &&
+           glm_dsa_metal_sparse_layer_enabled(backend) &&
+           glm_dsa_backend_moe_enabled(backend);
+#else
+    (void)backend;
+    (void)cap;
+    (void)profile_router;
+    return false;
+#endif
+}
+
+static bool glm_dsa_metal_output_graph_enabled(void) {
+#if defined(__APPLE__)
+    const char *v = getenv("DS4_GLM_DSA_ENABLE_METAL_OUTPUT_GRAPH");
+    const char *strict = getenv("DS4_GLM_DSA_REQUIRE_METAL_FULL_GRAPH");
+    const char *strict_alias = getenv("DS4_GLM_DSA_STRICT_GPU");
+    return getenv("DS4_GLM_DSA_DISABLE_METAL_OUTPUT_GRAPH") == NULL &&
+           ((v && v[0] && strcmp(v, "0") != 0) ||
+            (strict && strict[0] && strcmp(strict, "0") != 0) ||
+            (strict_alias && strict_alias[0] && strcmp(strict_alias, "0") != 0));
+#else
+    return false;
+#endif
+}
+
+static bool glm_dsa_layer_cache_gpu_ensure(
+        glm_dsa_layer_cache *layer,
+        uint32_t             cap) {
+    if (!layer || cap == 0) return false;
+    if (layer->gpu_k_nope && layer->gpu_k_rot && layer->gpu_v) return true;
+
+    const uint32_t k_nope_dim = DS4_N_HEAD_DIM - DS4_N_ROT;
+    const uint64_t k_nope_all_dim = (uint64_t)DS4_N_HEAD * k_nope_dim;
+    const uint64_t v_dim = (uint64_t)DS4_N_HEAD * DS4_N_VALUE_DIM;
+    if ((uint64_t)cap > UINT64_MAX / k_nope_all_dim ||
+        (uint64_t)cap > UINT64_MAX / DS4_N_ROT ||
+        (uint64_t)cap > UINT64_MAX / v_dim) {
+        return false;
+    }
+
+    const uint64_t k_nope_count = (uint64_t)cap * k_nope_all_dim;
+    const uint64_t k_rot_count = (uint64_t)cap * DS4_N_ROT;
+    const uint64_t v_count = (uint64_t)cap * v_dim;
+    if (k_nope_count > UINT64_MAX / sizeof(float) ||
+        k_rot_count > UINT64_MAX / sizeof(float) ||
+        v_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+
+    layer->gpu_k_nope = ds4_gpu_tensor_alloc(k_nope_count * sizeof(float));
+    layer->gpu_k_rot = ds4_gpu_tensor_alloc(k_rot_count * sizeof(float));
+    layer->gpu_v = ds4_gpu_tensor_alloc(v_count * sizeof(float));
+    if (!layer->gpu_k_nope || !layer->gpu_k_rot || !layer->gpu_v) {
+        ds4_gpu_tensor_free(layer->gpu_v);
+        ds4_gpu_tensor_free(layer->gpu_k_rot);
+        ds4_gpu_tensor_free(layer->gpu_k_nope);
+        layer->gpu_v = NULL;
+        layer->gpu_k_rot = NULL;
+        layer->gpu_k_nope = NULL;
+        layer->gpu_len = 0;
+        return false;
+    }
+    layer->gpu_len = 0;
+    return true;
+}
+
+static bool glm_dsa_layer_cache_gpu_sync(
+        glm_dsa_layer_cache *layer,
+        uint32_t             cap) {
+    if (!glm_dsa_layer_cache_gpu_ensure(layer, cap)) return false;
+    if (layer->gpu_len > layer->len) {
+        if (layer->cpu_stale) return false;
+        layer->gpu_len = 0;
+    }
+    if (layer->cpu_stale && layer->gpu_len < layer->len) return false;
+
+    const uint32_t k_nope_dim = DS4_N_HEAD_DIM - DS4_N_ROT;
+    const uint64_t k_nope_all_dim = (uint64_t)DS4_N_HEAD * k_nope_dim;
+    const uint64_t v_dim = (uint64_t)DS4_N_HEAD * DS4_N_VALUE_DIM;
+    const uint64_t k_nope_row_bytes = k_nope_all_dim * sizeof(float);
+    const uint64_t k_rot_row_bytes = (uint64_t)DS4_N_ROT * sizeof(float);
+    const uint64_t v_row_bytes = v_dim * sizeof(float);
+
+    while (layer->gpu_len < layer->len) {
+        const uint32_t row = layer->gpu_len;
+        if (ds4_gpu_tensor_write(layer->gpu_k_nope,
+                                 (uint64_t)row * k_nope_row_bytes,
+                                 layer->k_nope + (uint64_t)row * k_nope_all_dim,
+                                 k_nope_row_bytes) == 0 ||
+            ds4_gpu_tensor_write(layer->gpu_k_rot,
+                                 (uint64_t)row * k_rot_row_bytes,
+                                 layer->k_rot + (uint64_t)row * DS4_N_ROT,
+                                 k_rot_row_bytes) == 0 ||
+            ds4_gpu_tensor_write(layer->gpu_v,
+                                 (uint64_t)row * v_row_bytes,
+                                 layer->v + (uint64_t)row * v_dim,
+                                 v_row_bytes) == 0) {
+            return false;
+        }
+        layer->gpu_len++;
+    }
+    return true;
+}
+
+static bool glm_kv_projection_cache_gpu_tensor(
+        glm_dsa_layer_cache     *cache,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const ds4_gpu_tensor    *norm,
+        uint32_t                 pos,
+        uint32_t                 il,
+        uint32_t                 cap,
+        glm_dsa_gpu_scratch     *scratch) {
+    if (!cache || !model || !layer || !norm || !scratch ||
+        pos != cache->len ||
+        !layer->glm_attn_kv_a_mqa ||
+        !layer->attn_kv_a_norm ||
+        !layer->glm_attn_k_b ||
+        !layer->glm_attn_v_b ||
+        layer->glm_attn_kv_a_mqa->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_attn_k_b->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_attn_v_b->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_attn_kv_a_mqa->ndim != 2 ||
+        layer->glm_attn_k_b->ndim != 3 ||
+        layer->glm_attn_v_b->ndim != 3) {
+        return false;
+    }
+
+    const uint32_t k_nope_dim = DS4_N_HEAD_DIM - DS4_N_ROT;
+    const uint64_t k_nope_all_dim = (uint64_t)DS4_N_HEAD * k_nope_dim;
+    const uint64_t v_dim = (uint64_t)DS4_N_HEAD * DS4_N_VALUE_DIM;
+    const uint64_t kv_lora_rank = layer->attn_kv_a_norm->dim[0];
+    const uint64_t kv_dim = kv_lora_rank + DS4_N_ROT;
+
+    if (layer->glm_attn_kv_a_mqa->dim[0] != DS4_N_EMBD ||
+        layer->glm_attn_kv_a_mqa->dim[1] != kv_dim ||
+        layer->glm_attn_k_b->dim[0] != k_nope_dim ||
+        layer->glm_attn_k_b->dim[1] != kv_lora_rank ||
+        layer->glm_attn_k_b->dim[2] != DS4_N_HEAD ||
+        layer->glm_attn_v_b->dim[0] != kv_lora_rank ||
+        layer->glm_attn_v_b->dim[1] != DS4_N_VALUE_DIM ||
+        layer->glm_attn_v_b->dim[2] != DS4_N_HEAD) {
+        return false;
+    }
+
+    const uint64_t norm_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+    const uint64_t kv_bytes = kv_dim * sizeof(float);
+    const uint64_t kv_norm_bytes = kv_lora_rank * sizeof(float);
+    const uint64_t k_nope_bytes = k_nope_all_dim * sizeof(float);
+    const uint64_t k_rot_bytes = (uint64_t)DS4_N_ROT * sizeof(float);
+    const uint64_t v_bytes = v_dim * sizeof(float);
+    if (ds4_gpu_tensor_bytes(norm) < norm_bytes) return false;
+
+    if (!glm_dsa_layer_cache_gpu_sync(cache, cap) ||
+        !glm_dsa_gpu_scratch_ensure(&scratch->kv,
+                                    &scratch->kv_bytes,
+                                    kv_bytes) ||
+        !glm_dsa_gpu_scratch_ensure(&scratch->kv_norm,
+                                    &scratch->kv_norm_bytes,
+                                    kv_norm_bytes) ||
+        !glm_dsa_gpu_scratch_ensure(&scratch->k_nope,
+                                    &scratch->k_nope_bytes,
+                                    k_nope_bytes) ||
+        !glm_dsa_gpu_scratch_ensure(&scratch->v_out,
+                                    &scratch->v_out_bytes,
+                                    v_bytes)) {
+        return false;
+    }
+
+    ds4_gpu_tensor *k_rot_view =
+        ds4_gpu_tensor_view(scratch->kv,
+                            kv_lora_rank * sizeof(float),
+                            k_rot_bytes);
+    if (!k_rot_view) return false;
+
+    const bool compressed = ds4_layer_compress_ratio(il) != 0;
+    const float freq_base = layer_rope_freq_base(il);
+    const float freq_scale = layer_rope_freq_scale(il);
+    const float ext_factor =
+        compressed && DS4_ROPE_SCALE_FACTOR > 1.0f ? 1.0f : 0.0f;
+    float attn_factor = 1.0f;
+    if (ext_factor != 0.0f && freq_scale > 0.0f) {
+        attn_factor /= 1.0f + 0.1f * logf(1.0f / freq_scale);
+    }
+
+    const bool owns_batch = ds4_gpu_commands_active() == 0;
+    bool ok = owns_batch ? ds4_gpu_begin_commands() != 0 : true;
+    if (ok) {
+        ok = ds4_gpu_matmul_q8_0_tensor(scratch->kv,
+                                        model->map,
+                                        model->size,
+                                        layer->glm_attn_kv_a_mqa->abs_offset,
+                                        DS4_N_EMBD,
+                                        kv_dim,
+                                        norm,
+                                        1) != 0;
+    }
+    if (ok) {
+        ok = ds4_gpu_rms_norm_weight_tensor(scratch->kv_norm,
+                                            scratch->kv,
+                                            model->map,
+                                            model->size,
+                                            layer->attn_kv_a_norm->abs_offset,
+                                            (uint32_t)kv_lora_rank,
+                                            DS4_RMS_EPS) != 0;
+    }
+    if (ok) {
+        ok = ds4_gpu_glm_matmul_q8_0_3d_heads_tensor(scratch->k_nope,
+                                                     model->map,
+                                                     model->size,
+                                                     layer->glm_attn_k_b->abs_offset,
+                                                     kv_lora_rank,
+                                                     k_nope_dim,
+                                                     DS4_N_HEAD,
+                                                     scratch->kv_norm,
+                                                     true) != 0;
+    }
+    if (ok) {
+        ok = ds4_gpu_glm_matmul_q8_0_3d_heads_tensor(scratch->v_out,
+                                                     model->map,
+                                                     model->size,
+                                                     layer->glm_attn_v_b->abs_offset,
+                                                     kv_lora_rank,
+                                                     DS4_N_VALUE_DIM,
+                                                     DS4_N_HEAD,
+                                                     scratch->kv_norm,
+                                                     false) != 0;
+    }
+    if (ok) {
+        ok = ds4_gpu_rope_tail_tensor(k_rot_view,
+                                      1,
+                                      1,
+                                      DS4_N_ROT,
+                                      DS4_N_ROT,
+                                      pos,
+                                      compressed ? (uint32_t)DS4_ROPE_ORIG_CTX : 0,
+                                      false,
+                                      freq_base,
+                                      freq_scale,
+                                      ext_factor,
+                                      attn_factor,
+                                      DS4_ROPE_YARN_BETA_FAST,
+                                      DS4_ROPE_YARN_BETA_SLOW) != 0;
+    }
+    if (ok) {
+        ok = ds4_gpu_tensor_copy(cache->gpu_k_nope,
+                                 (uint64_t)pos * k_nope_bytes,
+                                 scratch->k_nope,
+                                 0,
+                                 k_nope_bytes) != 0 &&
+             ds4_gpu_tensor_copy(cache->gpu_k_rot,
+                                 (uint64_t)pos * k_rot_bytes,
+                                 k_rot_view,
+                                 0,
+                                 k_rot_bytes) != 0 &&
+             ds4_gpu_tensor_copy(cache->gpu_v,
+                                 (uint64_t)pos * v_bytes,
+                                 scratch->v_out,
+                                 0,
+                                 v_bytes) != 0;
+    }
+    if (owns_batch) ok = ds4_gpu_end_commands() != 0 && ok;
+    ds4_gpu_tensor_free(k_rot_view);
+    if (ok) cache->gpu_len = pos + 1u;
+    return ok;
+}
+#endif
 
 static void glm_attention_single_one(
         float                   *out,
         const ds4_model         *model,
         const ds4_layer_weights *layer,
         const float             *x,
-        ds4_backend              backend) {
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    const double t_profile = glm_dsa_stage_profile_begin();
     const uint64_t kv_lora_rank = layer->attn_kv_a_norm->dim[0];
     float *norm = xmalloc((size_t)DS4_N_EMBD * sizeof(norm[0]));
     float *kv = xmalloc((size_t)(kv_lora_rank + DS4_N_ROT) * sizeof(kv[0]));
     float *kv_norm = xmalloc((size_t)kv_lora_rank * sizeof(kv_norm[0]));
     float *values = xmalloc((size_t)DS4_N_HEAD * DS4_N_VALUE_DIM * sizeof(values[0]));
 
+    double t_attn_sub = glm_dsa_attn_profile_begin();
     rms_norm_weight(norm, x, tensor_data(model, layer->attn_norm), DS4_N_EMBD, DS4_RMS_EPS);
-    matvec_q8_0(kv, model, layer->glm_attn_kv_a_mqa, norm);
+    glm_dsa_attn_profile_add(GLM_DSA_ATTN_NORM, t_attn_sub);
+
+    t_attn_sub = glm_dsa_attn_profile_begin();
+    glm_matvec_q8_0_backend(kv, model, layer->glm_attn_kv_a_mqa, norm,
+                            backend, "attn_kv_a_mqa", scratch);
+    glm_dsa_attn_profile_add(GLM_DSA_ATTN_KV_A, t_attn_sub);
+
+    t_attn_sub = glm_dsa_attn_profile_begin();
     rms_norm_weight(kv_norm, kv, tensor_data(model, layer->attn_kv_a_norm),
                     kv_lora_rank, DS4_RMS_EPS);
+    glm_dsa_attn_profile_add(GLM_DSA_ATTN_KV_NORM, t_attn_sub);
 
     /*
      * With a single causal token, attention has exactly one visible key.  The
      * softmax weight is therefore one, so Q/K/indexer affect no logits here; the
      * attention output is the current value projection followed by o_proj.
      */
+    t_attn_sub = glm_dsa_attn_profile_begin();
     glm_matvec_q8_0_3d_heads_backend(values, model, layer->glm_attn_v_b, kv_norm,
-                                     backend);
-    matvec_q8_0(out, model, layer->glm_attn_output, values);
+                                     backend, scratch);
+    glm_dsa_attn_profile_add(GLM_DSA_ATTN_V_3D, t_attn_sub);
+
+    t_attn_sub = glm_dsa_attn_profile_begin();
+    glm_matvec_q8_0_backend(out, model, layer->glm_attn_output, values,
+                            backend, "attn_output", scratch);
+    glm_dsa_attn_profile_add(GLM_DSA_ATTN_OUT_PROJ, t_attn_sub);
 
     free(values);
     free(kv_norm);
     free(kv);
     free(norm);
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_ATTENTION, t_profile);
+}
+
+static bool glm_prompt_kv_3d_batch_metal(
+        float                   *k_nope_all,
+        float                   *v_all,
+        glm_dsa_layer_cache     *cache,
+        const float             *k_rot_all,
+        uint32_t                 cap,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const float             *kv_norm_all,
+        uint32_t                 n_tok,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch,
+        bool                    *cpu_readback_skipped) {
+#ifndef DS4_NO_GPU
+    if (cpu_readback_skipped) *cpu_readback_skipped = false;
+    if (!k_nope_all || !v_all || !model || !layer || !kv_norm_all ||
+        !scratch || n_tok <= 1 ||
+        !glm_dsa_metal_prompt_kv_batch_enabled(backend) ||
+        !glm_dsa_metal_3d_q8_k_enabled(backend) ||
+        !glm_dsa_metal_3d_q8_v_enabled(backend) ||
+        !layer->glm_attn_k_b ||
+        !layer->glm_attn_v_b ||
+        !layer->attn_kv_a_norm ||
+        layer->glm_attn_k_b->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_attn_v_b->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_attn_k_b->ndim != 3 ||
+        layer->glm_attn_v_b->ndim != 3) {
+        return false;
+    }
+    const bool populate_gpu_cache = cache && k_rot_all && cap >= n_tok &&
+        glm_dsa_metal_prompt_attention_enabled(backend, cap);
+    const bool gpu_kv_only =
+        populate_gpu_cache &&
+        glm_dsa_metal_prompt_gpu_kv_only_enabled(backend, cap);
+
+    const uint64_t kv_lora_rank = layer->attn_kv_a_norm->dim[0];
+    const uint64_t k_nope_dim = (uint64_t)DS4_N_HEAD_DIM - DS4_N_ROT;
+    const uint64_t k_out_dim = layer->glm_attn_k_b->dim[0];
+    const uint64_t k_in_dim = layer->glm_attn_k_b->dim[1];
+    const uint64_t k_heads = layer->glm_attn_k_b->dim[2];
+    const uint64_t v_in_dim = layer->glm_attn_v_b->dim[0];
+    const uint64_t v_out_dim = layer->glm_attn_v_b->dim[1];
+    const uint64_t v_heads = layer->glm_attn_v_b->dim[2];
+    if (kv_lora_rank == 0 ||
+        k_in_dim != kv_lora_rank ||
+        k_out_dim != k_nope_dim ||
+        k_heads != DS4_N_HEAD ||
+        v_in_dim != kv_lora_rank ||
+        v_out_dim != DS4_N_VALUE_DIM ||
+        v_heads != DS4_N_HEAD ||
+        (uint64_t)n_tok > UINT64_MAX / kv_lora_rank ||
+        (uint64_t)n_tok > UINT64_MAX / (k_heads * k_out_dim) ||
+        (uint64_t)n_tok > UINT64_MAX / (v_heads * v_out_dim)) {
+        return false;
+    }
+
+    const uint64_t kv_norm_count = (uint64_t)n_tok * kv_lora_rank;
+    const uint64_t k_count = (uint64_t)n_tok * k_heads * k_out_dim;
+    const uint64_t v_count = (uint64_t)n_tok * v_heads * v_out_dim;
+    if (kv_norm_count > UINT64_MAX / sizeof(float) ||
+        k_count > UINT64_MAX / sizeof(float) ||
+        v_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+
+    const uint64_t kv_norm_bytes = kv_norm_count * sizeof(float);
+    const uint64_t k_bytes = k_count * sizeof(float);
+    const uint64_t v_bytes = v_count * sizeof(float);
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->kv_norm,
+                                   &scratch->kv_norm_bytes,
+                                   kv_norm_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->k_nope,
+                                   &scratch->k_nope_bytes,
+                                   k_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->v_out,
+                                   &scratch->v_out_bytes,
+                                   v_bytes) &&
+        ds4_gpu_tensor_write(scratch->kv_norm, 0, kv_norm_all, kv_norm_bytes) != 0;
+    if (ok && populate_gpu_cache) {
+        ok = glm_dsa_layer_cache_gpu_ensure(cache, cap) &&
+             ds4_gpu_tensor_write(cache->gpu_k_rot,
+                                  0,
+                                  k_rot_all,
+                                  (uint64_t)n_tok * DS4_N_ROT * sizeof(float)) != 0;
+    }
+    if (!ok) return false;
+
+    const int owns_batch = ds4_gpu_commands_active() == 0;
+    bool opened_batch = false;
+    if (owns_batch) {
+        if (ds4_gpu_begin_commands() == 0) return false;
+        opened_batch = true;
+    }
+
+    const double t_k = glm_dsa_attn_profile_begin();
+    ok = ds4_gpu_glm_matmul_q8_0_3d_heads_batch_tensor(scratch->k_nope,
+                                                       model->map,
+                                                       model->size,
+                                                       layer->glm_attn_k_b->abs_offset,
+                                                       k_in_dim,
+                                                       k_out_dim,
+                                                       k_heads,
+                                                       scratch->kv_norm,
+                                                       n_tok,
+                                                       true) != 0;
+    if (ok) glm_dsa_attn_profile_add(GLM_DSA_ATTN_K_3D, t_k);
+
+    const double t_v = glm_dsa_attn_profile_begin();
+    if (ok) {
+        ok = ds4_gpu_glm_matmul_q8_0_3d_heads_batch_tensor(scratch->v_out,
+                                                           model->map,
+                                                           model->size,
+                                                           layer->glm_attn_v_b->abs_offset,
+                                                           v_in_dim,
+                                                           v_out_dim,
+                                                           v_heads,
+                                                           scratch->kv_norm,
+                                                           n_tok,
+                                                           false) != 0;
+    }
+    if (ok) glm_dsa_attn_profile_add(GLM_DSA_ATTN_V_3D, t_v);
+
+    if (ok && populate_gpu_cache) {
+        ok = ds4_gpu_tensor_copy(cache->gpu_k_nope,
+                                 0,
+                                 scratch->k_nope,
+                                 0,
+                                 k_bytes) != 0 &&
+             ds4_gpu_tensor_copy(cache->gpu_v,
+                                 0,
+                                 scratch->v_out,
+                                 0,
+                                 v_bytes) != 0;
+    }
+
+    if (opened_batch) {
+        const bool end_ok = ds4_gpu_end_commands() != 0;
+        ok = ok && end_ok;
+    }
+    if (ok && gpu_kv_only) {
+        if (cpu_readback_skipped) *cpu_readback_skipped = true;
+    } else if (ok) {
+        ok = ds4_gpu_tensor_read(scratch->k_nope, 0, k_nope_all, k_bytes) != 0 &&
+             ds4_gpu_tensor_read(scratch->v_out, 0, v_all, v_bytes) != 0;
+    }
+    if (ok && populate_gpu_cache) cache->gpu_len = n_tok;
+
+    static bool notice_printed = false;
+    static bool cache_notice_printed = false;
+    static bool gpu_only_notice_printed = false;
+    static bool fail_printed = false;
+    if (ok && !notice_printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA using Metal prompt batch K/V 3D projections "
+                "(opt-in)\n");
+        notice_printed = true;
+    }
+    if (ok && populate_gpu_cache && !cache_notice_printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA using Metal prompt K/V direct GPU cache fill "
+                "(opt-in)\n");
+        cache_notice_printed = true;
+    }
+    if (ok && gpu_kv_only && !gpu_only_notice_printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA using Metal prompt GPU-only K/V cache "
+                "(CPU K/V readback skipped; opt-in)\n");
+        gpu_only_notice_printed = true;
+    } else if (!ok && !fail_printed) {
+        fprintf(stderr,
+                "ds4: warning: GLM-DSA Metal prompt batch K/V failed; "
+                "falling back to per-token K/V projections\n");
+        fail_printed = true;
+    }
+    return ok;
+#else
+    (void)k_nope_all;
+    (void)v_all;
+    (void)cache;
+    (void)k_rot_all;
+    (void)cap;
+    (void)model;
+    (void)layer;
+    (void)kv_norm_all;
+    (void)n_tok;
+    (void)backend;
+    (void)scratch;
+    (void)cpu_readback_skipped;
+    return false;
+#endif
+}
+
+static bool glm_prompt_kv_restore_cpu_from_gpu_cache(
+        float               *k_nope_all,
+        float               *v_all,
+        glm_dsa_layer_cache *cache,
+        uint32_t             n_tok) {
+#ifndef DS4_NO_GPU
+    if (!k_nope_all || !v_all || !cache || n_tok == 0 ||
+        !cache->gpu_k_nope || !cache->gpu_v ||
+        cache->gpu_len < n_tok) {
+        return false;
+    }
+
+    const uint32_t k_nope_dim = DS4_N_HEAD_DIM - DS4_N_ROT;
+    const uint64_t k_nope_all_dim = (uint64_t)DS4_N_HEAD * k_nope_dim;
+    const uint64_t v_dim = (uint64_t)DS4_N_HEAD * DS4_N_VALUE_DIM;
+    if ((uint64_t)n_tok > UINT64_MAX / k_nope_all_dim ||
+        (uint64_t)n_tok > UINT64_MAX / v_dim) {
+        return false;
+    }
+    const uint64_t k_count = (uint64_t)n_tok * k_nope_all_dim;
+    const uint64_t v_count = (uint64_t)n_tok * v_dim;
+    if (k_count > UINT64_MAX / sizeof(float) ||
+        v_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+
+    const uint64_t k_bytes = k_count * sizeof(float);
+    const uint64_t v_bytes = v_count * sizeof(float);
+    bool ok = ds4_gpu_tensor_read(cache->gpu_k_nope, 0, k_nope_all, k_bytes) != 0 &&
+              ds4_gpu_tensor_read(cache->gpu_v, 0, v_all, v_bytes) != 0;
+    if (ok) {
+        memcpy(cache->k_nope, k_nope_all, (size_t)k_bytes);
+        memcpy(cache->v, v_all, (size_t)v_bytes);
+        cache->cpu_stale = false;
+    }
+    return ok;
+#else
+    (void)k_nope_all;
+    (void)v_all;
+    (void)cache;
+    (void)n_tok;
+    return false;
+#endif
+}
+
+static bool glm_attention_prompt_batch_metal_out_tensor(
+        float                   *out,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const ds4_gpu_tensor    *q_tensor,
+        uint32_t                 n_tok,
+        glm_dsa_layer_cache     *cache,
+        uint32_t                 cap,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+#ifndef DS4_NO_GPU
+    if (!model || !layer || !q_tensor || !cache || !scratch ||
+        n_tok == 0 || n_tok > cap ||
+        cache->len < n_tok ||
+        !glm_dsa_metal_prompt_attention_enabled(backend, cap) ||
+        !layer->glm_attn_output ||
+        layer->glm_attn_output->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_attn_output->ndim != 2) {
+        return false;
+    }
+
+    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t v_dim = (uint64_t)DS4_N_HEAD * DS4_N_VALUE_DIM;
+    if (layer->glm_attn_output->dim[0] != v_dim ||
+        layer->glm_attn_output->dim[1] != DS4_N_EMBD ||
+        (uint64_t)n_tok > UINT64_MAX / q_dim ||
+        (uint64_t)n_tok > UINT64_MAX / v_dim ||
+        (uint64_t)n_tok > UINT64_MAX / DS4_N_EMBD) {
+        return false;
+    }
+
+    const uint64_t q_count = (uint64_t)n_tok * q_dim;
+    const uint64_t heads_count = (uint64_t)n_tok * v_dim;
+    const uint64_t out_count = (uint64_t)n_tok * DS4_N_EMBD;
+    if (q_count > UINT64_MAX / sizeof(float) ||
+        heads_count > UINT64_MAX / sizeof(float) ||
+        out_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+
+    const uint64_t q_bytes = q_count * sizeof(float);
+    const uint64_t heads_bytes = heads_count * sizeof(float);
+    const uint64_t out_bytes = out_count * sizeof(float);
+    if (ds4_gpu_tensor_bytes(q_tensor) < q_bytes) return false;
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->attn_heads,
+                                   &scratch->attn_heads_bytes,
+                                   heads_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->attn_out,
+                                   &scratch->attn_out_bytes,
+                                   out_bytes) &&
+        glm_dsa_layer_cache_gpu_sync(cache, cap);
+    if (!ok) {
+        static bool warn_printed = false;
+        if (!warn_printed) {
+            fprintf(stderr,
+                    "ds4: warning: GLM-DSA Metal prompt attention setup failed; "
+                    "falling back to CPU prompt attention\n");
+            warn_printed = true;
+        }
+        return false;
+    }
+
+    const int owns_batch = ds4_gpu_commands_active() == 0;
+    bool opened_batch = false;
+    if (owns_batch) {
+        if (ds4_gpu_begin_commands() == 0) return false;
+        opened_batch = true;
+    }
+
+    const double t_loop = glm_dsa_attn_profile_begin();
+    ok = ds4_gpu_glm_attention_prefill_heads_tensor(scratch->attn_heads,
+                                                    q_tensor,
+                                                    cache->gpu_k_nope,
+                                                    cache->gpu_k_rot,
+                                                    cache->gpu_v,
+                                                    n_tok,
+                                                    cap,
+                                                    DS4_N_HEAD,
+                                                    DS4_N_HEAD_DIM,
+                                                    DS4_N_ROT,
+                                                    DS4_N_VALUE_DIM) != 0;
+    if (ok) glm_dsa_attn_profile_add(GLM_DSA_ATTN_LOOP, t_loop);
+
+    const double t_out = glm_dsa_attn_profile_begin();
+    if (ok) {
+        ok = ds4_gpu_matmul_q8_0_tensor(scratch->attn_out,
+                                        model->map,
+                                        model->size,
+                                        layer->glm_attn_output->abs_offset,
+                                        v_dim,
+                                        DS4_N_EMBD,
+                                        scratch->attn_heads,
+                                        n_tok) != 0;
+    }
+    if (ok) glm_dsa_attn_profile_add(GLM_DSA_ATTN_OUT_PROJ, t_out);
+
+    if (opened_batch) {
+        const bool end_ok = ds4_gpu_end_commands() != 0;
+        ok = ok && end_ok;
+    }
+    if (ok && out) {
+        ok = ds4_gpu_tensor_read(scratch->attn_out, 0, out, out_bytes) != 0;
+    }
+
+    static bool notice_printed = false;
+    static bool fail_printed = false;
+    if (ok && !notice_printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA using Metal prompt attention output "
+                "(causal heads+o_proj batch; opt-in)\n");
+        notice_printed = true;
+    } else if (!ok && !fail_printed) {
+        fprintf(stderr,
+                "ds4: warning: GLM-DSA Metal prompt attention output failed; "
+                "falling back to CPU prompt attention\n");
+        fail_printed = true;
+    }
+    return ok;
+#else
+    (void)out;
+    (void)model;
+    (void)layer;
+    (void)q_tensor;
+    (void)n_tok;
+    (void)cache;
+    (void)cap;
+    (void)backend;
+    (void)scratch;
+    return false;
+#endif
+}
+
+static bool glm_attention_prompt_batch_metal_out(
+        float                   *out,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const float             *q_all,
+        uint32_t                 n_tok,
+        glm_dsa_layer_cache     *cache,
+        uint32_t                 cap,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+#ifndef DS4_NO_GPU
+    if (!q_all || !scratch) return false;
+    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    if ((uint64_t)n_tok > UINT64_MAX / q_dim) return false;
+    const uint64_t q_count = (uint64_t)n_tok * q_dim;
+    if (q_count > UINT64_MAX / sizeof(float)) return false;
+    const uint64_t q_bytes = q_count * sizeof(float);
+    return glm_dsa_gpu_scratch_ensure(&scratch->attn_q,
+                                      &scratch->attn_q_bytes,
+                                      q_bytes) &&
+           ds4_gpu_tensor_write(scratch->attn_q, 0, q_all, q_bytes) != 0 &&
+           glm_attention_prompt_batch_metal_out_tensor(out,
+                                                       model,
+                                                       layer,
+                                                       scratch->attn_q,
+                                                       n_tok,
+                                                       cache,
+                                                       cap,
+                                                       backend,
+                                                       scratch);
+#else
+    (void)out;
+    (void)model;
+    (void)layer;
+    (void)q_all;
+    (void)n_tok;
+    (void)cache;
+    (void)cap;
+    (void)backend;
+    (void)scratch;
+    return false;
+#endif
 }
 
 static void glm_attention_prompt_batch(
@@ -12637,7 +15771,9 @@ static void glm_attention_prompt_batch(
         uint32_t                 il,
         glm_dsa_layer_cache     *cache,
         uint32_t                 cap,
-        ds4_backend              backend) {
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    const double t_profile = glm_dsa_stage_profile_begin();
     const uint32_t k_nope_dim = DS4_N_HEAD_DIM - DS4_N_ROT;
     const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
     const uint64_t k_nope_all_dim = (uint64_t)DS4_N_HEAD * k_nope_dim;
@@ -12645,108 +15781,906 @@ static void glm_attention_prompt_batch(
     const uint64_t kv_lora_rank = layer->attn_kv_a_norm->dim[0];
     const float attn_scale = 1.0f / sqrtf((float)DS4_N_HEAD_DIM);
 
+    const uint64_t kv_dim = kv_lora_rank + DS4_N_ROT;
     float *q_all = xmalloc((size_t)n_tok * q_dim * sizeof(q_all[0]));
     float *k_nope_all = xmalloc((size_t)n_tok * k_nope_all_dim * sizeof(k_nope_all[0]));
     float *k_rot_all = xmalloc((size_t)n_tok * DS4_N_ROT * sizeof(k_rot_all[0]));
     float *v_all = xmalloc((size_t)n_tok * v_dim * sizeof(v_all[0]));
-    float *norm = xmalloc((size_t)DS4_N_EMBD * sizeof(norm[0]));
-    float *q_resid = xmalloc((size_t)DS4_N_LORA_Q * sizeof(q_resid[0]));
-    float *q_resid_norm = xmalloc((size_t)DS4_N_LORA_Q * sizeof(q_resid_norm[0]));
-    float *kv = xmalloc((size_t)(kv_lora_rank + DS4_N_ROT) * sizeof(kv[0]));
-    float *kv_norm = xmalloc((size_t)kv_lora_rank * sizeof(kv_norm[0]));
-    float *heads = xmalloc((size_t)v_dim * sizeof(heads[0]));
+    float *norm_all = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(norm_all[0]));
+    float *q_resid_all = xmalloc((size_t)n_tok * DS4_N_LORA_Q * sizeof(q_resid_all[0]));
+    float *q_resid_norm_all = xmalloc((size_t)n_tok * DS4_N_LORA_Q * sizeof(q_resid_norm_all[0]));
+    float *kv_all = xmalloc((size_t)n_tok * kv_dim * sizeof(kv_all[0]));
+    float *kv_norm_all = xmalloc((size_t)n_tok * kv_lora_rank * sizeof(kv_norm_all[0]));
+    float *heads_all = xmalloc((size_t)n_tok * v_dim * sizeof(heads_all[0]));
     float *scores = xmalloc((size_t)n_tok * sizeof(scores[0]));
 
+    double t_attn_sub = glm_dsa_attn_profile_begin();
     for (uint32_t t = 0; t < n_tok; t++) {
         const float *xt = x + (uint64_t)t * DS4_N_EMBD;
-        float *qt = q_all + (uint64_t)t * q_dim;
-        float *knt = k_nope_all + (uint64_t)t * k_nope_all_dim;
-        float *krt = k_rot_all + (uint64_t)t * DS4_N_ROT;
-        float *vt = v_all + (uint64_t)t * v_dim;
-
+        float *norm = norm_all + (uint64_t)t * DS4_N_EMBD;
         rms_norm_weight(norm, xt, tensor_data(model, layer->attn_norm),
                         DS4_N_EMBD, DS4_RMS_EPS);
-        matvec_q8_0(q_resid, model, layer->attn_q_a, norm);
-        rms_norm_weight(q_resid_norm, q_resid,
-                        tensor_data(model, layer->attn_q_a_norm),
-                        DS4_N_LORA_Q, DS4_RMS_EPS);
-        matvec_q8_0(qt, model, layer->attn_q_b, q_resid_norm);
-        rope_tail_layer_inplace(qt, DS4_N_HEAD, DS4_N_HEAD_DIM,
-                                DS4_N_ROT, t, il, false);
+    }
+    glm_dsa_attn_profile_add(GLM_DSA_ATTN_NORM, t_attn_sub);
 
-        matvec_q8_0(kv, model, layer->glm_attn_kv_a_mqa, norm);
+    t_attn_sub = glm_dsa_attn_profile_begin();
+    bool q_projected = false;
+    bool q_tensor_projected = false;
+    bool q_all_valid = false;
+#ifndef DS4_NO_GPU
+    if (glm_dsa_metal_q_path_enabled(backend)) {
+        static bool notice_printed = false;
+        if (!notice_printed) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA diagnostic using Metal fused Q projection path\n");
+            notice_printed = true;
+        }
+        if (!glm_q_projection_rope_gpu_prepare_tensor(model,
+                                                       layer,
+                                                       norm_all,
+                                                       n_tok,
+                                                       0,
+                                                       il,
+                                                       scratch)) {
+            ds4_die("GLM-DSA Metal Q projection path failed");
+        }
+        q_tensor_projected = true;
+        if (!glm_dsa_metal_prompt_attention_enabled(backend, cap)) {
+            const uint64_t q_bytes = (uint64_t)n_tok * q_dim * sizeof(float);
+            if (ds4_gpu_tensor_read(scratch->q_out, 0, q_all, q_bytes) == 0) {
+                ds4_die("GLM-DSA Metal Q projection readback failed");
+            }
+            q_all_valid = true;
+        }
+        q_projected = true;
+    }
+#endif
+    if (!q_projected) {
+        double tq_detail = glm_dsa_attn_profile_begin();
+        glm_matvec_q8_0_batch_backend(q_resid_all,
+                                      model,
+                                      layer->attn_q_a,
+                                      norm_all,
+                                      n_tok,
+                                      backend,
+                                      "attn_q_a",
+                                      scratch);
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_Q_A, tq_detail);
+        tq_detail = glm_dsa_attn_profile_begin();
+        for (uint32_t t = 0; t < n_tok; t++) {
+            rms_norm_weight(q_resid_norm_all + (uint64_t)t * DS4_N_LORA_Q,
+                            q_resid_all + (uint64_t)t * DS4_N_LORA_Q,
+                            tensor_data(model, layer->attn_q_a_norm),
+                            DS4_N_LORA_Q,
+                            DS4_RMS_EPS);
+        }
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_Q_NORM, tq_detail);
+        tq_detail = glm_dsa_attn_profile_begin();
+        glm_matvec_q8_0_batch_backend(q_all,
+                                      model,
+                                      layer->attn_q_b,
+                                      q_resid_norm_all,
+                                      n_tok,
+                                      backend,
+                                      "attn_q_b",
+                                      scratch);
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_Q_B, tq_detail);
+        tq_detail = glm_dsa_attn_profile_begin();
+        for (uint32_t t = 0; t < n_tok; t++) {
+            float *qt = q_all + (uint64_t)t * q_dim;
+            rope_tail_layer_inplace(qt, DS4_N_HEAD, DS4_N_HEAD_DIM,
+                                    DS4_N_ROT, t, il, false);
+        }
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_Q_ROPE, tq_detail);
+        q_all_valid = true;
+    }
+    glm_dsa_attn_profile_add(GLM_DSA_ATTN_Q, t_attn_sub);
+
+    t_attn_sub = glm_dsa_attn_profile_begin();
+    glm_matvec_q8_0_batch_backend(kv_all,
+                                  model,
+                                  layer->glm_attn_kv_a_mqa,
+                                  norm_all,
+                                  n_tok,
+                                  backend,
+                                  "attn_kv_a_mqa",
+                                  scratch);
+    glm_dsa_attn_profile_add(GLM_DSA_ATTN_KV_A, t_attn_sub);
+    for (uint32_t t = 0; t < n_tok; t++) {
+        float *kv = kv_all + (uint64_t)t * kv_dim;
+        float *kv_norm = kv_norm_all + (uint64_t)t * kv_lora_rank;
+        float *krt = k_rot_all + (uint64_t)t * DS4_N_ROT;
+
+        t_attn_sub = glm_dsa_attn_profile_begin();
         rms_norm_weight(kv_norm, kv, tensor_data(model, layer->attn_kv_a_norm),
                         kv_lora_rank, DS4_RMS_EPS);
-        glm_matvec_q8_0_3d_heads_transposed_backend(knt, model,
-                                                    layer->glm_attn_k_b,
-                                                    kv_norm,
-                                                    backend);
-        glm_matvec_q8_0_3d_heads_backend(vt, model, layer->glm_attn_v_b,
-                                         kv_norm, backend);
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_KV_NORM, t_attn_sub);
+
         memcpy(krt, kv + kv_lora_rank, (size_t)DS4_N_ROT * sizeof(krt[0]));
         rope_tail_layer_inplace(krt, 1, DS4_N_ROT, DS4_N_ROT, t, il, false);
+    }
+
+    bool kv_3d_projected = false;
+    bool kv_cpu_readback_skipped = false;
+#ifndef DS4_NO_GPU
+    kv_3d_projected =
+        glm_prompt_kv_3d_batch_metal(k_nope_all,
+                                      v_all,
+                                      cache,
+                                      k_rot_all,
+                                      cap,
+                                      model,
+                                      layer,
+                                      kv_norm_all,
+                                      n_tok,
+                                      backend,
+                                      scratch,
+                                      &kv_cpu_readback_skipped);
+#endif
+    if (!kv_3d_projected) {
+        for (uint32_t t = 0; t < n_tok; t++) {
+            float *kv_norm = kv_norm_all + (uint64_t)t * kv_lora_rank;
+            float *knt = k_nope_all + (uint64_t)t * k_nope_all_dim;
+            float *vt = v_all + (uint64_t)t * v_dim;
+
+            t_attn_sub = glm_dsa_attn_profile_begin();
+            glm_matvec_q8_0_3d_heads_transposed_backend(knt, model,
+                                                        layer->glm_attn_k_b,
+                                                        kv_norm,
+                                                        backend,
+                                                        scratch);
+            glm_dsa_attn_profile_add(GLM_DSA_ATTN_K_3D, t_attn_sub);
+
+            t_attn_sub = glm_dsa_attn_profile_begin();
+            glm_matvec_q8_0_3d_heads_backend(vt, model, layer->glm_attn_v_b,
+                                             kv_norm, backend, scratch);
+            glm_dsa_attn_profile_add(GLM_DSA_ATTN_V_3D, t_attn_sub);
+        }
     }
 
     if (cache) {
         if (cache->len != 0) ds4_die("GLM-DSA prompt cache is not empty");
         if (n_tok > cap) ds4_die("GLM-DSA prompt cache capacity exceeded");
-        memcpy(cache->k_nope, k_nope_all,
-               (size_t)n_tok * k_nope_all_dim * sizeof(cache->k_nope[0]));
         memcpy(cache->k_rot, k_rot_all,
                (size_t)n_tok * DS4_N_ROT * sizeof(cache->k_rot[0]));
-        memcpy(cache->v, v_all,
-               (size_t)n_tok * v_dim * sizeof(cache->v[0]));
+        if (kv_cpu_readback_skipped) {
+#ifndef DS4_NO_GPU
+            cache->cpu_stale = true;
+#endif
+        } else {
+            memcpy(cache->k_nope, k_nope_all,
+                   (size_t)n_tok * k_nope_all_dim * sizeof(cache->k_nope[0]));
+            memcpy(cache->v, v_all,
+                   (size_t)n_tok * v_dim * sizeof(cache->v[0]));
+#ifndef DS4_NO_GPU
+            cache->cpu_stale = false;
+#endif
+        }
         cache->len = n_tok;
     }
 
-    for (uint32_t t = 0; t < n_tok; t++) {
-        memset(heads, 0, (size_t)v_dim * sizeof(heads[0]));
-        for (uint32_t h = 0; h < DS4_N_HEAD; h++) {
-            const float *qh = q_all + (uint64_t)t * q_dim +
-                              (uint64_t)h * DS4_N_HEAD_DIM;
-            float max_score = DS4_NEG_INF;
-            for (uint32_t j = 0; j <= t; j++) {
-                const float *kn = k_nope_all + (uint64_t)j * k_nope_all_dim +
-                                  (uint64_t)h * k_nope_dim;
-                const float *kr = k_rot_all + (uint64_t)j * DS4_N_ROT;
-                const float s =
-                    (dot_f32(qh, kn, k_nope_dim) +
-                     dot_f32(qh + k_nope_dim, kr, DS4_N_ROT)) * attn_scale;
-                scores[j] = s;
-                if (s > max_score) max_score = s;
-            }
+    bool prompt_attention_projected = false;
+#ifndef DS4_NO_GPU
+    if (q_tensor_projected) {
+        prompt_attention_projected =
+            glm_attention_prompt_batch_metal_out_tensor(out,
+                                                        model,
+                                                        layer,
+                                                        scratch->q_out,
+                                                        n_tok,
+                                                        cache,
+                                                        cap,
+                                                        backend,
+                                                        scratch);
+    } else {
+        prompt_attention_projected =
+            glm_attention_prompt_batch_metal_out(out,
+                                                 model,
+                                                 layer,
+                                                 q_all,
+                                                 n_tok,
+                                                 cache,
+                                                 cap,
+                                                 backend,
+                                                 scratch);
+    }
+#endif
 
-            float sum = 0.0f;
-            for (uint32_t j = 0; j <= t; j++) {
-                scores[j] = expf(scores[j] - max_score);
-                sum += scores[j];
+    if (!prompt_attention_projected) {
+#ifndef DS4_NO_GPU
+        if (kv_cpu_readback_skipped) {
+            if (!glm_prompt_kv_restore_cpu_from_gpu_cache(k_nope_all,
+                                                          v_all,
+                                                          cache,
+                                                          n_tok)) {
+                ds4_die("GLM-DSA Metal prompt GPU-only K/V fallback readback failed");
             }
-            if (sum < 1.0e-20f) sum = 1.0e-20f;
+            kv_cpu_readback_skipped = false;
+        }
+        if (q_tensor_projected && !q_all_valid) {
+            const uint64_t q_bytes = (uint64_t)n_tok * q_dim * sizeof(float);
+            if (ds4_gpu_tensor_read(scratch->q_out, 0, q_all, q_bytes) == 0) {
+                ds4_die("GLM-DSA Metal Q projection fallback readback failed");
+            }
+            q_all_valid = true;
+        }
+#endif
+        t_attn_sub = glm_dsa_attn_profile_begin();
+        for (uint32_t t = 0; t < n_tok; t++) {
+            float *heads = heads_all + (uint64_t)t * v_dim;
+            memset(heads, 0, (size_t)v_dim * sizeof(heads[0]));
+            for (uint32_t h = 0; h < DS4_N_HEAD; h++) {
+                const float *qh = q_all + (uint64_t)t * q_dim +
+                                  (uint64_t)h * DS4_N_HEAD_DIM;
+                float max_score = DS4_NEG_INF;
+                for (uint32_t j = 0; j <= t; j++) {
+                    const float *kn = k_nope_all + (uint64_t)j * k_nope_all_dim +
+                                      (uint64_t)h * k_nope_dim;
+                    const float *kr = k_rot_all + (uint64_t)j * DS4_N_ROT;
+                    const float s =
+                        (dot_f32(qh, kn, k_nope_dim) +
+                         dot_f32(qh + k_nope_dim, kr, DS4_N_ROT)) * attn_scale;
+                    scores[j] = s;
+                    if (s > max_score) max_score = s;
+                }
 
-            float *oh = heads + (uint64_t)h * DS4_N_VALUE_DIM;
-            for (uint32_t j = 0; j <= t; j++) {
-                const float w = scores[j] / sum;
-                const float *vh = v_all + (uint64_t)j * v_dim +
-                                  (uint64_t)h * DS4_N_VALUE_DIM;
-                axpy_f32(oh, vh, w, DS4_N_VALUE_DIM);
+                float sum = 0.0f;
+                for (uint32_t j = 0; j <= t; j++) {
+                    scores[j] = expf(scores[j] - max_score);
+                    sum += scores[j];
+                }
+                if (sum < 1.0e-20f) sum = 1.0e-20f;
+
+                float *oh = heads + (uint64_t)h * DS4_N_VALUE_DIM;
+                for (uint32_t j = 0; j <= t; j++) {
+                    const float w = scores[j] / sum;
+                    const float *vh = v_all + (uint64_t)j * v_dim +
+                                      (uint64_t)h * DS4_N_VALUE_DIM;
+                    axpy_f32(oh, vh, w, DS4_N_VALUE_DIM);
+                }
             }
         }
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_LOOP, t_attn_sub);
 
-        matvec_q8_0(out + (uint64_t)t * DS4_N_EMBD,
-                    model, layer->glm_attn_output, heads);
+        t_attn_sub = glm_dsa_attn_profile_begin();
+        glm_matvec_q8_0_batch_backend(out,
+                                      model,
+                                      layer->glm_attn_output,
+                                      heads_all,
+                                      n_tok,
+                                      backend,
+                                      "attn_output",
+                                      scratch);
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_OUT_PROJ, t_attn_sub);
     }
 
     free(scores);
-    free(heads);
-    free(kv_norm);
-    free(kv);
-    free(q_resid_norm);
-    free(q_resid);
-    free(norm);
+    free(heads_all);
+    free(kv_norm_all);
+    free(kv_all);
+    free(q_resid_norm_all);
+    free(q_resid_all);
+    free(norm_all);
     free(v_all);
     free(k_rot_all);
     free(k_nope_all);
     free(q_all);
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_ATTENTION, t_profile);
+}
+
+#ifndef DS4_NO_GPU
+static bool glm_attention_prompt_batch_resident_tensor_metal(
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const ds4_gpu_tensor    *x_tensor,
+        uint32_t                 n_tok,
+        uint32_t                 il,
+        glm_dsa_layer_cache     *cache,
+        uint32_t                 cap,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch,
+        bool                    *cache_mutated) {
+    if (cache_mutated) *cache_mutated = false;
+    if (!model || !layer || !x_tensor || !cache || !scratch ||
+        n_tok == 0 ||
+        n_tok > cap ||
+        !glm_dsa_metal_prompt_attention_tensor_enabled(backend) ||
+        !glm_dsa_metal_prompt_layer_resident_enabled(backend) ||
+        !glm_dsa_metal_q_path_enabled(backend) ||
+        !glm_dsa_metal_prompt_attention_enabled(backend, cap) ||
+        !glm_dsa_metal_prompt_kv_batch_enabled(backend) ||
+        !glm_dsa_metal_prompt_gpu_kv_only_enabled(backend, cap) ||
+        !layer->attn_norm ||
+        !layer->glm_attn_kv_a_mqa ||
+        !layer->attn_kv_a_norm ||
+        !layer->glm_attn_k_b ||
+        !layer->glm_attn_v_b ||
+        layer->glm_attn_kv_a_mqa->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_attn_k_b->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_attn_v_b->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_attn_kv_a_mqa->ndim != 2 ||
+        layer->glm_attn_k_b->ndim != 3 ||
+        layer->glm_attn_v_b->ndim != 3) {
+        return false;
+    }
+
+    const uint32_t k_nope_dim = DS4_N_HEAD_DIM - DS4_N_ROT;
+    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t k_nope_all_dim = (uint64_t)DS4_N_HEAD * k_nope_dim;
+    const uint64_t v_dim = (uint64_t)DS4_N_HEAD * DS4_N_VALUE_DIM;
+    const uint64_t kv_lora_rank = layer->attn_kv_a_norm->dim[0];
+    const uint64_t kv_dim = kv_lora_rank + DS4_N_ROT;
+    if (layer->attn_norm->dim[0] != DS4_N_EMBD ||
+        kv_lora_rank == 0 ||
+        kv_lora_rank > UINT32_MAX ||
+        layer->glm_attn_kv_a_mqa->dim[0] != DS4_N_EMBD ||
+        layer->glm_attn_kv_a_mqa->dim[1] != kv_dim ||
+        layer->glm_attn_k_b->dim[0] != k_nope_dim ||
+        layer->glm_attn_k_b->dim[1] != kv_lora_rank ||
+        layer->glm_attn_k_b->dim[2] != DS4_N_HEAD ||
+        layer->glm_attn_v_b->dim[0] != kv_lora_rank ||
+        layer->glm_attn_v_b->dim[1] != DS4_N_VALUE_DIM ||
+        layer->glm_attn_v_b->dim[2] != DS4_N_HEAD ||
+        (uint64_t)n_tok > UINT64_MAX / DS4_N_EMBD ||
+        (uint64_t)n_tok > UINT64_MAX / q_dim ||
+        (uint64_t)n_tok > UINT64_MAX / kv_dim ||
+        (uint64_t)n_tok > UINT64_MAX / kv_lora_rank ||
+        (uint64_t)n_tok > UINT64_MAX / k_nope_all_dim ||
+        (uint64_t)n_tok > UINT64_MAX / v_dim) {
+        return false;
+    }
+
+    const uint64_t embd_count = (uint64_t)n_tok * DS4_N_EMBD;
+    const uint64_t q_count = (uint64_t)n_tok * q_dim;
+    const uint64_t kv_count = (uint64_t)n_tok * kv_dim;
+    const uint64_t kv_norm_count = (uint64_t)n_tok * kv_lora_rank;
+    const uint64_t k_nope_count = (uint64_t)n_tok * k_nope_all_dim;
+    const uint64_t v_count = (uint64_t)n_tok * v_dim;
+    if (embd_count > UINT64_MAX / sizeof(float) ||
+        q_count > UINT64_MAX / sizeof(float) ||
+        kv_count > UINT64_MAX / sizeof(float) ||
+        kv_norm_count > UINT64_MAX / sizeof(float) ||
+        k_nope_count > UINT64_MAX / sizeof(float) ||
+        v_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+
+    const uint64_t embd_bytes = embd_count * sizeof(float);
+    const uint64_t q_bytes = q_count * sizeof(float);
+    const uint64_t kv_bytes = kv_count * sizeof(float);
+    const uint64_t kv_norm_bytes = kv_norm_count * sizeof(float);
+    const uint64_t k_nope_bytes = k_nope_count * sizeof(float);
+    const uint64_t v_bytes = v_count * sizeof(float);
+    if (ds4_gpu_tensor_bytes(x_tensor) < embd_bytes) return false;
+
+    bool ok =
+        glm_dsa_layer_cache_gpu_ensure(cache, cap) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->inp,
+                                   &scratch->inp_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->q_resid,
+                                   &scratch->q_resid_bytes,
+                                   (uint64_t)n_tok * DS4_N_LORA_Q * sizeof(float)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->q_norm,
+                                   &scratch->q_norm_bytes,
+                                   (uint64_t)n_tok * DS4_N_LORA_Q * sizeof(float)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->q_out,
+                                   &scratch->q_out_bytes,
+                                   q_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->kv,
+                                   &scratch->kv_bytes,
+                                   kv_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->kv_norm,
+                                   &scratch->kv_norm_bytes,
+                                   kv_norm_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->k_nope,
+                                   &scratch->k_nope_bytes,
+                                   k_nope_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->v_out,
+                                   &scratch->v_out_bytes,
+                                   v_bytes);
+    if (!ok) return false;
+
+    const bool compressed = ds4_layer_compress_ratio(il) != 0;
+    const float freq_base = layer_rope_freq_base(il);
+    const float freq_scale = layer_rope_freq_scale(il);
+    const float ext_factor =
+        compressed && DS4_ROPE_SCALE_FACTOR > 1.0f ? 1.0f : 0.0f;
+    float attn_factor = 1.0f;
+    if (ext_factor != 0.0f && freq_scale > 0.0f) {
+        attn_factor /= 1.0f + 0.1f * logf(1.0f / freq_scale);
+    }
+
+    const double t_profile = glm_dsa_stage_profile_begin();
+    const int owns_batch = ds4_gpu_commands_active() == 0;
+    bool opened_batch = false;
+    if (owns_batch) {
+        if (ds4_gpu_begin_commands() == 0) return false;
+        opened_batch = true;
+    }
+
+    double t_attn_sub = glm_dsa_attn_profile_begin();
+    ok = ds4_gpu_rms_norm_weight_rows_tensor(scratch->inp,
+                                             x_tensor,
+                                             model->map,
+                                             model->size,
+                                             layer->attn_norm->abs_offset,
+                                             DS4_N_EMBD,
+                                             n_tok,
+                                             DS4_RMS_EPS) != 0;
+    if (ok) glm_dsa_attn_profile_add(GLM_DSA_ATTN_NORM, t_attn_sub);
+
+    t_attn_sub = glm_dsa_attn_profile_begin();
+    if (ok) {
+        ok = glm_q_projection_rope_gpu_tensor(scratch->q_out,
+                                              scratch->q_resid,
+                                              scratch->q_norm,
+                                              model,
+                                              layer,
+                                              scratch->inp,
+                                              n_tok,
+                                              0,
+                                              il);
+    }
+    if (ok) glm_dsa_attn_profile_add(GLM_DSA_ATTN_Q, t_attn_sub);
+
+    t_attn_sub = glm_dsa_attn_profile_begin();
+    if (ok) {
+        ok = ds4_gpu_matmul_q8_0_tensor(scratch->kv,
+                                        model->map,
+                                        model->size,
+                                        layer->glm_attn_kv_a_mqa->abs_offset,
+                                        DS4_N_EMBD,
+                                        kv_dim,
+                                        scratch->inp,
+                                        n_tok) != 0;
+    }
+    if (ok) glm_dsa_attn_profile_add(GLM_DSA_ATTN_KV_A, t_attn_sub);
+
+    t_attn_sub = glm_dsa_attn_profile_begin();
+    if (ok) {
+        ok = ds4_gpu_glm_kv_norm_copy_tail_rows_tensor(
+                     scratch->kv_norm,
+                     cache->gpu_k_rot,
+                     scratch->kv,
+                     model->map,
+                     model->size,
+                     layer->attn_kv_a_norm->abs_offset,
+                     (uint32_t)kv_lora_rank,
+                     DS4_N_ROT,
+                     n_tok,
+                     DS4_RMS_EPS) != 0 &&
+             ds4_gpu_rope_tail_tensor(cache->gpu_k_rot,
+                                      n_tok,
+                                      1,
+                                      DS4_N_ROT,
+                                      DS4_N_ROT,
+                                      0,
+                                      compressed ? (uint32_t)DS4_ROPE_ORIG_CTX : 0,
+                                      false,
+                                      freq_base,
+                                      freq_scale,
+                                      ext_factor,
+                                      attn_factor,
+                                      DS4_ROPE_YARN_BETA_FAST,
+                                      DS4_ROPE_YARN_BETA_SLOW) != 0;
+    }
+    if (ok) glm_dsa_attn_profile_add(GLM_DSA_ATTN_KV_NORM, t_attn_sub);
+
+    if (ok) {
+        ok = ds4_gpu_glm_matmul_q8_0_3d_heads_batch_tensor(
+                     scratch->k_nope,
+                     model->map,
+                     model->size,
+                     layer->glm_attn_k_b->abs_offset,
+                     kv_lora_rank,
+                     k_nope_dim,
+                     DS4_N_HEAD,
+                     scratch->kv_norm,
+                     n_tok,
+                     true) != 0 &&
+             ds4_gpu_glm_matmul_q8_0_3d_heads_batch_tensor(
+                     scratch->v_out,
+                     model->map,
+                     model->size,
+                     layer->glm_attn_v_b->abs_offset,
+                     kv_lora_rank,
+                     DS4_N_VALUE_DIM,
+                     DS4_N_HEAD,
+                     scratch->kv_norm,
+                     n_tok,
+                     false) != 0;
+    }
+
+    if (ok) {
+        ok = ds4_gpu_tensor_copy(cache->gpu_k_nope,
+                                 0,
+                                 scratch->k_nope,
+                                 0,
+                                 k_nope_bytes) != 0 &&
+             ds4_gpu_tensor_copy(cache->gpu_v,
+                                 0,
+                                 scratch->v_out,
+                                 0,
+                                 v_bytes) != 0;
+    }
+    if (ok) {
+        cache->gpu_len = n_tok;
+        cache->len = n_tok;
+        cache->cpu_stale = true;
+        if (cache_mutated) *cache_mutated = true;
+        ok = glm_attention_prompt_batch_metal_out_tensor(NULL,
+                                                         model,
+                                                         layer,
+                                                         scratch->q_out,
+                                                         n_tok,
+                                                         cache,
+                                                         cap,
+                                                         backend,
+                                                         scratch);
+    }
+
+    if (opened_batch) {
+        const bool end_ok = ds4_gpu_end_commands() != 0;
+        ok = ok && end_ok;
+    }
+
+    if (ok) {
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_ATTENTION, t_profile);
+        static bool notice_printed = false;
+        if (!notice_printed) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA using Metal prompt attention tensor-resident "
+                    "(attn norm + Q/KV + KV cache on GPU; opt-in)\n");
+            notice_printed = true;
+        }
+    }
+    return ok;
+}
+
+static bool glm_attention_prompt_batch_resident_metal(
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const float             *x,
+        uint32_t                 n_tok,
+        uint32_t                 il,
+        glm_dsa_layer_cache     *cache,
+        uint32_t                 cap,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch,
+        bool                    *cache_mutated) {
+    if (cache_mutated) *cache_mutated = false;
+    if (!model || !layer || !x || !cache || !scratch ||
+        n_tok == 0 ||
+        n_tok > cap ||
+        !glm_dsa_metal_prompt_layer_resident_enabled(backend) ||
+        !glm_dsa_metal_q_path_enabled(backend) ||
+        !glm_dsa_metal_prompt_attention_enabled(backend, cap) ||
+        !glm_dsa_metal_prompt_kv_batch_enabled(backend) ||
+        !glm_dsa_metal_prompt_gpu_kv_only_enabled(backend, cap)) {
+        return false;
+    }
+
+    const uint32_t k_nope_dim = DS4_N_HEAD_DIM - DS4_N_ROT;
+    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t k_nope_all_dim = (uint64_t)DS4_N_HEAD * k_nope_dim;
+    const uint64_t v_dim = (uint64_t)DS4_N_HEAD * DS4_N_VALUE_DIM;
+    const uint64_t kv_lora_rank = layer->attn_kv_a_norm->dim[0];
+    const uint64_t kv_dim = kv_lora_rank + DS4_N_ROT;
+    if (kv_lora_rank == 0 ||
+        (uint64_t)n_tok > UINT64_MAX / DS4_N_EMBD ||
+        (uint64_t)n_tok > UINT64_MAX / kv_dim ||
+        (uint64_t)n_tok > UINT64_MAX / kv_lora_rank ||
+        (uint64_t)n_tok > UINT64_MAX / DS4_N_ROT ||
+        (uint64_t)n_tok > UINT64_MAX / k_nope_all_dim ||
+        (uint64_t)n_tok > UINT64_MAX / v_dim ||
+        (uint64_t)n_tok > UINT64_MAX / q_dim) {
+        return false;
+    }
+
+    const uint64_t norm_count = (uint64_t)n_tok * DS4_N_EMBD;
+    const uint64_t kv_count = (uint64_t)n_tok * kv_dim;
+    const uint64_t kv_norm_count = (uint64_t)n_tok * kv_lora_rank;
+    if (norm_count > UINT64_MAX / sizeof(float) ||
+        kv_count > UINT64_MAX / sizeof(float) ||
+        kv_norm_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+
+    float *norm_all = xmalloc((size_t)norm_count * sizeof(norm_all[0]));
+    float *kv_all = xmalloc((size_t)kv_count * sizeof(kv_all[0]));
+    float *kv_norm_all = xmalloc((size_t)kv_norm_count * sizeof(kv_norm_all[0]));
+    float *k_nope_dummy = xmalloc((size_t)n_tok * k_nope_all_dim * sizeof(k_nope_dummy[0]));
+    float *v_dummy = xmalloc((size_t)n_tok * v_dim * sizeof(v_dummy[0]));
+    float *k_rot_all = xmalloc((size_t)n_tok * DS4_N_ROT * sizeof(k_rot_all[0]));
+
+    const double t_profile = glm_dsa_stage_profile_begin();
+    double t_attn_sub = glm_dsa_attn_profile_begin();
+    for (uint32_t t = 0; t < n_tok; t++) {
+        rms_norm_weight(norm_all + (uint64_t)t * DS4_N_EMBD,
+                        x + (uint64_t)t * DS4_N_EMBD,
+                        tensor_data(model, layer->attn_norm),
+                        DS4_N_EMBD,
+                        DS4_RMS_EPS);
+    }
+    glm_dsa_attn_profile_add(GLM_DSA_ATTN_NORM, t_attn_sub);
+
+    t_attn_sub = glm_dsa_attn_profile_begin();
+    bool ok = glm_q_projection_rope_gpu_prepare_tensor(model,
+                                                       layer,
+                                                       norm_all,
+                                                       n_tok,
+                                                       0,
+                                                       il,
+                                                       scratch);
+    if (ok) glm_dsa_attn_profile_add(GLM_DSA_ATTN_Q, t_attn_sub);
+
+    t_attn_sub = glm_dsa_attn_profile_begin();
+    if (ok) {
+        glm_matvec_q8_0_batch_backend(kv_all,
+                                      model,
+                                      layer->glm_attn_kv_a_mqa,
+                                      norm_all,
+                                      n_tok,
+                                      backend,
+                                      "attn_kv_a_mqa",
+                                      scratch);
+    }
+    if (ok) glm_dsa_attn_profile_add(GLM_DSA_ATTN_KV_A, t_attn_sub);
+
+    if (ok) {
+        for (uint32_t t = 0; t < n_tok; t++) {
+            float *kv = kv_all + (uint64_t)t * kv_dim;
+            float *kv_norm = kv_norm_all + (uint64_t)t * kv_lora_rank;
+            float *krt = k_rot_all + (uint64_t)t * DS4_N_ROT;
+
+            t_attn_sub = glm_dsa_attn_profile_begin();
+            rms_norm_weight(kv_norm,
+                            kv,
+                            tensor_data(model, layer->attn_kv_a_norm),
+                            kv_lora_rank,
+                            DS4_RMS_EPS);
+            glm_dsa_attn_profile_add(GLM_DSA_ATTN_KV_NORM, t_attn_sub);
+
+            memcpy(krt, kv + kv_lora_rank, (size_t)DS4_N_ROT * sizeof(krt[0]));
+            rope_tail_layer_inplace(krt, 1, DS4_N_ROT, DS4_N_ROT, t, il, false);
+        }
+    }
+
+    bool kv_cpu_readback_skipped = false;
+    if (ok) {
+        ok = glm_prompt_kv_3d_batch_metal(k_nope_dummy,
+                                          v_dummy,
+                                          cache,
+                                          k_rot_all,
+                                          cap,
+                                          model,
+                                          layer,
+                                          kv_norm_all,
+                                          n_tok,
+                                          backend,
+                                          scratch,
+                                          &kv_cpu_readback_skipped);
+        if (ok && cache_mutated) *cache_mutated = true;
+    }
+    if (ok && !kv_cpu_readback_skipped) ok = false;
+    if (ok) {
+        cache->cpu_stale = true;
+        cache->len = n_tok;
+        ok = glm_attention_prompt_batch_metal_out_tensor(NULL,
+                                                         model,
+                                                         layer,
+                                                         scratch->q_out,
+                                                         n_tok,
+                                                         cache,
+                                                         cap,
+                                                         backend,
+                                                         scratch);
+    }
+
+    free(k_rot_all);
+    free(v_dummy);
+    free(k_nope_dummy);
+    free(kv_norm_all);
+    free(kv_all);
+    free(norm_all);
+    if (ok) {
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_ATTENTION, t_profile);
+        static bool notice_printed = false;
+        if (!notice_printed) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA using Metal prompt attention resident "
+                    "(no attention readback; opt-in)\n");
+            notice_printed = true;
+        }
+    }
+    return ok;
+}
+#endif
+
+static bool glm_attention_cached_one_metal_heads_tensor(
+        float                    *heads,
+        glm_dsa_layer_cache      *cache,
+        const ds4_gpu_tensor     *q_tensor,
+        uint32_t                  cap,
+        ds4_backend               backend,
+        glm_dsa_gpu_scratch      *scratch) {
+#ifndef DS4_NO_GPU
+    if (!heads || !cache || !q_tensor || !scratch ||
+        !glm_dsa_metal_attention_enabled(backend, cap)) {
+        return false;
+    }
+
+    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t v_dim = (uint64_t)DS4_N_HEAD * DS4_N_VALUE_DIM;
+    const uint64_t q_bytes = q_dim * sizeof(float);
+    const uint64_t heads_bytes = v_dim * sizeof(float);
+    if (ds4_gpu_tensor_bytes(q_tensor) < q_bytes) return false;
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->attn_heads,
+                                   &scratch->attn_heads_bytes,
+                                   heads_bytes) &&
+        glm_dsa_layer_cache_gpu_sync(cache, cap) &&
+        ds4_gpu_glm_attention_decode_heads_tensor(scratch->attn_heads,
+                                                  q_tensor,
+                                                  cache->gpu_k_nope,
+                                                  cache->gpu_k_rot,
+                                                  cache->gpu_v,
+                                                  cache->len,
+                                                  cap,
+                                                  DS4_N_HEAD,
+                                                  DS4_N_HEAD_DIM,
+                                                  DS4_N_ROT,
+                                                  DS4_N_VALUE_DIM) != 0 &&
+        ds4_gpu_tensor_read(scratch->attn_heads, 0, heads, heads_bytes) != 0;
+
+    static bool notice_printed = false;
+    static bool failure_printed = false;
+    if (ok && !notice_printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA using Metal decode attention heads "
+                "(KV mirror in unified memory)\n");
+        notice_printed = true;
+    } else if (!ok && !failure_printed) {
+        fprintf(stderr,
+                "ds4: warning: GLM-DSA Metal decode attention failed; "
+                "falling back to CPU attention loop\n");
+        failure_printed = true;
+    }
+    return ok;
+#else
+    (void)heads;
+    (void)cache;
+    (void)q_tensor;
+    (void)cap;
+    (void)backend;
+    (void)scratch;
+    return false;
+#endif
+}
+
+static bool glm_attention_cached_one_metal_heads(
+        float               *heads,
+        glm_dsa_layer_cache *cache,
+        const float         *q,
+        uint32_t             cap,
+        ds4_backend          backend,
+        glm_dsa_gpu_scratch *scratch) {
+#ifndef DS4_NO_GPU
+    if (!heads || !cache || !q || !scratch ||
+        !glm_dsa_metal_attention_enabled(backend, cap)) {
+        return false;
+    }
+
+    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t q_bytes = q_dim * sizeof(float);
+    return glm_dsa_gpu_scratch_ensure(&scratch->attn_q,
+                                      &scratch->attn_q_bytes,
+                                      q_bytes) &&
+           ds4_gpu_tensor_write(scratch->attn_q, 0, q, q_bytes) != 0 &&
+           glm_attention_cached_one_metal_heads_tensor(heads,
+                                                       cache,
+                                                       scratch->attn_q,
+                                                       cap,
+                                                       backend,
+                                                       scratch);
+#else
+    (void)heads;
+    (void)cache;
+    (void)q;
+    (void)cap;
+    (void)backend;
+    (void)scratch;
+    return false;
+#endif
+}
+
+static bool glm_attention_cached_one_metal_out_tensor(
+        float                   *out,
+        glm_dsa_layer_cache     *cache,
+        const ds4_gpu_tensor    *q_tensor,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        uint32_t                 cap,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+#ifndef DS4_NO_GPU
+    if (!cache || !q_tensor || !model || !layer || !scratch ||
+        !glm_dsa_metal_attention_enabled(backend, cap) ||
+        !layer->glm_attn_output ||
+        layer->glm_attn_output->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_attn_output->ndim != 2) {
+        return false;
+    }
+
+    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t v_dim = (uint64_t)DS4_N_HEAD * DS4_N_VALUE_DIM;
+    const uint64_t q_bytes = q_dim * sizeof(float);
+    const uint64_t heads_bytes = v_dim * sizeof(float);
+    const uint64_t out_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+    if (layer->glm_attn_output->dim[0] != v_dim ||
+        layer->glm_attn_output->dim[1] != DS4_N_EMBD ||
+        ds4_gpu_tensor_bytes(q_tensor) < q_bytes) {
+        return false;
+    }
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->attn_heads,
+                                   &scratch->attn_heads_bytes,
+                                   heads_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->attn_out,
+                                   &scratch->attn_out_bytes,
+                                   out_bytes) &&
+        glm_dsa_layer_cache_gpu_sync(cache, cap) &&
+        ds4_gpu_glm_attention_decode_heads_tensor(scratch->attn_heads,
+                                                  q_tensor,
+                                                  cache->gpu_k_nope,
+                                                  cache->gpu_k_rot,
+                                                  cache->gpu_v,
+                                                  cache->len,
+                                                  cap,
+                                                  DS4_N_HEAD,
+                                                  DS4_N_HEAD_DIM,
+                                                  DS4_N_ROT,
+                                                  DS4_N_VALUE_DIM) != 0 &&
+        ds4_gpu_matmul_q8_0_tensor(scratch->attn_out,
+                                   model->map,
+                                   model->size,
+                                   layer->glm_attn_output->abs_offset,
+                                   v_dim,
+                                   DS4_N_EMBD,
+                                   scratch->attn_heads,
+                                   1) != 0;
+    if (ok && out) {
+        ok = ds4_gpu_tensor_read(scratch->attn_out, 0, out, out_bytes) != 0;
+    }
+
+    static bool notice_printed = false;
+    static bool failure_printed = false;
+    if (ok && !notice_printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA using Metal decode attention output "
+                "(Q/K/V/heads/o_proj resident)\n");
+        notice_printed = true;
+    } else if (!ok && !failure_printed) {
+        fprintf(stderr,
+                "ds4: warning: GLM-DSA Metal decode attention output failed; "
+                "falling back to CPU attention output path\n");
+        failure_printed = true;
+    }
+    return ok;
+#else
+    (void)out;
+    (void)cache;
+    (void)q_tensor;
+    (void)model;
+    (void)layer;
+    (void)cap;
+    (void)backend;
+    (void)scratch;
+    return false;
+#endif
 }
 
 static void glm_attention_cached_one(
@@ -12758,7 +16692,9 @@ static void glm_attention_cached_one(
         uint32_t                 pos,
         uint32_t                 il,
         uint32_t                 cap,
-        ds4_backend              backend) {
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    const double t_profile = glm_dsa_stage_profile_begin();
     if (pos != cache->len) ds4_die("GLM-DSA decode cache position mismatch");
     if (cache->len >= cap) ds4_die("GLM-DSA decode cache capacity exceeded");
 
@@ -12778,65 +16714,234 @@ static void glm_attention_cached_one(
     float *heads = xmalloc((size_t)v_dim * sizeof(heads[0]));
     float *scores = xmalloc((size_t)cap * sizeof(scores[0]));
 
+    double t_attn_sub = glm_dsa_attn_profile_begin();
     rms_norm_weight(norm, x, tensor_data(model, layer->attn_norm),
                     DS4_N_EMBD, DS4_RMS_EPS);
-    matvec_q8_0(q_resid, model, layer->attn_q_a, norm);
-    rms_norm_weight(q_resid_norm, q_resid,
-                    tensor_data(model, layer->attn_q_a_norm),
-                    DS4_N_LORA_Q, DS4_RMS_EPS);
-    matvec_q8_0(q, model, layer->attn_q_b, q_resid_norm);
-    rope_tail_layer_inplace(q, DS4_N_HEAD, DS4_N_HEAD_DIM,
-                            DS4_N_ROT, pos, il, false);
+    glm_dsa_attn_profile_add(GLM_DSA_ATTN_NORM, t_attn_sub);
 
-    matvec_q8_0(kv, model, layer->glm_attn_kv_a_mqa, norm);
-    rms_norm_weight(kv_norm, kv, tensor_data(model, layer->attn_kv_a_norm),
-                    kv_lora_rank, DS4_RMS_EPS);
+    t_attn_sub = glm_dsa_attn_profile_begin();
+    bool q_projected = false;
+    bool q_tensor_projected = false;
+#ifndef DS4_NO_GPU
+    if (glm_dsa_metal_q_path_enabled(backend)) {
+        static bool notice_printed = false;
+        if (!notice_printed) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA diagnostic using Metal fused Q projection path\n");
+            notice_printed = true;
+        }
+        const uint64_t norm_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+        const uint64_t q_resid_bytes = (uint64_t)DS4_N_LORA_Q * sizeof(float);
+        const uint64_t q_bytes = q_dim * sizeof(float);
+        bool ok =
+            glm_dsa_gpu_scratch_ensure(&scratch->inp, &scratch->inp_bytes,
+                                       norm_bytes) &&
+            glm_dsa_gpu_scratch_ensure(&scratch->q_resid,
+                                       &scratch->q_resid_bytes,
+                                       q_resid_bytes) &&
+            glm_dsa_gpu_scratch_ensure(&scratch->q_norm,
+                                       &scratch->q_norm_bytes,
+                                       q_resid_bytes) &&
+            glm_dsa_gpu_scratch_ensure(&scratch->q_out,
+                                       &scratch->q_out_bytes,
+                                       q_bytes) &&
+            ds4_gpu_tensor_write(scratch->inp, 0, norm, norm_bytes) != 0 &&
+            glm_q_projection_rope_gpu_tensor(scratch->q_out,
+                                             scratch->q_resid,
+                                             scratch->q_norm,
+                                             model,
+                                             layer,
+                                             scratch->inp,
+                                             1,
+                                             pos,
+                                             il);
+        if (!ok) {
+            ds4_die("GLM-DSA Metal Q projection path failed");
+        }
+        q_projected = true;
+        q_tensor_projected = true;
+    }
+#endif
+    if (!q_projected) {
+        double tq_detail = glm_dsa_attn_profile_begin();
+        glm_matvec_q8_0_backend(q_resid, model, layer->attn_q_a, norm,
+                                backend, "attn_q_a", scratch);
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_Q_A, tq_detail);
+        tq_detail = glm_dsa_attn_profile_begin();
+        rms_norm_weight(q_resid_norm, q_resid,
+                        tensor_data(model, layer->attn_q_a_norm),
+                        DS4_N_LORA_Q, DS4_RMS_EPS);
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_Q_NORM, tq_detail);
+        tq_detail = glm_dsa_attn_profile_begin();
+        glm_matvec_q8_0_backend(q, model, layer->attn_q_b, q_resid_norm,
+                                backend, "attn_q_b", scratch);
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_Q_B, tq_detail);
+        tq_detail = glm_dsa_attn_profile_begin();
+        rope_tail_layer_inplace(q, DS4_N_HEAD, DS4_N_HEAD_DIM,
+                                DS4_N_ROT, pos, il, false);
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_Q_ROPE, tq_detail);
+    }
+    glm_dsa_attn_profile_add(GLM_DSA_ATTN_Q, t_attn_sub);
 
     float *k_nope = cache->k_nope + (uint64_t)pos * k_nope_all_dim;
     float *k_rot = cache->k_rot + (uint64_t)pos * DS4_N_ROT;
     float *v = cache->v + (uint64_t)pos * v_dim;
-    glm_matvec_q8_0_3d_heads_transposed_backend(k_nope, model,
-                                                layer->glm_attn_k_b,
-                                                kv_norm,
-                                                backend);
-    glm_matvec_q8_0_3d_heads_backend(v, model, layer->glm_attn_v_b,
-                                     kv_norm, backend);
-    memcpy(k_rot, kv + kv_lora_rank, (size_t)DS4_N_ROT * sizeof(k_rot[0]));
-    rope_tail_layer_inplace(k_rot, 1, DS4_N_ROT, DS4_N_ROT, pos, il, false);
+
+    bool kv_tensor_projected = false;
+#ifndef DS4_NO_GPU
+    if (q_tensor_projected && glm_dsa_metal_attention_enabled(backend, cap)) {
+        t_attn_sub = glm_dsa_attn_profile_begin();
+        kv_tensor_projected =
+            glm_kv_projection_cache_gpu_tensor(cache,
+                                               model,
+                                               layer,
+                                               scratch->inp,
+                                               pos,
+                                               il,
+                                               cap,
+                                               scratch);
+        if (kv_tensor_projected) {
+            const uint64_t k_nope_bytes = k_nope_all_dim * sizeof(float);
+            const uint64_t k_rot_bytes = (uint64_t)DS4_N_ROT * sizeof(float);
+            const uint64_t v_bytes = v_dim * sizeof(float);
+            if (ds4_gpu_tensor_read(cache->gpu_k_nope,
+                                    (uint64_t)pos * k_nope_bytes,
+                                    k_nope,
+                                    k_nope_bytes) == 0 ||
+                ds4_gpu_tensor_read(cache->gpu_k_rot,
+                                    (uint64_t)pos * k_rot_bytes,
+                                    k_rot,
+                                    k_rot_bytes) == 0 ||
+                ds4_gpu_tensor_read(cache->gpu_v,
+                                    (uint64_t)pos * v_bytes,
+                                    v,
+                                    v_bytes) == 0) {
+                ds4_die("GLM-DSA Metal KV cache readback failed");
+            }
+        } else {
+            static bool kv_warned = false;
+            if (!kv_warned) {
+                fprintf(stderr,
+                        "ds4: warning: GLM-DSA Metal resident KV projection failed; "
+                        "falling back to CPU KV path\n");
+                kv_warned = true;
+            }
+        }
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_KV_A, t_attn_sub);
+    }
+#endif
+    if (!kv_tensor_projected) {
+        t_attn_sub = glm_dsa_attn_profile_begin();
+        glm_matvec_q8_0_backend(kv, model, layer->glm_attn_kv_a_mqa, norm,
+                                backend, "attn_kv_a_mqa", scratch);
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_KV_A, t_attn_sub);
+
+        t_attn_sub = glm_dsa_attn_profile_begin();
+        rms_norm_weight(kv_norm, kv, tensor_data(model, layer->attn_kv_a_norm),
+                        kv_lora_rank, DS4_RMS_EPS);
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_KV_NORM, t_attn_sub);
+
+        t_attn_sub = glm_dsa_attn_profile_begin();
+        glm_matvec_q8_0_3d_heads_transposed_backend(k_nope, model,
+                                                    layer->glm_attn_k_b,
+                                                    kv_norm,
+                                                    backend,
+                                                    scratch);
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_K_3D, t_attn_sub);
+
+        t_attn_sub = glm_dsa_attn_profile_begin();
+        glm_matvec_q8_0_3d_heads_backend(v, model, layer->glm_attn_v_b,
+                                         kv_norm, backend, scratch);
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_V_3D, t_attn_sub);
+        memcpy(k_rot, kv + kv_lora_rank, (size_t)DS4_N_ROT * sizeof(k_rot[0]));
+        rope_tail_layer_inplace(k_rot, 1, DS4_N_ROT, DS4_N_ROT, pos, il, false);
+    }
     cache->len++;
 
-    memset(heads, 0, (size_t)v_dim * sizeof(heads[0]));
-    for (uint32_t h = 0; h < DS4_N_HEAD; h++) {
-        const float *qh = q + (uint64_t)h * DS4_N_HEAD_DIM;
-        float max_score = DS4_NEG_INF;
-        for (uint32_t j = 0; j < cache->len; j++) {
-            const float *kn = cache->k_nope + (uint64_t)j * k_nope_all_dim +
-                              (uint64_t)h * k_nope_dim;
-            const float *kr = cache->k_rot + (uint64_t)j * DS4_N_ROT;
-            const float s =
-                (dot_f32(qh, kn, k_nope_dim) +
-                 dot_f32(qh + k_nope_dim, kr, DS4_N_ROT)) * attn_scale;
-            scores[j] = s;
-            if (s > max_score) max_score = s;
-        }
-
-        float sum = 0.0f;
-        for (uint32_t j = 0; j < cache->len; j++) {
-            scores[j] = expf(scores[j] - max_score);
-            sum += scores[j];
-        }
-        if (sum < 1.0e-20f) sum = 1.0e-20f;
-
-        float *oh = heads + (uint64_t)h * DS4_N_VALUE_DIM;
-        for (uint32_t j = 0; j < cache->len; j++) {
-            const float w = scores[j] / sum;
-            const float *vh = cache->v + (uint64_t)j * v_dim +
-                              (uint64_t)h * DS4_N_VALUE_DIM;
-            axpy_f32(oh, vh, w, DS4_N_VALUE_DIM);
-        }
+    bool attn_out_projected = false;
+#ifndef DS4_NO_GPU
+    if (q_tensor_projected && kv_tensor_projected) {
+        t_attn_sub = glm_dsa_attn_profile_begin();
+        attn_out_projected =
+            glm_attention_cached_one_metal_out_tensor(out,
+                                                      cache,
+                                                      scratch->q_out,
+                                                      model,
+                                                      layer,
+                                                      cap,
+                                                      backend,
+                                                      scratch);
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_LOOP, t_attn_sub);
     }
+#endif
+    if (!attn_out_projected) {
+        t_attn_sub = glm_dsa_attn_profile_begin();
+        bool heads_projected = false;
+#ifndef DS4_NO_GPU
+        if (q_tensor_projected) {
+            heads_projected =
+                glm_attention_cached_one_metal_heads_tensor(heads,
+                                                            cache,
+                                                            scratch->q_out,
+                                                            cap,
+                                                            backend,
+                                                            scratch);
+        } else {
+            heads_projected =
+                glm_attention_cached_one_metal_heads(heads,
+                                                    cache,
+                                                    q,
+                                                    cap,
+                                                    backend,
+                                                    scratch);
+        }
+#endif
+        if (!heads_projected) {
+            if (q_tensor_projected &&
+                ds4_gpu_tensor_read(scratch->q_out, 0,
+                                    q, q_dim * sizeof(float)) == 0) {
+                ds4_die("GLM-DSA Metal Q tensor readback failed");
+            }
+            memset(heads, 0, (size_t)v_dim * sizeof(heads[0]));
+            for (uint32_t h = 0; h < DS4_N_HEAD; h++) {
+                const float *qh = q + (uint64_t)h * DS4_N_HEAD_DIM;
+                float max_score = DS4_NEG_INF;
+                for (uint32_t j = 0; j < cache->len; j++) {
+                    const float *kn =
+                        cache->k_nope + (uint64_t)j * k_nope_all_dim +
+                        (uint64_t)h * k_nope_dim;
+                    const float *kr =
+                        cache->k_rot + (uint64_t)j * DS4_N_ROT;
+                    const float s =
+                        (dot_f32(qh, kn, k_nope_dim) +
+                         dot_f32(qh + k_nope_dim, kr, DS4_N_ROT)) * attn_scale;
+                    scores[j] = s;
+                    if (s > max_score) max_score = s;
+                }
 
-    matvec_q8_0(out, model, layer->glm_attn_output, heads);
+                float sum = 0.0f;
+                for (uint32_t j = 0; j < cache->len; j++) {
+                    scores[j] = expf(scores[j] - max_score);
+                    sum += scores[j];
+                }
+                if (sum < 1.0e-20f) sum = 1.0e-20f;
+
+                float *oh = heads + (uint64_t)h * DS4_N_VALUE_DIM;
+                for (uint32_t j = 0; j < cache->len; j++) {
+                    const float w = scores[j] / sum;
+                    const float *vh = cache->v + (uint64_t)j * v_dim +
+                                      (uint64_t)h * DS4_N_VALUE_DIM;
+                    axpy_f32(oh, vh, w, DS4_N_VALUE_DIM);
+                }
+            }
+        }
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_LOOP, t_attn_sub);
+
+        t_attn_sub = glm_dsa_attn_profile_begin();
+        glm_matvec_q8_0_backend(out, model, layer->glm_attn_output, heads,
+                                backend, "attn_output", scratch);
+        glm_dsa_attn_profile_add(GLM_DSA_ATTN_OUT_PROJ, t_attn_sub);
+    }
 
     free(scores);
     free(heads);
@@ -12846,6 +16951,946 @@ static void glm_attention_cached_one(
     free(q_resid_norm);
     free(q_resid);
     free(norm);
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_ATTENTION, t_profile);
+}
+
+static bool glm_layer_forward_cached_dense_tensor_impl(
+        float                   *out,
+        ds4_gpu_tensor          *out_tensor,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        glm_dsa_layer_cache     *cache,
+        const ds4_gpu_tensor    *x_tensor,
+        const float             *x_cpu,
+        uint32_t                 pos,
+        uint32_t                 il,
+        uint32_t                 cap,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+#ifndef DS4_NO_GPU
+    if ((!out && !out_tensor) || !model || !layer || !cache ||
+        (!x_tensor && !x_cpu) || !scratch ||
+        !glm_dsa_layer_is_dense_ffn(il) ||
+        !glm_dsa_metal_attention_enabled(backend, cap) ||
+        !glm_dsa_metal_q_path_enabled(backend) ||
+        !layer->attn_norm ||
+        !layer->ffn_norm ||
+        !layer->glm_ffn_gate ||
+        !layer->glm_ffn_up ||
+        !layer->glm_ffn_down ||
+        layer->glm_ffn_gate->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_ffn_up->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_ffn_down->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_ffn_gate->ndim != 2 ||
+        layer->glm_ffn_up->ndim != 2 ||
+        layer->glm_ffn_down->ndim != 2) {
+        return false;
+    }
+
+    const double t_attention = glm_dsa_stage_profile_begin();
+    const uint64_t embd_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+    const uint32_t k_nope_dim = DS4_N_HEAD_DIM - DS4_N_ROT;
+    const uint64_t k_nope_all_dim = (uint64_t)DS4_N_HEAD * k_nope_dim;
+    const uint64_t v_dim = (uint64_t)DS4_N_HEAD * DS4_N_VALUE_DIM;
+    const uint64_t hidden = layer->glm_ffn_gate->dim[1];
+    const uint64_t in_dim = layer->glm_ffn_gate->dim[0];
+    if (in_dim != DS4_N_EMBD ||
+        layer->glm_ffn_up->dim[0] != in_dim ||
+        layer->glm_ffn_up->dim[1] != hidden ||
+        layer->glm_ffn_down->dim[0] != hidden ||
+        layer->glm_ffn_down->dim[1] != DS4_N_EMBD ||
+        hidden > UINT32_MAX ||
+        hidden > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+
+    const ds4_gpu_tensor *input_tensor = x_tensor;
+    if (x_cpu) {
+        if (!glm_dsa_gpu_scratch_ensure(&scratch->inp,
+                                        &scratch->inp_bytes,
+                                        embd_bytes)) {
+            return false;
+        }
+        input_tensor = scratch->inp;
+    }
+    if (!input_tensor ||
+        ds4_gpu_tensor_bytes(input_tensor) < embd_bytes ||
+        (out_tensor && ds4_gpu_tensor_bytes(out_tensor) < embd_bytes)) {
+        return false;
+    }
+    ds4_gpu_tensor *final_tensor = out_tensor ? out_tensor : scratch->layer_out;
+
+    const uint64_t hidden_bytes = hidden * sizeof(float);
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->attn_out,
+                                   &scratch->attn_out_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->after_attn,
+                                   &scratch->after_attn_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_norm,
+                                   &scratch->ffn_norm_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_gate,
+                                   &scratch->ffn_gate_bytes,
+                                   hidden_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_up,
+                                   &scratch->ffn_up_bytes,
+                                   hidden_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_mid,
+                                   &scratch->ffn_mid_bytes,
+                                   hidden_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_out,
+                                   &scratch->ffn_out_bytes,
+                                   embd_bytes) &&
+        (out_tensor ||
+         glm_dsa_gpu_scratch_ensure(&scratch->layer_out,
+                                    &scratch->layer_out_bytes,
+                                    embd_bytes)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->q_resid,
+                                   &scratch->q_resid_bytes,
+                                   (uint64_t)DS4_N_LORA_Q * sizeof(float)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->q_norm,
+                                   &scratch->q_norm_bytes,
+                                   (uint64_t)DS4_N_LORA_Q * sizeof(float)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->q_out,
+                                   &scratch->q_out_bytes,
+                                   (uint64_t)DS4_N_HEAD *
+                                   DS4_N_HEAD_DIM * sizeof(float));
+    if (!ok) return false;
+    final_tensor = out_tensor ? out_tensor : scratch->layer_out;
+
+    ok = (!x_cpu ||
+          ds4_gpu_tensor_write(scratch->inp, 0, x_cpu, embd_bytes) != 0) &&
+         ds4_gpu_rms_norm_weight_tensor(scratch->ffn_norm,
+                                        input_tensor,
+                                        model->map,
+                                        model->size,
+                                        layer->attn_norm->abs_offset,
+                                        DS4_N_EMBD,
+                                        DS4_RMS_EPS) != 0 &&
+         glm_q_projection_rope_gpu_tensor(scratch->q_out,
+                                          scratch->q_resid,
+                                          scratch->q_norm,
+                                          model,
+                                          layer,
+                                          scratch->ffn_norm,
+                                          1,
+                                          pos,
+                                          il) &&
+         glm_kv_projection_cache_gpu_tensor(cache,
+                                            model,
+                                            layer,
+                                            scratch->ffn_norm,
+                                            pos,
+                                            il,
+                                            cap,
+                                            scratch);
+    if (!ok) return false;
+
+    const bool keep_cpu_kv_sync =
+        out != NULL || getenv("DS4_GLM_DSA_KEEP_CPU_KV_SYNC") != NULL;
+    bool skipped_cpu_kv_sync = false;
+    if (keep_cpu_kv_sync) {
+        const uint64_t k_nope_bytes = k_nope_all_dim * sizeof(float);
+        const uint64_t k_rot_bytes = (uint64_t)DS4_N_ROT * sizeof(float);
+        const uint64_t v_bytes = v_dim * sizeof(float);
+        if (ds4_gpu_tensor_read(cache->gpu_k_nope,
+                                (uint64_t)pos * k_nope_bytes,
+                                cache->k_nope + (uint64_t)pos * k_nope_all_dim,
+                                k_nope_bytes) == 0 ||
+            ds4_gpu_tensor_read(cache->gpu_k_rot,
+                                (uint64_t)pos * k_rot_bytes,
+                                cache->k_rot + (uint64_t)pos * DS4_N_ROT,
+                                k_rot_bytes) == 0 ||
+            ds4_gpu_tensor_read(cache->gpu_v,
+                                (uint64_t)pos * v_bytes,
+                                cache->v + (uint64_t)pos * v_dim,
+                                v_bytes) == 0) {
+            return false;
+        }
+    } else {
+        skipped_cpu_kv_sync = true;
+    }
+
+    cache->len++;
+    ok = glm_attention_cached_one_metal_out_tensor(out,
+                                                   cache,
+                                                   scratch->q_out,
+                                                   model,
+                                                   layer,
+                                                   cap,
+                                                   backend,
+                                                   scratch);
+    if (!ok) {
+        cache->len--;
+        return false;
+    }
+    if (skipped_cpu_kv_sync) cache->cpu_stale = true;
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_ATTENTION, t_attention);
+
+    const double t_ffn = glm_dsa_stage_profile_begin();
+    const double t_dense = glm_dsa_stage_profile_begin();
+    ok = ds4_gpu_add_tensor(scratch->after_attn,
+                            input_tensor,
+                            scratch->attn_out,
+                            DS4_N_EMBD) != 0 &&
+         ds4_gpu_rms_norm_weight_tensor(scratch->ffn_norm,
+                                        scratch->after_attn,
+                                        model->map,
+                                        model->size,
+                                        layer->ffn_norm->abs_offset,
+                                        DS4_N_EMBD,
+                                        DS4_RMS_EPS) != 0 &&
+         ds4_gpu_shared_gate_up_swiglu_q8_0_tensor(
+                 scratch->ffn_gate,
+                 scratch->ffn_up,
+                 scratch->ffn_mid,
+                 model->map,
+                 model->size,
+                 layer->glm_ffn_gate->abs_offset,
+                 layer->glm_ffn_up->abs_offset,
+                 DS4_N_EMBD,
+                 hidden,
+                 scratch->ffn_norm,
+                 0.0f) != 0 &&
+         ds4_gpu_matmul_q8_0_tensor(scratch->ffn_out,
+                                    model->map,
+                                    model->size,
+                                    layer->glm_ffn_down->abs_offset,
+                                    hidden,
+                                    DS4_N_EMBD,
+	                                    scratch->ffn_mid,
+	                                    1) != 0 &&
+	         ds4_gpu_add_tensor(final_tensor,
+	                            scratch->after_attn,
+	                            scratch->ffn_out,
+	                            DS4_N_EMBD) != 0 &&
+	         (!out ||
+	          ds4_gpu_tensor_read(final_tensor, 0, out, embd_bytes) != 0);
+    if (!ok) {
+        cache->len--;
+        return false;
+    }
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_DENSE_FFN, t_dense);
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_FFN, t_ffn);
+
+    static bool notice_printed = false;
+    if (!notice_printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA using Metal cached dense layer "
+                "(attention/residual/ffn_norm/dense_ffn resident)\n");
+        notice_printed = true;
+    }
+    return true;
+#else
+    (void)out;
+    (void)out_tensor;
+    (void)model;
+    (void)layer;
+    (void)cache;
+    (void)x_tensor;
+    (void)x_cpu;
+    (void)pos;
+    (void)il;
+    (void)cap;
+    (void)backend;
+    (void)scratch;
+    return false;
+#endif
+}
+
+static bool glm_layer_forward_cached_dense_tensor(
+        float                   *out,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        glm_dsa_layer_cache     *cache,
+        const ds4_gpu_tensor    *x_tensor,
+        const float             *x_cpu,
+        uint32_t                 pos,
+        uint32_t                 il,
+        uint32_t                 cap,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+#ifndef DS4_NO_GPU
+    return glm_layer_forward_cached_dense_tensor_impl(out,
+                                                      NULL,
+                                                      model,
+                                                      layer,
+                                                      cache,
+                                                      x_tensor,
+                                                      x_cpu,
+                                                      pos,
+                                                      il,
+                                                      cap,
+                                                      backend,
+                                                      scratch);
+#else
+    (void)out;
+    (void)model;
+    (void)layer;
+    (void)cache;
+    (void)x_tensor;
+    (void)x_cpu;
+    (void)pos;
+    (void)il;
+    (void)cap;
+    (void)backend;
+    (void)scratch;
+    return false;
+#endif
+}
+
+static bool glm_layer_forward_cached_sparse_tensor_impl(
+        float                   *out,
+        ds4_gpu_tensor          *out_tensor,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        glm_dsa_layer_cache     *cache,
+        const ds4_gpu_tensor    *x_tensor,
+        const float             *x_cpu,
+        uint32_t                 pos,
+        uint32_t                 il,
+        uint32_t                 cap,
+        bool                     profile_router,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+#ifndef DS4_NO_GPU
+    if ((!out && !out_tensor) || !model || !layer || !cache ||
+        (!x_tensor && !x_cpu) || !scratch ||
+        glm_dsa_layer_is_dense_ffn(il) ||
+        !glm_dsa_metal_sparse_layer_enabled(backend) ||
+        !glm_dsa_metal_attention_enabled(backend, cap) ||
+        !glm_dsa_metal_q_path_enabled(backend) ||
+        !glm_dsa_backend_moe_enabled(backend) ||
+        !layer->attn_norm ||
+        !layer->ffn_norm ||
+        !layer->ffn_gate_shexp ||
+        !layer->ffn_up_shexp ||
+        !layer->ffn_down_shexp ||
+        !layer->ffn_gate_exps ||
+        !layer->ffn_up_exps ||
+        !layer->ffn_down_exps ||
+        layer->ffn_gate_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_up_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_down_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_gate_shexp->ndim != 2 ||
+        layer->ffn_up_shexp->ndim != 2 ||
+        layer->ffn_down_shexp->ndim != 2) {
+        return false;
+    }
+
+    const double t_attention = glm_dsa_stage_profile_begin();
+    const uint64_t embd_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+    const uint32_t k_nope_dim = DS4_N_HEAD_DIM - DS4_N_ROT;
+    const uint64_t k_nope_all_dim = (uint64_t)DS4_N_HEAD * k_nope_dim;
+    const uint64_t v_dim = (uint64_t)DS4_N_HEAD * DS4_N_VALUE_DIM;
+    const uint64_t hidden = layer->ffn_gate_shexp->dim[1];
+    const uint64_t in_dim = layer->ffn_gate_shexp->dim[0];
+    if (in_dim != DS4_N_EMBD ||
+        layer->ffn_up_shexp->dim[0] != in_dim ||
+        layer->ffn_up_shexp->dim[1] != hidden ||
+        layer->ffn_down_shexp->dim[0] != hidden ||
+        layer->ffn_down_shexp->dim[1] != DS4_N_EMBD ||
+        hidden > UINT32_MAX ||
+        hidden > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+
+    const ds4_gpu_tensor *input_tensor = x_tensor;
+    if (x_cpu) {
+        if (!glm_dsa_gpu_scratch_ensure(&scratch->inp,
+                                        &scratch->inp_bytes,
+                                        embd_bytes)) {
+            return false;
+        }
+        input_tensor = scratch->inp;
+    }
+    if (!input_tensor ||
+        ds4_gpu_tensor_bytes(input_tensor) < embd_bytes ||
+        (out_tensor && ds4_gpu_tensor_bytes(out_tensor) < embd_bytes)) {
+        return false;
+    }
+    ds4_gpu_tensor *final_tensor = out_tensor ? out_tensor : scratch->dst0;
+
+    const uint64_t hidden_bytes = hidden * sizeof(float);
+    const bool sparse_check =
+        getenv("DS4_GLM_DSA_SPARSE_TENSOR_CHECK") != NULL && x_cpu && out;
+    const bool sparse_backend_check =
+        getenv("DS4_GLM_DSA_SPARSE_BACKEND_CHECK") != NULL && out;
+    const bool gpu_router_requested =
+        (glm_dsa_require_metal_full_graph(backend) ||
+         getenv("DS4_GLM_DSA_ENABLE_METAL_GLM_ROUTER") != NULL) &&
+        getenv("DS4_GLM_DSA_DISABLE_METAL_GLM_ROUTER") == NULL;
+    const bool router_check =
+        getenv("DS4_GLM_DSA_GLM_ROUTER_CHECK") != NULL;
+    const bool moe_check = glm_dsa_backend_moe_check_enabled();
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->attn_out,
+                                   &scratch->attn_out_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->after_attn,
+                                   &scratch->after_attn_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_norm,
+                                   &scratch->ffn_norm_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_gate,
+                                   &scratch->ffn_gate_bytes,
+                                   hidden_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_up,
+                                   &scratch->ffn_up_bytes,
+                                   hidden_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_mid,
+                                   &scratch->ffn_mid_bytes,
+                                   hidden_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_out,
+                                   &scratch->ffn_out_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_out,
+                                   &scratch->moe_out_bytes,
+                                   embd_bytes) &&
+	        glm_dsa_gpu_scratch_ensure(&scratch->layer_out,
+	                                   &scratch->layer_out_bytes,
+	                                   embd_bytes) &&
+	        (out_tensor ||
+	         glm_dsa_gpu_scratch_ensure(&scratch->dst0,
+	                                    &scratch->dst0_bytes,
+	                                    embd_bytes));
+	    if (!ok) return false;
+	    final_tensor = out_tensor ? out_tensor : scratch->dst0;
+
+    ok = (!x_cpu ||
+          ds4_gpu_tensor_write(scratch->inp, 0, x_cpu, embd_bytes) != 0) &&
+         ds4_gpu_rms_norm_weight_tensor(scratch->ffn_norm,
+                                        input_tensor,
+                                        model->map,
+                                        model->size,
+                                        layer->attn_norm->abs_offset,
+                                        DS4_N_EMBD,
+                                        DS4_RMS_EPS) != 0 &&
+         glm_q_projection_rope_gpu_tensor(scratch->q_out,
+                                          scratch->q_resid,
+                                          scratch->q_norm,
+                                          model,
+                                          layer,
+                                          scratch->ffn_norm,
+                                          1,
+                                          pos,
+                                          il) &&
+         glm_kv_projection_cache_gpu_tensor(cache,
+                                            model,
+                                            layer,
+                                            scratch->ffn_norm,
+                                            pos,
+                                            il,
+                                            cap,
+                                            scratch);
+    if (!ok) return false;
+
+    const bool keep_cpu_kv_sync =
+        out != NULL || getenv("DS4_GLM_DSA_KEEP_CPU_KV_SYNC") != NULL;
+    bool skipped_cpu_kv_sync = false;
+    if (keep_cpu_kv_sync) {
+        const uint64_t k_nope_bytes = k_nope_all_dim * sizeof(float);
+        const uint64_t k_rot_bytes = (uint64_t)DS4_N_ROT * sizeof(float);
+        const uint64_t v_bytes = v_dim * sizeof(float);
+        if (ds4_gpu_tensor_read(cache->gpu_k_nope,
+                                (uint64_t)pos * k_nope_bytes,
+                                cache->k_nope + (uint64_t)pos * k_nope_all_dim,
+                                k_nope_bytes) == 0 ||
+            ds4_gpu_tensor_read(cache->gpu_k_rot,
+                                (uint64_t)pos * k_rot_bytes,
+                                cache->k_rot + (uint64_t)pos * DS4_N_ROT,
+                                k_rot_bytes) == 0 ||
+            ds4_gpu_tensor_read(cache->gpu_v,
+                                (uint64_t)pos * v_bytes,
+                                cache->v + (uint64_t)pos * v_dim,
+                                v_bytes) == 0) {
+            return false;
+        }
+    } else {
+        skipped_cpu_kv_sync = true;
+    }
+
+    cache->len++;
+    ok = glm_attention_cached_one_metal_out_tensor(out,
+                                                   cache,
+                                                   scratch->q_out,
+                                                   model,
+                                                   layer,
+                                                   cap,
+                                                   backend,
+                                                   scratch);
+    if (!ok) {
+        cache->len--;
+        return false;
+    }
+    if (skipped_cpu_kv_sync) cache->cpu_stale = true;
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_ATTENTION, t_attention);
+
+    const double t_ffn = glm_dsa_stage_profile_begin();
+	    ok = ds4_gpu_add_tensor(scratch->after_attn,
+	                            input_tensor,
+	                            scratch->attn_out,
+	                            DS4_N_EMBD) != 0 &&
+         ds4_gpu_rms_norm_weight_tensor(scratch->ffn_norm,
+                                        scratch->after_attn,
+                                        model->map,
+                                        model->size,
+                                        layer->ffn_norm->abs_offset,
+                                        DS4_N_EMBD,
+                                        DS4_RMS_EPS) != 0;
+    if (!ok) {
+        cache->len--;
+        return false;
+    }
+
+    const bool need_ffn_norm_cpu =
+        sparse_check || sparse_backend_check || router_check || moe_check ||
+        !gpu_router_requested;
+    float *ffn_norm_cpu = NULL;
+    if (need_ffn_norm_cpu) {
+        ffn_norm_cpu = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn_norm_cpu[0]));
+        if (ds4_gpu_tensor_read(scratch->ffn_norm, 0,
+                                ffn_norm_cpu, embd_bytes) == 0) {
+            free(ffn_norm_cpu);
+            cache->len--;
+            return false;
+        }
+    }
+    float *after_attn_ref = NULL;
+    float *ffn_norm_ref = NULL;
+    float *shared_ref = NULL;
+    if (sparse_check) {
+        after_attn_ref = xmalloc((size_t)DS4_N_EMBD * sizeof(after_attn_ref[0]));
+        ffn_norm_ref = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn_norm_ref[0]));
+        for (uint32_t i = 0; i < DS4_N_EMBD; i++) {
+            after_attn_ref[i] = x_cpu[i] + out[i];
+        }
+        rms_norm_weight(ffn_norm_ref,
+                        after_attn_ref,
+                        tensor_data(model, layer->ffn_norm),
+                        DS4_N_EMBD,
+                        DS4_RMS_EPS);
+        static uint32_t norm_printed;
+        if (norm_printed < 8) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA sparse tensor check norm layer=%u max=%g rms=%g\n",
+                    il,
+                    max_abs_diff(ffn_norm_ref, ffn_norm_cpu, DS4_N_EMBD),
+                    rms_abs_diff(ffn_norm_ref, ffn_norm_cpu, DS4_N_EMBD));
+            norm_printed++;
+        }
+    }
+
+    const double t_shared = glm_dsa_stage_profile_begin();
+    ok = ds4_gpu_shared_gate_up_swiglu_q8_0_tensor(
+	                 scratch->ffn_gate,
+	                 scratch->ffn_up,
+	                 scratch->ffn_mid,
+	                 model->map,
+	                 model->size,
+	                 layer->ffn_gate_shexp->abs_offset,
+	                 layer->ffn_up_shexp->abs_offset,
+	                 DS4_N_EMBD,
+	                 hidden,
+	                 scratch->ffn_norm,
+	                 0.0f) != 0 &&
+	         ds4_gpu_matmul_q8_0_tensor(scratch->ffn_out,
+	                                    model->map,
+	                                    model->size,
+	                                    layer->ffn_down_shexp->abs_offset,
+	                                    hidden,
+	                                    DS4_N_EMBD,
+	                                    scratch->ffn_mid,
+	                                    1) != 0;
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_SHARED_FFN, t_shared);
+    if (!ok) {
+        free(shared_ref);
+        free(ffn_norm_ref);
+        free(after_attn_ref);
+        free(ffn_norm_cpu);
+        cache->len--;
+        return false;
+    }
+    if (sparse_check && ffn_norm_ref) {
+        float *gate_ref = xmalloc((size_t)hidden * sizeof(gate_ref[0]));
+        float *up_ref = xmalloc((size_t)hidden * sizeof(up_ref[0]));
+        float *mid_ref = xmalloc((size_t)hidden * sizeof(mid_ref[0]));
+        float *shared_gpu = xmalloc((size_t)DS4_N_EMBD * sizeof(shared_gpu[0]));
+        shared_ref = xmalloc((size_t)DS4_N_EMBD * sizeof(shared_ref[0]));
+        matvec_q8_0(gate_ref, model, layer->ffn_gate_shexp, ffn_norm_ref);
+        matvec_q8_0(up_ref, model, layer->ffn_up_shexp, ffn_norm_ref);
+        swiglu(mid_ref, gate_ref, up_ref, hidden, 0.0f);
+        matvec_q8_0(shared_ref, model, layer->ffn_down_shexp, mid_ref);
+        ok = ds4_gpu_tensor_read(scratch->ffn_out, 0,
+                                 shared_gpu, embd_bytes) != 0;
+        if (ok) {
+            static uint32_t shared_printed;
+            if (shared_printed < 8) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA sparse tensor check shared layer=%u max=%g rms=%g\n",
+                        il,
+                        max_abs_diff(shared_ref, shared_gpu, DS4_N_EMBD),
+                        rms_abs_diff(shared_ref, shared_gpu, DS4_N_EMBD));
+                shared_printed++;
+            }
+        }
+        free(shared_gpu);
+        free(mid_ref);
+        free(up_ref);
+        free(gate_ref);
+        if (!ok) {
+            free(shared_ref);
+            free(ffn_norm_ref);
+            free(after_attn_ref);
+            free(ffn_norm_cpu);
+            cache->len--;
+            return false;
+        }
+    }
+
+    int selected[DS4_MAX_EXPERT_USED] = {0};
+    float expert_weight[DS4_MAX_EXPERT_USED] = {0.0f};
+    bool gpu_router_used = false;
+    bool have_selection_cpu = false;
+    const bool profile_selection =
+        profile_router && g_expert_profile.active;
+    const bool need_selection_cpu =
+        router_check || profile_selection || moe_check || sparse_check;
+    const double t_router = glm_dsa_stage_profile_begin();
+    if (gpu_router_requested) {
+        gpu_router_used = glm_router_selected_experts_gpu_tensor(model,
+                                                                 layer,
+                                                                 scratch->ffn_norm,
+                                                                 scratch);
+        if (gpu_router_used && need_selection_cpu) {
+            have_selection_cpu =
+                glm_router_selected_experts_gpu_readback(selected,
+                                                         expert_weight,
+                                                         scratch);
+            if (!have_selection_cpu) gpu_router_used = false;
+        }
+        static bool gpu_router_notice;
+        static bool gpu_router_warn;
+        if (gpu_router_used && !gpu_router_notice) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA using Metal GLM router "
+                    "(F16 logits + sigmoid/top-k/weights resident)\n");
+            gpu_router_notice = true;
+        } else if (!gpu_router_used && !gpu_router_warn) {
+            fprintf(stderr,
+                    "ds4: warning: GLM-DSA Metal GLM router failed; "
+                    "falling back to CPU router\n");
+            gpu_router_warn = true;
+        }
+    }
+    if (!gpu_router_used) {
+        if (glm_dsa_require_metal_full_graph(backend)) {
+            ds4_die("GLM-DSA Metal full graph required but sparse GPU router was unavailable");
+        }
+        if (!ffn_norm_cpu) {
+            ffn_norm_cpu = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn_norm_cpu[0]));
+            if (ds4_gpu_tensor_read(scratch->ffn_norm, 0,
+                                    ffn_norm_cpu, embd_bytes) == 0) {
+                free(shared_ref);
+                free(ffn_norm_ref);
+                free(after_attn_ref);
+                free(ffn_norm_cpu);
+                cache->len--;
+                return false;
+            }
+        }
+        glm_router_selected_experts(selected, expert_weight, model, layer,
+                                    ffn_norm_cpu);
+        have_selection_cpu = true;
+    } else if (router_check && ffn_norm_cpu && have_selection_cpu) {
+        int cpu_selected[DS4_MAX_EXPERT_USED];
+        float cpu_weight[DS4_MAX_EXPERT_USED];
+        glm_router_selected_experts(cpu_selected, cpu_weight, model, layer,
+                                    ffn_norm_cpu);
+        uint32_t mismatch = 0;
+        for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
+            if (cpu_selected[i] != selected[i]) mismatch++;
+        }
+        static uint32_t router_printed;
+        if (router_printed < 8) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA Metal GLM router check layer=%u mismatch=%u weight_max=%g weight_rms=%g\n",
+                    il,
+                    mismatch,
+                    max_abs_diff(cpu_weight, expert_weight, DS4_N_EXPERT_USED),
+                    rms_abs_diff(cpu_weight, expert_weight, DS4_N_EXPERT_USED));
+            router_printed++;
+        }
+    }
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_ROUTED_MOE, t_router);
+
+    if (profile_selection && have_selection_cpu) {
+        int32_t profile_selected[DS4_MAX_EXPERT_USED];
+        for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
+            profile_selected[i] = selected[i];
+        }
+        ds4_expert_profile_record(il, pos, profile_selected,
+                                  expert_weight, false);
+    }
+
+    float *cpu_ref = NULL;
+    float *gpu_ref = NULL;
+    if ((moe_check || sparse_check) && ffn_norm_cpu && have_selection_cpu) {
+        cpu_ref = xmalloc((size_t)DS4_N_EMBD * sizeof(cpu_ref[0]));
+        gpu_ref = xmalloc((size_t)DS4_N_EMBD * sizeof(gpu_ref[0]));
+        glm_routed_moe_cpu_from_selection(cpu_ref,
+                                          model,
+                                          layer,
+                                          ffn_norm_cpu,
+                                          selected,
+                                          expert_weight);
+    }
+    if (gpu_router_used) {
+        ok = true;
+        if (have_selection_cpu) {
+            int32_t selected_i32[DS4_MAX_EXPERT_USED];
+            for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
+                selected_i32[i] = (int32_t)selected[i];
+            }
+            ok = ds4_gpu_routed_moe_set_selected_override(
+                    selected_i32, DS4_N_EXPERT_USED) != 0;
+        }
+        if (ok) {
+            const double t_moe = glm_dsa_stage_profile_begin();
+            ok = glm_routed_moe_gpu_tensor_from_selection_tensors(
+                    scratch->moe_out,
+                    model,
+                    layer,
+                    scratch->ffn_norm,
+                    scratch->moe_selected,
+                    scratch->moe_weights,
+                    il,
+                    backend,
+                    scratch);
+            glm_dsa_stage_profile_add(GLM_DSA_STAGE_ROUTED_MOE, t_moe);
+        }
+    } else {
+        const double t_moe = glm_dsa_stage_profile_begin();
+        ok = glm_routed_moe_gpu_tensor(scratch->moe_out,
+                                       model,
+                                       layer,
+                                       scratch->ffn_norm,
+                                       selected,
+                                       expert_weight,
+                                       il,
+                                       backend,
+                                       scratch);
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_ROUTED_MOE, t_moe);
+    }
+    if (ok && cpu_ref) {
+        ok = ds4_gpu_tensor_read(scratch->moe_out, 0,
+                                 gpu_ref, embd_bytes) != 0;
+        if (ok) {
+            const float max_diff = max_abs_diff(cpu_ref, gpu_ref, DS4_N_EMBD);
+            const float rms_diff = rms_abs_diff(cpu_ref, gpu_ref, DS4_N_EMBD);
+            const float tol = glm_dsa_backend_moe_check_tolerance(backend);
+            static uint32_t printed;
+            if (moe_check && printed < 8) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA backend routed MoE tensor check layer=%u max=%g rms=%g tol=%g\n",
+                        il,
+                        max_diff,
+                        rms_diff,
+                        tol);
+                printed++;
+            }
+            if (sparse_check) {
+                static uint32_t routed_printed;
+                if (routed_printed < 8) {
+                    fprintf(stderr,
+                            "ds4: GLM-DSA sparse tensor check routed layer=%u max=%g rms=%g\n",
+                            il,
+                            max_diff,
+                            rms_diff);
+                    routed_printed++;
+                }
+            }
+            if (moe_check && max_diff > tol) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA backend routed MoE tensor check failed layer=%u max=%g rms=%g tol=%g\n",
+                        il,
+                        max_diff,
+                        rms_diff,
+                        tol);
+                ok = false;
+            }
+        }
+    }
+    free(gpu_ref);
+    if (!ok) {
+        free(cpu_ref);
+        free(shared_ref);
+        free(ffn_norm_ref);
+        free(after_attn_ref);
+        free(ffn_norm_cpu);
+        cache->len--;
+        return false;
+    }
+
+	    ok = ds4_gpu_add_tensor(scratch->layer_out,
+	                            scratch->ffn_out,
+	                            scratch->moe_out,
+	                            DS4_N_EMBD) != 0 &&
+	         ds4_gpu_add_tensor(final_tensor,
+	                            scratch->after_attn,
+	                            scratch->layer_out,
+	                            DS4_N_EMBD) != 0 &&
+	         (!out ||
+	          ds4_gpu_tensor_read(final_tensor, 0, out, embd_bytes) != 0);
+	    if (ok && sparse_check && after_attn_ref && shared_ref && cpu_ref) {
+	        float *final_ref = xmalloc((size_t)DS4_N_EMBD * sizeof(final_ref[0]));
+	        for (uint32_t i = 0; i < DS4_N_EMBD; i++) {
+            final_ref[i] = after_attn_ref[i] + shared_ref[i] + cpu_ref[i];
+        }
+        static uint32_t final_printed;
+        if (final_printed < 8) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA sparse tensor check final layer=%u max=%g rms=%g\n",
+                    il,
+                    max_abs_diff(final_ref, out, DS4_N_EMBD),
+                    rms_abs_diff(final_ref, out, DS4_N_EMBD));
+            final_printed++;
+	        }
+	        free(final_ref);
+	    }
+	    if (ok && sparse_backend_check && ffn_norm_cpu) {
+	        float *after_attn_backend =
+	            xmalloc((size_t)DS4_N_EMBD * sizeof(after_attn_backend[0]));
+	        float *shared_backend =
+	            xmalloc((size_t)DS4_N_EMBD * sizeof(shared_backend[0]));
+	        float *routed_backend =
+	            xmalloc((size_t)DS4_N_EMBD * sizeof(routed_backend[0]));
+	        float *final_backend =
+	            xmalloc((size_t)DS4_N_EMBD * sizeof(final_backend[0]));
+	        int stable_selected[DS4_MAX_EXPERT_USED];
+	        float stable_weight[DS4_MAX_EXPERT_USED];
+
+	        ok = ds4_gpu_tensor_read(scratch->after_attn, 0,
+	                                 after_attn_backend, embd_bytes) != 0;
+	        if (ok) {
+	            glm_shared_ffn_one(shared_backend, model, layer, ffn_norm_cpu,
+	                               backend, scratch);
+	            glm_router_selected_experts(stable_selected, stable_weight,
+	                                        model, layer, ffn_norm_cpu);
+	            ok = glm_routed_moe_gpu(routed_backend,
+	                                    model,
+	                                    layer,
+	                                    ffn_norm_cpu,
+	                                    stable_selected,
+	                                    stable_weight,
+	                                    il,
+	                                    backend,
+	                                    scratch);
+	        }
+	        if (ok) {
+	            for (uint32_t i = 0; i < DS4_N_EMBD; i++) {
+	                final_backend[i] = after_attn_backend[i] +
+	                                   shared_backend[i] +
+	                                   routed_backend[i];
+	            }
+	            static uint32_t backend_printed;
+	            if (backend_printed < 8) {
+	                fprintf(stderr,
+	                        "ds4: GLM-DSA sparse backend-equivalent check layer=%u max=%g rms=%g\n",
+	                        il,
+	                        max_abs_diff(final_backend, out, DS4_N_EMBD),
+	                        rms_abs_diff(final_backend, out, DS4_N_EMBD));
+	                backend_printed++;
+	            }
+	        }
+	        free(final_backend);
+	        free(routed_backend);
+	        free(shared_backend);
+	        free(after_attn_backend);
+	    }
+	    free(cpu_ref);
+    free(shared_ref);
+    free(ffn_norm_ref);
+    free(after_attn_ref);
+    free(ffn_norm_cpu);
+    if (!ok) {
+        cache->len--;
+        return false;
+    }
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_FFN, t_ffn);
+
+    static bool notice_printed = false;
+    if (!notice_printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA using Metal cached sparse layer "
+                "(attention/residual/ffn_norm/shared+routed resident; %s router)\n",
+                gpu_router_used ? "Metal GLM" : "CPU");
+        notice_printed = true;
+    }
+    return true;
+#else
+    (void)out;
+    (void)out_tensor;
+    (void)model;
+    (void)layer;
+    (void)cache;
+    (void)x_tensor;
+    (void)x_cpu;
+    (void)pos;
+    (void)il;
+    (void)cap;
+    (void)profile_router;
+    (void)backend;
+    (void)scratch;
+    return false;
+#endif
+}
+
+static bool glm_layer_forward_cached_sparse_tensor(
+        float                   *out,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        glm_dsa_layer_cache     *cache,
+        const ds4_gpu_tensor    *x_tensor,
+        const float             *x_cpu,
+        uint32_t                 pos,
+        uint32_t                 il,
+        uint32_t                 cap,
+        bool                     profile_router,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+#ifndef DS4_NO_GPU
+    return glm_layer_forward_cached_sparse_tensor_impl(out,
+                                                       NULL,
+                                                       model,
+                                                       layer,
+                                                       cache,
+                                                       x_tensor,
+                                                       x_cpu,
+                                                       pos,
+                                                       il,
+                                                       cap,
+                                                       profile_router,
+                                                       backend,
+                                                       scratch);
+#else
+    (void)out;
+    (void)model;
+    (void)layer;
+    (void)cache;
+    (void)x_tensor;
+    (void)x_cpu;
+    (void)pos;
+    (void)il;
+    (void)cap;
+    (void)profile_router;
+    (void)backend;
+    (void)scratch;
+    return false;
+#endif
 }
 
 static void glm_layer_forward_single(
@@ -12856,23 +17901,26 @@ static void glm_layer_forward_single(
         uint32_t                 il,
         uint32_t                 pos,
         bool                     profile_router,
-        ds4_backend              backend) {
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
     float *attn = xmalloc((size_t)DS4_N_EMBD * sizeof(attn[0]));
     float *after_attn = xmalloc((size_t)DS4_N_EMBD * sizeof(after_attn[0]));
     float *ffn_norm = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn_norm[0]));
     float *ffn = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn[0]));
 
-    glm_attention_single_one(attn, model, layer, x, backend);
+    glm_attention_single_one(attn, model, layer, x, backend, scratch);
     for (uint32_t i = 0; i < DS4_N_EMBD; i++) after_attn[i] = x[i] + attn[i];
 
     rms_norm_weight(ffn_norm, after_attn, tensor_data(model, layer->ffn_norm),
                     DS4_N_EMBD, DS4_RMS_EPS);
+    double t_ffn = glm_dsa_stage_profile_begin();
     if (glm_dsa_layer_is_dense_ffn(il)) {
-        glm_dense_ffn_one(ffn, model, layer, ffn_norm);
+        glm_dense_ffn_one(ffn, model, layer, ffn_norm, backend, scratch);
     } else {
         glm_sparse_ffn_one(ffn, model, layer, ffn_norm, il, pos,
-                           profile_router);
+                           profile_router, backend, scratch);
     }
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_FFN, t_ffn);
     for (uint32_t i = 0; i < DS4_N_EMBD; i++) out[i] = after_attn[i] + ffn[i];
 
     free(ffn);
@@ -12891,24 +17939,73 @@ static void glm_layer_forward_cached_one(
         uint32_t                 il,
         uint32_t                 cap,
         bool                     profile_router,
-        ds4_backend              backend) {
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+#ifndef DS4_NO_GPU
+    if (scratch &&
+        glm_dsa_gpu_scratch_ensure(&scratch->inp,
+                                   &scratch->inp_bytes,
+                                   (uint64_t)DS4_N_EMBD * sizeof(float)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->q_resid,
+                                   &scratch->q_resid_bytes,
+                                   (uint64_t)DS4_N_LORA_Q * sizeof(float)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->q_norm,
+                                   &scratch->q_norm_bytes,
+                                   (uint64_t)DS4_N_LORA_Q * sizeof(float)) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->q_out,
+                                   &scratch->q_out_bytes,
+                                   (uint64_t)DS4_N_HEAD *
+                                   DS4_N_HEAD_DIM * sizeof(float))) {
+        if (glm_dsa_layer_is_dense_ffn(il) &&
+            glm_layer_forward_cached_dense_tensor(out,
+                                                  model,
+                                                  layer,
+                                                  cache,
+                                                  scratch->inp,
+                                                  x,
+                                                  pos,
+                                                  il,
+                                                  cap,
+                                                  backend,
+                                                  scratch)) {
+            return;
+        }
+        if (!glm_dsa_layer_is_dense_ffn(il) &&
+            glm_layer_forward_cached_sparse_tensor(out,
+                                                   model,
+                                                   layer,
+                                                   cache,
+                                                   scratch->inp,
+                                                   x,
+                                                   pos,
+                                                   il,
+                                                   cap,
+                                                   profile_router,
+                                                   backend,
+                                                   scratch)) {
+            return;
+        }
+    }
+#endif
     float *attn = xmalloc((size_t)DS4_N_EMBD * sizeof(attn[0]));
     float *after_attn = xmalloc((size_t)DS4_N_EMBD * sizeof(after_attn[0]));
     float *ffn_norm = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn_norm[0]));
     float *ffn = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn[0]));
 
     glm_attention_cached_one(attn, model, layer, cache, x, pos, il, cap,
-                             backend);
+                             backend, scratch);
     for (uint32_t i = 0; i < DS4_N_EMBD; i++) after_attn[i] = x[i] + attn[i];
 
     rms_norm_weight(ffn_norm, after_attn, tensor_data(model, layer->ffn_norm),
                     DS4_N_EMBD, DS4_RMS_EPS);
+    double t_ffn = glm_dsa_stage_profile_begin();
     if (glm_dsa_layer_is_dense_ffn(il)) {
-        glm_dense_ffn_one(ffn, model, layer, ffn_norm);
+        glm_dense_ffn_one(ffn, model, layer, ffn_norm, backend, scratch);
     } else {
         glm_sparse_ffn_one(ffn, model, layer, ffn_norm, il, pos,
-                           profile_router);
+                           profile_router, backend, scratch);
     }
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_FFN, t_ffn);
     for (uint32_t i = 0; i < DS4_N_EMBD; i++) out[i] = after_attn[i] + ffn[i];
 
     free(ffn);
@@ -12916,6 +18013,1943 @@ static void glm_layer_forward_cached_one(
     free(after_attn);
     free(attn);
 }
+
+#ifndef DS4_NO_GPU
+static bool glm_prompt_sparse_ffn_tokenwise_metal(
+        float                   *out,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const float             *after_attn,
+        uint32_t                 n_tok,
+        uint32_t                 il,
+        bool                     profile_router,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    if (!out || !model || !layer || !after_attn || !scratch || n_tok == 0 ||
+        glm_dsa_layer_is_dense_ffn(il) ||
+        !glm_dsa_metal_prompt_sparse_ffn_enabled(backend) ||
+        glm_dsa_metal_prompt_sparse_ffn_batch_mode_enabled() ||
+        (profile_router && g_expert_profile.active) ||
+        glm_dsa_backend_moe_check_enabled() ||
+        !layer->ffn_norm ||
+        !layer->ffn_gate_shexp ||
+        !layer->ffn_up_shexp ||
+        !layer->ffn_down_shexp ||
+        !layer->ffn_gate_inp ||
+        !layer->ffn_gate_exps ||
+        !layer->ffn_up_exps ||
+        !layer->ffn_down_exps ||
+        layer->ffn_gate_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_up_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_down_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_gate_inp->type != DS4_TENSOR_F16 ||
+        layer->ffn_gate_shexp->ndim != 2 ||
+        layer->ffn_up_shexp->ndim != 2 ||
+        layer->ffn_down_shexp->ndim != 2 ||
+        layer->ffn_gate_inp->ndim != 2) {
+        return false;
+    }
+
+    const uint64_t shared_dim = layer->ffn_gate_shexp->dim[1];
+    if (shared_dim == 0 ||
+        shared_dim > UINT32_MAX ||
+        layer->ffn_gate_shexp->dim[0] != DS4_N_EMBD ||
+        layer->ffn_up_shexp->dim[0] != DS4_N_EMBD ||
+        layer->ffn_up_shexp->dim[1] != shared_dim ||
+        layer->ffn_down_shexp->dim[0] != shared_dim ||
+        layer->ffn_down_shexp->dim[1] != DS4_N_EMBD ||
+        layer->ffn_gate_inp->dim[0] != DS4_N_EMBD ||
+        layer->ffn_gate_inp->dim[1] != DS4_N_EXPERT) {
+        return false;
+    }
+
+    const uint64_t embd_count = (uint64_t)n_tok * DS4_N_EMBD;
+    const uint64_t shared_count = (uint64_t)n_tok * shared_dim;
+    if (embd_count > UINT32_MAX ||
+        shared_count > UINT32_MAX ||
+        embd_count > UINT64_MAX / sizeof(float) ||
+        shared_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+
+    const uint64_t embd_bytes = embd_count * sizeof(float);
+    const uint64_t shared_bytes = shared_count * sizeof(float);
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->after_attn,
+                                   &scratch->after_attn_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_norm,
+                                   &scratch->ffn_norm_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_gate,
+                                   &scratch->ffn_gate_bytes,
+                                   shared_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_up,
+                                   &scratch->ffn_up_bytes,
+                                   shared_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_mid,
+                                   &scratch->ffn_mid_bytes,
+                                   shared_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_out,
+                                   &scratch->ffn_out_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_out,
+                                   &scratch->moe_out_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->dst0,
+                                   &scratch->dst0_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->layer_out,
+                                   &scratch->layer_out_bytes,
+                                   embd_bytes) &&
+        ds4_gpu_tensor_write(scratch->after_attn, 0, after_attn, embd_bytes) != 0;
+    if (!ok) return false;
+
+    const int owns_batch = ds4_gpu_commands_active() == 0;
+    bool opened_batch = false;
+    if (owns_batch) {
+        if (ds4_gpu_begin_commands() == 0) return false;
+        opened_batch = true;
+    }
+
+    const double t_ffn = glm_dsa_stage_profile_begin();
+    const uint64_t embd_row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+    const uint64_t shared_row_bytes = shared_dim * sizeof(float);
+    for (uint32_t t = 0; ok && t < n_tok; t++) {
+        const uint64_t embd_off = (uint64_t)t * embd_row_bytes;
+        const uint64_t shared_off = (uint64_t)t * shared_row_bytes;
+        ds4_gpu_tensor *after_view = ds4_gpu_tensor_view(scratch->after_attn,
+                                                         embd_off,
+                                                         embd_row_bytes);
+        ds4_gpu_tensor *norm_view = ds4_gpu_tensor_view(scratch->ffn_norm,
+                                                        embd_off,
+                                                        embd_row_bytes);
+        ds4_gpu_tensor *shared_gate_view = ds4_gpu_tensor_view(scratch->ffn_gate,
+                                                               shared_off,
+                                                               shared_row_bytes);
+        ds4_gpu_tensor *shared_up_view = ds4_gpu_tensor_view(scratch->ffn_up,
+                                                             shared_off,
+                                                             shared_row_bytes);
+        ds4_gpu_tensor *shared_mid_view = ds4_gpu_tensor_view(scratch->ffn_mid,
+                                                              shared_off,
+                                                              shared_row_bytes);
+        ds4_gpu_tensor *shared_out_view = ds4_gpu_tensor_view(scratch->ffn_out,
+                                                              embd_off,
+                                                              embd_row_bytes);
+        ds4_gpu_tensor *routed_out_view = ds4_gpu_tensor_view(scratch->moe_out,
+                                                              embd_off,
+                                                              embd_row_bytes);
+        ds4_gpu_tensor *ffn_sum_view = ds4_gpu_tensor_view(scratch->dst0,
+                                                           embd_off,
+                                                           embd_row_bytes);
+        ds4_gpu_tensor *out_view = ds4_gpu_tensor_view(scratch->layer_out,
+                                                       embd_off,
+                                                       embd_row_bytes);
+        ok = after_view && norm_view && shared_gate_view && shared_up_view &&
+             shared_mid_view && shared_out_view && routed_out_view &&
+             ffn_sum_view && out_view;
+        if (ok) {
+            ok = ds4_gpu_rms_norm_weight_tensor(norm_view,
+                                                after_view,
+                                                model->map,
+                                                model->size,
+                                                layer->ffn_norm->abs_offset,
+                                                DS4_N_EMBD,
+                                                DS4_RMS_EPS) != 0 &&
+                 ds4_gpu_shared_gate_up_swiglu_q8_0_tensor(
+                         shared_gate_view,
+                         shared_up_view,
+                         shared_mid_view,
+                         model->map,
+                         model->size,
+                         layer->ffn_gate_shexp->abs_offset,
+                         layer->ffn_up_shexp->abs_offset,
+                         DS4_N_EMBD,
+                         shared_dim,
+                         norm_view,
+                         0.0f) != 0 &&
+                 ds4_gpu_matmul_q8_0_tensor(shared_out_view,
+                                            model->map,
+                                            model->size,
+                                            layer->ffn_down_shexp->abs_offset,
+                                            shared_dim,
+                                            DS4_N_EMBD,
+                                            shared_mid_view,
+                                            1) != 0 &&
+                 glm_router_selected_experts_gpu_tensor(model,
+                                                        layer,
+                                                        norm_view,
+                                                        scratch) &&
+                 glm_routed_moe_gpu_tensor_from_selection_tensors(
+                         routed_out_view,
+                         model,
+                         layer,
+                         norm_view,
+                         scratch->moe_selected,
+                         scratch->moe_weights,
+                         il,
+                         backend,
+                         scratch) &&
+                 ds4_gpu_add_tensor(ffn_sum_view,
+                                    shared_out_view,
+                                    routed_out_view,
+                                    DS4_N_EMBD) != 0 &&
+                 ds4_gpu_add_tensor(out_view,
+                                    after_view,
+                                    ffn_sum_view,
+                                    DS4_N_EMBD) != 0;
+        }
+        ds4_gpu_tensor_free(out_view);
+        ds4_gpu_tensor_free(ffn_sum_view);
+        ds4_gpu_tensor_free(routed_out_view);
+        ds4_gpu_tensor_free(shared_out_view);
+        ds4_gpu_tensor_free(shared_mid_view);
+        ds4_gpu_tensor_free(shared_up_view);
+        ds4_gpu_tensor_free(shared_gate_view);
+        ds4_gpu_tensor_free(norm_view);
+        ds4_gpu_tensor_free(after_view);
+    }
+    if (opened_batch) {
+        const bool end_ok = ds4_gpu_end_commands() != 0;
+        ok = ok && end_ok;
+    }
+    if (ok) {
+        ok = ds4_gpu_tensor_read(scratch->layer_out, 0, out, embd_bytes) != 0;
+    }
+    if (ok) {
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_FFN, t_ffn);
+    }
+
+    static bool notice_printed = false;
+    static bool fail_printed = false;
+    if (ok && !notice_printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA using Metal prompt sparse FFN tokenwise "
+                "(shared+router+routed resident; opt-in)\n");
+        notice_printed = true;
+    } else if (!ok && !fail_printed) {
+        fprintf(stderr,
+                "ds4: warning: GLM-DSA Metal prompt sparse FFN tokenwise failed; "
+                "falling back to per-token sparse FFN\n");
+        fail_printed = true;
+    }
+    return ok;
+}
+
+static bool glm_prompt_sparse_ffn_batch_metal(
+        float                   *out,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const float             *after_attn,
+        uint32_t                 n_tok,
+        uint32_t                 il,
+        bool                     profile_router,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    if (!out || !model || !layer || !after_attn || !scratch || n_tok == 0 ||
+        glm_dsa_layer_is_dense_ffn(il) ||
+        !glm_dsa_metal_prompt_sparse_ffn_enabled(backend) ||
+        (profile_router && g_expert_profile.active) ||
+        glm_dsa_backend_moe_check_enabled() ||
+        !layer->ffn_norm ||
+        !layer->ffn_gate_shexp ||
+        !layer->ffn_up_shexp ||
+        !layer->ffn_down_shexp ||
+        !layer->ffn_gate_inp ||
+        !layer->ffn_gate_exps ||
+        !layer->ffn_up_exps ||
+        !layer->ffn_down_exps ||
+        layer->ffn_gate_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_up_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_down_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_gate_inp->type != DS4_TENSOR_F16 ||
+        layer->ffn_gate_shexp->ndim != 2 ||
+        layer->ffn_up_shexp->ndim != 2 ||
+        layer->ffn_down_shexp->ndim != 2 ||
+        layer->ffn_gate_inp->ndim != 2 ||
+        layer->ffn_gate_exps->ndim != 3 ||
+        layer->ffn_up_exps->ndim != 3 ||
+        layer->ffn_down_exps->ndim != 3) {
+        return false;
+    }
+
+    const uint64_t shared_dim = layer->ffn_gate_shexp->dim[1];
+    const uint64_t shared_in_dim = layer->ffn_gate_shexp->dim[0];
+    const uint64_t expert_in_dim = layer->ffn_gate_exps->dim[0];
+    const uint64_t expert_mid_dim = layer->ffn_gate_exps->dim[1];
+    const uint64_t down_in_dim = layer->ffn_down_exps->dim[0];
+    const uint64_t out_dim = layer->ffn_down_exps->dim[1];
+    const uint64_t n_total_expert = layer->ffn_gate_exps->dim[2];
+    if (shared_dim == 0 ||
+        shared_in_dim != DS4_N_EMBD ||
+        layer->ffn_up_shexp->dim[0] != shared_in_dim ||
+        layer->ffn_up_shexp->dim[1] != shared_dim ||
+        layer->ffn_down_shexp->dim[0] != shared_dim ||
+        layer->ffn_down_shexp->dim[1] != DS4_N_EMBD ||
+        layer->ffn_gate_inp->dim[0] != DS4_N_EMBD ||
+        layer->ffn_gate_inp->dim[1] != DS4_N_EXPERT ||
+        expert_in_dim != DS4_N_EMBD ||
+        layer->ffn_up_exps->dim[0] != expert_in_dim ||
+        layer->ffn_up_exps->dim[1] != expert_mid_dim ||
+        down_in_dim != expert_mid_dim ||
+        out_dim != DS4_N_EMBD ||
+        n_total_expert != DS4_N_EXPERT ||
+        layer->ffn_up_exps->dim[2] != n_total_expert ||
+        layer->ffn_down_exps->dim[2] != n_total_expert ||
+        layer->ffn_gate_exps->type != layer->ffn_up_exps->type ||
+        expert_in_dim % QK_K != 0 ||
+        expert_mid_dim % QK_K != 0 ||
+        shared_dim > UINT32_MAX ||
+        expert_in_dim > UINT32_MAX ||
+        expert_mid_dim > UINT32_MAX ||
+        out_dim > UINT32_MAX) {
+        return false;
+    }
+
+    const uint64_t gate_row_bytes = routed_expert_row_bytes(layer->ffn_gate_exps);
+    const uint64_t up_row_bytes = routed_expert_row_bytes(layer->ffn_up_exps);
+    const uint64_t down_row_bytes = routed_expert_row_bytes(layer->ffn_down_exps);
+    if (gate_row_bytes != up_row_bytes ||
+        gate_row_bytes == 0 ||
+        down_row_bytes == 0 ||
+        expert_mid_dim > UINT64_MAX / gate_row_bytes ||
+        out_dim > UINT64_MAX / down_row_bytes) {
+        return false;
+    }
+    const uint64_t gate_expert_bytes = expert_mid_dim * gate_row_bytes;
+    const uint64_t down_expert_bytes = out_dim * down_row_bytes;
+
+    const uint64_t embd_count = (uint64_t)n_tok * DS4_N_EMBD;
+    const uint64_t shared_count = (uint64_t)n_tok * shared_dim;
+    const uint64_t router_count = (uint64_t)n_tok * DS4_N_EXPERT;
+    const uint64_t selected_count = (uint64_t)n_tok * DS4_N_EXPERT_USED;
+    const uint64_t moe_mid_count = selected_count * expert_mid_dim;
+    const uint64_t moe_down_count = selected_count * out_dim;
+    if (embd_count > UINT32_MAX ||
+        shared_count > UINT32_MAX ||
+        moe_mid_count > UINT64_MAX / sizeof(float) ||
+        moe_down_count > UINT64_MAX / sizeof(float) ||
+        embd_count > UINT64_MAX / sizeof(float) ||
+        shared_count > UINT64_MAX / sizeof(float) ||
+        router_count > UINT64_MAX / sizeof(float) ||
+        selected_count > UINT64_MAX / sizeof(float) ||
+        selected_count > UINT64_MAX / sizeof(int32_t)) {
+        return false;
+    }
+
+    const uint64_t embd_bytes = embd_count * sizeof(float);
+    const uint64_t shared_bytes = shared_count * sizeof(float);
+    const uint64_t router_bytes = router_count * sizeof(float);
+    const uint64_t selected_bytes = selected_count * sizeof(int32_t);
+    const uint64_t weights_bytes = selected_count * sizeof(float);
+    const uint64_t moe_mid_bytes = moe_mid_count * sizeof(float);
+    const uint64_t moe_down_bytes = moe_down_count * sizeof(float);
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->after_attn,
+                                   &scratch->after_attn_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_norm,
+                                   &scratch->ffn_norm_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_gate,
+                                   &scratch->ffn_gate_bytes,
+                                   shared_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_up,
+                                   &scratch->ffn_up_bytes,
+                                   shared_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_mid,
+                                   &scratch->ffn_mid_bytes,
+                                   shared_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_out,
+                                   &scratch->ffn_out_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_out,
+                                   &scratch->moe_out_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->dst0,
+                                   &scratch->dst0_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->layer_out,
+                                   &scratch->layer_out_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->router_logits,
+                                   &scratch->router_logits_bytes,
+                                   router_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->router_probs,
+                                   &scratch->router_probs_bytes,
+                                   router_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_selected,
+                                   &scratch->moe_selected_bytes,
+                                   selected_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_weights,
+                                   &scratch->moe_weights_bytes,
+                                   weights_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_gate,
+                                   &scratch->moe_gate_bytes,
+                                   moe_mid_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_up,
+                                   &scratch->moe_up_bytes,
+                                   moe_mid_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_mid,
+                                   &scratch->moe_mid_bytes,
+                                   moe_mid_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_down,
+                                   &scratch->moe_down_bytes,
+                                   moe_down_bytes) &&
+        ds4_gpu_tensor_write(scratch->after_attn, 0, after_attn, embd_bytes) != 0;
+    if (!ok) return false;
+
+    const int owns_batch = ds4_gpu_commands_active() == 0;
+    bool opened_batch = false;
+    if (owns_batch) {
+        if (ds4_gpu_begin_commands() == 0) return false;
+        opened_batch = true;
+    }
+
+    const double t_ffn = glm_dsa_stage_profile_begin();
+    ok = ds4_gpu_rms_norm_weight_rows_tensor(scratch->ffn_norm,
+                                             scratch->after_attn,
+                                             model->map,
+                                             model->size,
+                                             layer->ffn_norm->abs_offset,
+                                             DS4_N_EMBD,
+                                             n_tok,
+                                             DS4_RMS_EPS) != 0 &&
+         ds4_gpu_matmul_q8_0_tensor(scratch->ffn_gate,
+                                    model->map,
+                                    model->size,
+                                    layer->ffn_gate_shexp->abs_offset,
+                                    DS4_N_EMBD,
+                                    shared_dim,
+                                    scratch->ffn_norm,
+                                    n_tok) != 0 &&
+         ds4_gpu_matmul_q8_0_tensor(scratch->ffn_up,
+                                    model->map,
+                                    model->size,
+                                    layer->ffn_up_shexp->abs_offset,
+                                    DS4_N_EMBD,
+                                    shared_dim,
+                                    scratch->ffn_norm,
+                                    n_tok) != 0 &&
+         ds4_gpu_swiglu_tensor(scratch->ffn_mid,
+                               scratch->ffn_gate,
+                               scratch->ffn_up,
+                               (uint32_t)shared_count,
+                               0.0f,
+                               1.0f) != 0 &&
+         ds4_gpu_matmul_q8_0_tensor(scratch->ffn_out,
+                                    model->map,
+                                    model->size,
+                                    layer->ffn_down_shexp->abs_offset,
+                                    shared_dim,
+                                    DS4_N_EMBD,
+                                    scratch->ffn_mid,
+                                    n_tok) != 0 &&
+         ds4_gpu_matmul_f16_tensor(scratch->router_logits,
+                                   model->map,
+                                   model->size,
+                                   layer->ffn_gate_inp->abs_offset,
+                                   DS4_N_EMBD,
+                                   DS4_N_EXPERT,
+                                   scratch->ffn_norm,
+                                   n_tok) != 0 &&
+         ds4_gpu_glm_router_select_batch_tensor(
+                 scratch->moe_selected,
+                 scratch->moe_weights,
+                 scratch->router_probs,
+                 model->map,
+                 model->size,
+                 layer->ffn_exp_probs_b ? layer->ffn_exp_probs_b->abs_offset : 0,
+                 DS4_N_EXPERT,
+                 DS4_N_EXPERT_USED,
+                 DS4_EXPERT_WEIGHT_SCALE,
+                 layer->ffn_exp_probs_b != NULL,
+                 scratch->router_logits,
+                 n_tok) != 0;
+    bool mid_is_f16 = false;
+    if (ok) {
+        ok = ds4_gpu_routed_moe_batch_tensor(scratch->moe_out,
+                                             scratch->moe_gate,
+                                             scratch->moe_up,
+                                             scratch->moe_mid,
+                                             scratch->moe_down,
+                                             model->map,
+                                             model->size,
+                                             layer->ffn_gate_exps->abs_offset,
+                                             layer->ffn_up_exps->abs_offset,
+                                             layer->ffn_down_exps->abs_offset,
+                                             layer->ffn_gate_exps->type,
+                                             layer->ffn_down_exps->type,
+                                             gate_expert_bytes,
+                                             gate_row_bytes,
+                                             down_expert_bytes,
+                                             down_row_bytes,
+                                             (uint32_t)expert_in_dim,
+                                             (uint32_t)expert_mid_dim,
+                                             (uint32_t)out_dim,
+                                             scratch->moe_selected,
+                                             scratch->moe_weights,
+                                             DS4_N_EXPERT,
+                                             DS4_N_EXPERT_USED,
+                                             0.0f,
+                                             scratch->ffn_norm,
+                                             il,
+                                             n_tok,
+                                             &mid_is_f16) != 0;
+    }
+    (void)mid_is_f16;
+    if (ok) {
+        ok = ds4_gpu_add_tensor(scratch->dst0,
+                                scratch->ffn_out,
+                                scratch->moe_out,
+                                (uint32_t)embd_count) != 0 &&
+             ds4_gpu_add_tensor(scratch->layer_out,
+                                scratch->after_attn,
+                                scratch->dst0,
+                                (uint32_t)embd_count) != 0;
+    }
+    if (opened_batch) {
+        const bool end_ok = ds4_gpu_end_commands() != 0;
+        ok = ok && end_ok;
+    }
+    if (ok) {
+        ok = ds4_gpu_tensor_read(scratch->layer_out, 0, out, embd_bytes) != 0;
+    }
+    if (ok) {
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_FFN, t_ffn);
+    }
+
+    static bool notice_printed = false;
+    static bool fail_printed = false;
+    if (ok && !notice_printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA using Metal prompt sparse FFN batch "
+                "(shared+router+routed resident; opt-in)\n");
+        notice_printed = true;
+    } else if (!ok && !fail_printed) {
+        fprintf(stderr,
+                "ds4: warning: GLM-DSA Metal prompt sparse FFN batch failed; "
+                "falling back to per-token sparse FFN\n");
+        fail_printed = true;
+    }
+    return ok;
+}
+
+static bool glm_prompt_sparse_ffn_batch_tensor_metal(
+        ds4_gpu_tensor          *out_tensor,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const ds4_gpu_tensor    *after_attn_tensor,
+        uint32_t                 n_tok,
+        uint32_t                 il,
+        bool                     profile_router,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    if (!out_tensor || !model || !layer || !after_attn_tensor || !scratch ||
+        n_tok == 0 ||
+        glm_dsa_layer_is_dense_ffn(il) ||
+        !glm_dsa_metal_prompt_sparse_ffn_enabled(backend) ||
+        !glm_dsa_metal_prompt_sparse_ffn_batch_mode_enabled() ||
+        (profile_router && g_expert_profile.active) ||
+        glm_dsa_backend_moe_check_enabled() ||
+        !layer->ffn_norm ||
+        !layer->ffn_gate_shexp ||
+        !layer->ffn_up_shexp ||
+        !layer->ffn_down_shexp ||
+        !layer->ffn_gate_inp ||
+        !layer->ffn_gate_exps ||
+        !layer->ffn_up_exps ||
+        !layer->ffn_down_exps ||
+        layer->ffn_gate_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_up_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_down_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_gate_inp->type != DS4_TENSOR_F16 ||
+        layer->ffn_gate_shexp->ndim != 2 ||
+        layer->ffn_up_shexp->ndim != 2 ||
+        layer->ffn_down_shexp->ndim != 2 ||
+        layer->ffn_gate_inp->ndim != 2 ||
+        layer->ffn_gate_exps->ndim != 3 ||
+        layer->ffn_up_exps->ndim != 3 ||
+        layer->ffn_down_exps->ndim != 3) {
+        return false;
+    }
+
+    const uint64_t shared_dim = layer->ffn_gate_shexp->dim[1];
+    const uint64_t shared_in_dim = layer->ffn_gate_shexp->dim[0];
+    const uint64_t expert_in_dim = layer->ffn_gate_exps->dim[0];
+    const uint64_t expert_mid_dim = layer->ffn_gate_exps->dim[1];
+    const uint64_t down_in_dim = layer->ffn_down_exps->dim[0];
+    const uint64_t out_dim = layer->ffn_down_exps->dim[1];
+    const uint64_t n_total_expert = layer->ffn_gate_exps->dim[2];
+    if (shared_dim == 0 ||
+        shared_in_dim != DS4_N_EMBD ||
+        layer->ffn_up_shexp->dim[0] != shared_in_dim ||
+        layer->ffn_up_shexp->dim[1] != shared_dim ||
+        layer->ffn_down_shexp->dim[0] != shared_dim ||
+        layer->ffn_down_shexp->dim[1] != DS4_N_EMBD ||
+        layer->ffn_gate_inp->dim[0] != DS4_N_EMBD ||
+        layer->ffn_gate_inp->dim[1] != DS4_N_EXPERT ||
+        expert_in_dim != DS4_N_EMBD ||
+        layer->ffn_up_exps->dim[0] != expert_in_dim ||
+        layer->ffn_up_exps->dim[1] != expert_mid_dim ||
+        down_in_dim != expert_mid_dim ||
+        out_dim != DS4_N_EMBD ||
+        n_total_expert != DS4_N_EXPERT ||
+        layer->ffn_up_exps->dim[2] != n_total_expert ||
+        layer->ffn_down_exps->dim[2] != n_total_expert ||
+        layer->ffn_gate_exps->type != layer->ffn_up_exps->type ||
+        expert_in_dim % QK_K != 0 ||
+        expert_mid_dim % QK_K != 0 ||
+        shared_dim > UINT32_MAX ||
+        expert_in_dim > UINT32_MAX ||
+        expert_mid_dim > UINT32_MAX ||
+        out_dim > UINT32_MAX) {
+        return false;
+    }
+
+    const uint64_t gate_row_bytes = routed_expert_row_bytes(layer->ffn_gate_exps);
+    const uint64_t up_row_bytes = routed_expert_row_bytes(layer->ffn_up_exps);
+    const uint64_t down_row_bytes = routed_expert_row_bytes(layer->ffn_down_exps);
+    if (gate_row_bytes != up_row_bytes ||
+        gate_row_bytes == 0 ||
+        down_row_bytes == 0 ||
+        expert_mid_dim > UINT64_MAX / gate_row_bytes ||
+        out_dim > UINT64_MAX / down_row_bytes) {
+        return false;
+    }
+    const uint64_t gate_expert_bytes = expert_mid_dim * gate_row_bytes;
+    const uint64_t down_expert_bytes = out_dim * down_row_bytes;
+
+    const uint64_t embd_count = (uint64_t)n_tok * DS4_N_EMBD;
+    const uint64_t shared_count = (uint64_t)n_tok * shared_dim;
+    const uint64_t router_count = (uint64_t)n_tok * DS4_N_EXPERT;
+    const uint64_t selected_count = (uint64_t)n_tok * DS4_N_EXPERT_USED;
+    if (embd_count > UINT32_MAX ||
+        shared_count > UINT32_MAX ||
+        selected_count > UINT64_MAX / expert_mid_dim ||
+        selected_count > UINT64_MAX / out_dim) {
+        return false;
+    }
+    const uint64_t moe_mid_count = selected_count * expert_mid_dim;
+    const uint64_t moe_down_count = selected_count * out_dim;
+    if (moe_mid_count > UINT64_MAX / sizeof(float) ||
+        moe_down_count > UINT64_MAX / sizeof(float) ||
+        embd_count > UINT64_MAX / sizeof(float) ||
+        shared_count > UINT64_MAX / sizeof(float) ||
+        router_count > UINT64_MAX / sizeof(float) ||
+        selected_count > UINT64_MAX / sizeof(float) ||
+        selected_count > UINT64_MAX / sizeof(int32_t)) {
+        return false;
+    }
+
+    const uint64_t embd_bytes = embd_count * sizeof(float);
+    const uint64_t shared_bytes = shared_count * sizeof(float);
+    const uint64_t router_bytes = router_count * sizeof(float);
+    const uint64_t selected_bytes = selected_count * sizeof(int32_t);
+    const uint64_t weights_bytes = selected_count * sizeof(float);
+    const uint64_t moe_mid_bytes = moe_mid_count * sizeof(float);
+    const uint64_t moe_down_bytes = moe_down_count * sizeof(float);
+    if (ds4_gpu_tensor_bytes(after_attn_tensor) < embd_bytes ||
+        ds4_gpu_tensor_bytes(out_tensor) < embd_bytes) {
+        return false;
+    }
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_norm,
+                                   &scratch->ffn_norm_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_gate,
+                                   &scratch->ffn_gate_bytes,
+                                   shared_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_up,
+                                   &scratch->ffn_up_bytes,
+                                   shared_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_mid,
+                                   &scratch->ffn_mid_bytes,
+                                   shared_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_out,
+                                   &scratch->ffn_out_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_out,
+                                   &scratch->moe_out_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->dst0,
+                                   &scratch->dst0_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->router_logits,
+                                   &scratch->router_logits_bytes,
+                                   router_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->router_probs,
+                                   &scratch->router_probs_bytes,
+                                   router_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_selected,
+                                   &scratch->moe_selected_bytes,
+                                   selected_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_weights,
+                                   &scratch->moe_weights_bytes,
+                                   weights_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_gate,
+                                   &scratch->moe_gate_bytes,
+                                   moe_mid_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_up,
+                                   &scratch->moe_up_bytes,
+                                   moe_mid_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_mid,
+                                   &scratch->moe_mid_bytes,
+                                   moe_mid_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_down,
+                                   &scratch->moe_down_bytes,
+                                   moe_down_bytes);
+    if (!ok) return false;
+
+    const int owns_batch = ds4_gpu_commands_active() == 0;
+    bool opened_batch = false;
+    if (owns_batch) {
+        if (ds4_gpu_begin_commands() == 0) return false;
+        opened_batch = true;
+    }
+
+    const double t_ffn = glm_dsa_stage_profile_begin();
+    ok = ds4_gpu_rms_norm_weight_rows_tensor(scratch->ffn_norm,
+                                             after_attn_tensor,
+                                             model->map,
+                                             model->size,
+                                             layer->ffn_norm->abs_offset,
+                                             DS4_N_EMBD,
+                                             n_tok,
+                                             DS4_RMS_EPS) != 0 &&
+         ds4_gpu_matmul_q8_0_tensor(scratch->ffn_gate,
+                                    model->map,
+                                    model->size,
+                                    layer->ffn_gate_shexp->abs_offset,
+                                    DS4_N_EMBD,
+                                    shared_dim,
+                                    scratch->ffn_norm,
+                                    n_tok) != 0 &&
+         ds4_gpu_matmul_q8_0_tensor(scratch->ffn_up,
+                                    model->map,
+                                    model->size,
+                                    layer->ffn_up_shexp->abs_offset,
+                                    DS4_N_EMBD,
+                                    shared_dim,
+                                    scratch->ffn_norm,
+                                    n_tok) != 0 &&
+         ds4_gpu_swiglu_tensor(scratch->ffn_mid,
+                               scratch->ffn_gate,
+                               scratch->ffn_up,
+                               (uint32_t)shared_count,
+                               0.0f,
+                               1.0f) != 0 &&
+         ds4_gpu_matmul_q8_0_tensor(scratch->ffn_out,
+                                    model->map,
+                                    model->size,
+                                    layer->ffn_down_shexp->abs_offset,
+                                    shared_dim,
+                                    DS4_N_EMBD,
+                                    scratch->ffn_mid,
+                                    n_tok) != 0 &&
+         ds4_gpu_matmul_f16_tensor(scratch->router_logits,
+                                   model->map,
+                                   model->size,
+                                   layer->ffn_gate_inp->abs_offset,
+                                   DS4_N_EMBD,
+                                   DS4_N_EXPERT,
+                                   scratch->ffn_norm,
+                                   n_tok) != 0 &&
+         ds4_gpu_glm_router_select_batch_tensor(
+                 scratch->moe_selected,
+                 scratch->moe_weights,
+                 scratch->router_probs,
+                 model->map,
+                 model->size,
+                 layer->ffn_exp_probs_b ? layer->ffn_exp_probs_b->abs_offset : 0,
+                 DS4_N_EXPERT,
+                 DS4_N_EXPERT_USED,
+                 DS4_EXPERT_WEIGHT_SCALE,
+                 layer->ffn_exp_probs_b != NULL,
+                 scratch->router_logits,
+                 n_tok) != 0;
+    bool mid_is_f16 = false;
+    if (ok) {
+        ok = ds4_gpu_routed_moe_batch_tensor(scratch->moe_out,
+                                             scratch->moe_gate,
+                                             scratch->moe_up,
+                                             scratch->moe_mid,
+                                             scratch->moe_down,
+                                             model->map,
+                                             model->size,
+                                             layer->ffn_gate_exps->abs_offset,
+                                             layer->ffn_up_exps->abs_offset,
+                                             layer->ffn_down_exps->abs_offset,
+                                             layer->ffn_gate_exps->type,
+                                             layer->ffn_down_exps->type,
+                                             gate_expert_bytes,
+                                             gate_row_bytes,
+                                             down_expert_bytes,
+                                             down_row_bytes,
+                                             (uint32_t)expert_in_dim,
+                                             (uint32_t)expert_mid_dim,
+                                             (uint32_t)out_dim,
+                                             scratch->moe_selected,
+                                             scratch->moe_weights,
+                                             DS4_N_EXPERT,
+                                             DS4_N_EXPERT_USED,
+                                             0.0f,
+                                             scratch->ffn_norm,
+                                             il,
+                                             n_tok,
+                                             &mid_is_f16) != 0;
+    }
+    (void)mid_is_f16;
+    if (ok) {
+        ok = ds4_gpu_add_tensor(scratch->dst0,
+                                scratch->ffn_out,
+                                scratch->moe_out,
+                                (uint32_t)embd_count) != 0 &&
+             ds4_gpu_add_tensor(out_tensor,
+                                after_attn_tensor,
+                                scratch->dst0,
+                                (uint32_t)embd_count) != 0;
+    }
+    if (opened_batch) {
+        const bool end_ok = ds4_gpu_end_commands() != 0;
+        ok = ok && end_ok;
+    }
+    if (ok) {
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_FFN, t_ffn);
+    }
+
+    static bool notice_printed = false;
+    static bool fail_printed = false;
+    if (ok && !notice_printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA using Metal prompt sparse FFN batch resident "
+                "(no FFN input upload; opt-in)\n");
+        notice_printed = true;
+    } else if (!ok && !fail_printed) {
+        fprintf(stderr,
+                "ds4: warning: GLM-DSA Metal prompt sparse FFN batch resident failed\n");
+        fail_printed = true;
+    }
+    return ok;
+}
+
+static bool glm_prompt_dense_ffn_batch_metal_check(
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const float             *after_attn,
+        const float             *gpu_final,
+        uint32_t                 n_tok,
+        uint32_t                 il,
+        uint64_t                 hidden,
+        glm_dsa_gpu_scratch     *scratch);
+#endif
+
+static bool glm_prompt_dense_ffn_batch_metal(
+        float                   *out,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const float             *after_attn,
+        uint32_t                 n_tok,
+        uint32_t                 il,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+#ifndef DS4_NO_GPU
+    if (!out || !model || !layer || !after_attn || !scratch || n_tok == 0 ||
+        !glm_dsa_layer_is_dense_ffn(il) ||
+        !glm_dsa_metal_prompt_dense_ffn_enabled(backend) ||
+        !layer->ffn_norm ||
+        !layer->glm_ffn_gate ||
+        !layer->glm_ffn_up ||
+        !layer->glm_ffn_down ||
+        layer->glm_ffn_gate->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_ffn_up->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_ffn_down->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_ffn_gate->ndim != 2 ||
+        layer->glm_ffn_up->ndim != 2 ||
+        layer->glm_ffn_down->ndim != 2) {
+        return false;
+    }
+
+    const uint64_t hidden = layer->glm_ffn_gate->dim[1];
+    const uint64_t in_dim = layer->glm_ffn_gate->dim[0];
+    if (in_dim != DS4_N_EMBD ||
+        layer->glm_ffn_up->dim[0] != in_dim ||
+        layer->glm_ffn_up->dim[1] != hidden ||
+        layer->glm_ffn_down->dim[0] != hidden ||
+        layer->glm_ffn_down->dim[1] != DS4_N_EMBD ||
+        hidden == 0 ||
+        hidden > UINT32_MAX ||
+        (uint64_t)n_tok > UINT64_MAX / DS4_N_EMBD ||
+        (uint64_t)n_tok > UINT64_MAX / hidden) {
+        return false;
+    }
+
+    const uint64_t embd_count = (uint64_t)n_tok * DS4_N_EMBD;
+    const uint64_t hidden_count = (uint64_t)n_tok * hidden;
+    if (embd_count > UINT32_MAX ||
+        hidden_count > UINT32_MAX ||
+        embd_count > UINT64_MAX / sizeof(float) ||
+        hidden_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+
+    const uint64_t embd_bytes = embd_count * sizeof(float);
+    const uint64_t hidden_bytes = hidden_count * sizeof(float);
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->after_attn,
+                                   &scratch->after_attn_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_norm,
+                                   &scratch->ffn_norm_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_gate,
+                                   &scratch->ffn_gate_bytes,
+                                   hidden_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_up,
+                                   &scratch->ffn_up_bytes,
+                                   hidden_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_mid,
+                                   &scratch->ffn_mid_bytes,
+                                   hidden_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_out,
+                                   &scratch->ffn_out_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->layer_out,
+                                   &scratch->layer_out_bytes,
+                                   embd_bytes) &&
+        ds4_gpu_tensor_write(scratch->after_attn, 0, after_attn, embd_bytes) != 0;
+    if (!ok) return false;
+
+    const int owns_batch = ds4_gpu_commands_active() == 0;
+    bool opened_batch = false;
+    if (owns_batch) {
+        if (ds4_gpu_begin_commands() == 0) return false;
+        opened_batch = true;
+    }
+
+    const double t_ffn = glm_dsa_stage_profile_begin();
+    const bool tokenwise =
+        glm_dsa_metal_prompt_dense_ffn_tokenwise_enabled() ||
+        !glm_dsa_metal_prompt_dense_ffn_batch_mode_enabled();
+    if (tokenwise) {
+        const uint64_t embd_row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+        const uint64_t hidden_row_bytes = hidden * sizeof(float);
+        for (uint32_t t = 0; ok && t < n_tok; t++) {
+            const uint64_t embd_off = (uint64_t)t * embd_row_bytes;
+            const uint64_t hidden_off = (uint64_t)t * hidden_row_bytes;
+            ds4_gpu_tensor *after_view = ds4_gpu_tensor_view(scratch->after_attn,
+                                                             embd_off,
+                                                             embd_row_bytes);
+            ds4_gpu_tensor *norm_view = ds4_gpu_tensor_view(scratch->ffn_norm,
+                                                            embd_off,
+                                                            embd_row_bytes);
+            ds4_gpu_tensor *gate_view = ds4_gpu_tensor_view(scratch->ffn_gate,
+                                                            hidden_off,
+                                                            hidden_row_bytes);
+            ds4_gpu_tensor *up_view = ds4_gpu_tensor_view(scratch->ffn_up,
+                                                          hidden_off,
+                                                          hidden_row_bytes);
+            ds4_gpu_tensor *mid_view = ds4_gpu_tensor_view(scratch->ffn_mid,
+                                                           hidden_off,
+                                                           hidden_row_bytes);
+            ds4_gpu_tensor *down_view = ds4_gpu_tensor_view(scratch->ffn_out,
+                                                            embd_off,
+                                                            embd_row_bytes);
+            ds4_gpu_tensor *out_view = ds4_gpu_tensor_view(scratch->layer_out,
+                                                           embd_off,
+                                                           embd_row_bytes);
+            ok = after_view && norm_view && gate_view && up_view &&
+                 mid_view && down_view && out_view;
+            if (ok) {
+                ok = ds4_gpu_rms_norm_weight_tensor(norm_view,
+                                                    after_view,
+                                                    model->map,
+                                                    model->size,
+                                                    layer->ffn_norm->abs_offset,
+                                                    DS4_N_EMBD,
+                                                    DS4_RMS_EPS) != 0 &&
+                     ds4_gpu_matmul_q8_0_tensor(gate_view,
+                                                model->map,
+                                                model->size,
+                                                layer->glm_ffn_gate->abs_offset,
+                                                DS4_N_EMBD,
+                                                hidden,
+                                                norm_view,
+                                                1) != 0 &&
+                     ds4_gpu_matmul_q8_0_tensor(up_view,
+                                                model->map,
+                                                model->size,
+                                                layer->glm_ffn_up->abs_offset,
+                                                DS4_N_EMBD,
+                                                hidden,
+                                                norm_view,
+                                                1) != 0 &&
+                     ds4_gpu_swiglu_tensor(mid_view,
+                                           gate_view,
+                                           up_view,
+                                           (uint32_t)hidden,
+                                           0.0f,
+                                           1.0f) != 0 &&
+                     ds4_gpu_matmul_q8_0_tensor(down_view,
+                                                model->map,
+                                                model->size,
+                                                layer->glm_ffn_down->abs_offset,
+                                                hidden,
+                                                DS4_N_EMBD,
+                                                mid_view,
+                                                1) != 0 &&
+                     ds4_gpu_add_tensor(out_view,
+                                        after_view,
+                                        down_view,
+                                        DS4_N_EMBD) != 0;
+            }
+            ds4_gpu_tensor_free(out_view);
+            ds4_gpu_tensor_free(down_view);
+            ds4_gpu_tensor_free(mid_view);
+            ds4_gpu_tensor_free(up_view);
+            ds4_gpu_tensor_free(gate_view);
+            ds4_gpu_tensor_free(norm_view);
+            ds4_gpu_tensor_free(after_view);
+        }
+    } else {
+        ok = ds4_gpu_rms_norm_weight_rows_tensor(scratch->ffn_norm,
+                                                 scratch->after_attn,
+                                                 model->map,
+                                                 model->size,
+                                                 layer->ffn_norm->abs_offset,
+                                                 DS4_N_EMBD,
+                                                 n_tok,
+                                                 DS4_RMS_EPS) != 0 &&
+             ds4_gpu_matmul_q8_0_tensor(scratch->ffn_gate,
+                                        model->map,
+                                        model->size,
+                                        layer->glm_ffn_gate->abs_offset,
+                                        DS4_N_EMBD,
+                                        hidden,
+                                        scratch->ffn_norm,
+                                        n_tok) != 0 &&
+             ds4_gpu_matmul_q8_0_tensor(scratch->ffn_up,
+                                        model->map,
+                                        model->size,
+                                        layer->glm_ffn_up->abs_offset,
+                                        DS4_N_EMBD,
+                                        hidden,
+                                        scratch->ffn_norm,
+                                        n_tok) != 0 &&
+             ds4_gpu_swiglu_tensor(scratch->ffn_mid,
+                                   scratch->ffn_gate,
+                                   scratch->ffn_up,
+                                   (uint32_t)hidden_count,
+                                   0.0f,
+                                   1.0f) != 0 &&
+             ds4_gpu_matmul_q8_0_tensor(scratch->ffn_out,
+                                        model->map,
+                                        model->size,
+                                        layer->glm_ffn_down->abs_offset,
+                                        hidden,
+                                        DS4_N_EMBD,
+                                        scratch->ffn_mid,
+                                        n_tok) != 0 &&
+             ds4_gpu_add_tensor(scratch->layer_out,
+                                scratch->after_attn,
+                                scratch->ffn_out,
+                                (uint32_t)embd_count) != 0;
+    }
+    if (opened_batch) {
+        const bool end_ok = ds4_gpu_end_commands() != 0;
+        ok = ok && end_ok;
+    }
+    if (ok && glm_dsa_metal_prompt_dense_ffn_check_enabled()) {
+        float *check_final = xmalloc((size_t)embd_count * sizeof(check_final[0]));
+        ok = ds4_gpu_tensor_read(scratch->layer_out, 0, check_final, embd_bytes) != 0;
+        if (!ok) {
+            free(check_final);
+        } else {
+        ok = glm_prompt_dense_ffn_batch_metal_check(model,
+                                                    layer,
+                                                    after_attn,
+                                                        check_final,
+                                                    n_tok,
+                                                    il,
+                                                    hidden,
+                                                    scratch);
+            free(check_final);
+        }
+    }
+    if (ok) {
+        ok = ds4_gpu_tensor_read(scratch->layer_out, 0, out, embd_bytes) != 0;
+    }
+    if (ok) {
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_DENSE_FFN, t_ffn);
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_FFN, t_ffn);
+    }
+
+    static bool notice_printed = false;
+    static bool fail_printed = false;
+    if (ok && !notice_printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA using Metal prompt dense FFN %s "
+                "(norm/gate/up/swiglu/down resident; opt-in)\n",
+                tokenwise ? "tokenwise" : "batch");
+        notice_printed = true;
+    } else if (!ok && !fail_printed) {
+        fprintf(stderr,
+                "ds4: warning: GLM-DSA Metal prompt dense FFN batch failed; "
+                "falling back to per-token FFN\n");
+        fail_printed = true;
+    }
+    return ok;
+#else
+    (void)out;
+    (void)model;
+    (void)layer;
+    (void)after_attn;
+    (void)n_tok;
+    (void)il;
+    (void)backend;
+    (void)scratch;
+    return false;
+#endif
+}
+
+#ifndef DS4_NO_GPU
+static bool glm_prompt_dense_ffn_batch_metal_check(
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const float             *after_attn,
+        const float             *gpu_final,
+        uint32_t                 n_tok,
+        uint32_t                 il,
+        uint64_t                 hidden,
+        glm_dsa_gpu_scratch     *scratch) {
+    if (!model || !layer || !after_attn || !gpu_final || !scratch || n_tok == 0) {
+        return !glm_dsa_metal_prompt_dense_ffn_check_fatal_enabled();
+    }
+
+    const uint64_t embd_count = (uint64_t)n_tok * DS4_N_EMBD;
+    const uint64_t hidden_count = (uint64_t)n_tok * hidden;
+    if (hidden == 0 ||
+        embd_count > UINT64_MAX / sizeof(float) ||
+        hidden_count > UINT64_MAX / sizeof(float)) {
+        return !glm_dsa_metal_prompt_dense_ffn_check_fatal_enabled();
+    }
+
+    const uint64_t embd_bytes = embd_count * sizeof(float);
+    const uint64_t hidden_bytes = hidden_count * sizeof(float);
+    float *ref_norm = xmalloc((size_t)embd_count * sizeof(ref_norm[0]));
+    float *ref_gate = xmalloc((size_t)hidden_count * sizeof(ref_gate[0]));
+    float *ref_up = xmalloc((size_t)hidden_count * sizeof(ref_up[0]));
+    float *ref_mid = xmalloc((size_t)hidden_count * sizeof(ref_mid[0]));
+    float *ref_down = xmalloc((size_t)embd_count * sizeof(ref_down[0]));
+    float *ref_final = xmalloc((size_t)embd_count * sizeof(ref_final[0]));
+    float *gpu_norm = xmalloc((size_t)embd_count * sizeof(gpu_norm[0]));
+    float *gpu_gate = xmalloc((size_t)hidden_count * sizeof(gpu_gate[0]));
+    float *gpu_up = xmalloc((size_t)hidden_count * sizeof(gpu_up[0]));
+    float *gpu_mid = xmalloc((size_t)hidden_count * sizeof(gpu_mid[0]));
+    float *gpu_down = xmalloc((size_t)embd_count * sizeof(gpu_down[0]));
+
+    bool ok =
+        ds4_gpu_tensor_read(scratch->ffn_norm, 0, gpu_norm, embd_bytes) != 0 &&
+        ds4_gpu_tensor_read(scratch->ffn_gate, 0, gpu_gate, hidden_bytes) != 0 &&
+        ds4_gpu_tensor_read(scratch->ffn_up, 0, gpu_up, hidden_bytes) != 0 &&
+        ds4_gpu_tensor_read(scratch->ffn_mid, 0, gpu_mid, hidden_bytes) != 0 &&
+        ds4_gpu_tensor_read(scratch->ffn_out, 0, gpu_down, embd_bytes) != 0;
+
+    if (ok) {
+        for (uint32_t t = 0; t < n_tok; t++) {
+            const float *x = after_attn + (uint64_t)t * DS4_N_EMBD;
+            float *norm = ref_norm + (uint64_t)t * DS4_N_EMBD;
+            float *gate = ref_gate + (uint64_t)t * hidden;
+            float *up = ref_up + (uint64_t)t * hidden;
+            float *mid = ref_mid + (uint64_t)t * hidden;
+            float *down = ref_down + (uint64_t)t * DS4_N_EMBD;
+            float *final = ref_final + (uint64_t)t * DS4_N_EMBD;
+
+            rms_norm_weight(norm,
+                            x,
+                            tensor_data(model, layer->ffn_norm),
+                            DS4_N_EMBD,
+                            DS4_RMS_EPS);
+            matvec_q8_0(gate, model, layer->glm_ffn_gate, norm);
+            matvec_q8_0(up, model, layer->glm_ffn_up, norm);
+            swiglu(mid, gate, up, hidden, 0.0f);
+            matvec_q8_0(down, model, layer->glm_ffn_down, mid);
+            for (uint32_t i = 0; i < DS4_N_EMBD; i++) final[i] = x[i] + down[i];
+        }
+
+        const float norm_max = max_abs_diff(ref_norm, gpu_norm, embd_count);
+        const float gate_max = max_abs_diff(ref_gate, gpu_gate, hidden_count);
+        const float up_max = max_abs_diff(ref_up, gpu_up, hidden_count);
+        const float mid_max = max_abs_diff(ref_mid, gpu_mid, hidden_count);
+        const float down_max = max_abs_diff(ref_down, gpu_down, embd_count);
+        const float final_max = max_abs_diff(ref_final, gpu_final, embd_count);
+        const float norm_rms = rms_abs_diff(ref_norm, gpu_norm, embd_count);
+        const float gate_rms = rms_abs_diff(ref_gate, gpu_gate, hidden_count);
+        const float up_rms = rms_abs_diff(ref_up, gpu_up, hidden_count);
+        const float mid_rms = rms_abs_diff(ref_mid, gpu_mid, hidden_count);
+        const float down_rms = rms_abs_diff(ref_down, gpu_down, embd_count);
+        const float final_rms = rms_abs_diff(ref_final, gpu_final, embd_count);
+        float worst = norm_max;
+        if (gate_max > worst) worst = gate_max;
+        if (up_max > worst) worst = up_max;
+        if (mid_max > worst) worst = mid_max;
+        if (down_max > worst) worst = down_max;
+        if (final_max > worst) worst = final_max;
+
+        const float tol = glm_dsa_metal_prompt_dense_ffn_check_tolerance();
+        static uint32_t printed;
+        const uint32_t limit =
+            glm_dsa_env_u32_cap("DS4_GLM_DSA_PROMPT_DENSE_FFN_CHECK_MAX_PRINTS",
+                                16u,
+                                1024u);
+        const bool fatal = glm_dsa_metal_prompt_dense_ffn_check_fatal_enabled();
+        if (printed < limit || (fatal && worst > tol)) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA prompt dense FFN check layer=%u tok=%u "
+                    "max norm=%g gate=%g up=%g mid=%g down=%g final=%g "
+                    "rms norm=%g gate=%g up=%g mid=%g down=%g final=%g tol=%g\n",
+                    il,
+                    n_tok,
+                    norm_max,
+                    gate_max,
+                    up_max,
+                    mid_max,
+                    down_max,
+                    final_max,
+                    norm_rms,
+                    gate_rms,
+                    up_rms,
+                    mid_rms,
+                    down_rms,
+                    final_rms,
+                    tol);
+            printed++;
+        }
+        ok = !fatal || worst <= tol;
+    } else {
+        static bool read_warned;
+        if (!read_warned) {
+            fprintf(stderr,
+                    "ds4: warning: GLM-DSA prompt dense FFN batch check readback failed\n");
+            read_warned = true;
+        }
+        ok = !glm_dsa_metal_prompt_dense_ffn_check_fatal_enabled();
+    }
+
+    free(gpu_down);
+    free(gpu_mid);
+    free(gpu_up);
+    free(gpu_gate);
+    free(gpu_norm);
+    free(ref_final);
+    free(ref_down);
+    free(ref_mid);
+    free(ref_up);
+    free(ref_gate);
+    free(ref_norm);
+    return ok;
+}
+#endif
+
+#ifndef DS4_NO_GPU
+static bool glm_prompt_dense_ffn_tensor_metal(
+        ds4_gpu_tensor          *out_tensor,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const ds4_gpu_tensor    *after_attn_tensor,
+        uint32_t                 n_tok,
+        uint32_t                 il,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    if (!out_tensor || !model || !layer || !after_attn_tensor || !scratch ||
+        n_tok == 0 ||
+        !glm_dsa_layer_is_dense_ffn(il) ||
+        !glm_dsa_metal_prompt_dense_ffn_enabled(backend) ||
+        !layer->ffn_norm ||
+        !layer->glm_ffn_gate ||
+        !layer->glm_ffn_up ||
+        !layer->glm_ffn_down ||
+        layer->glm_ffn_gate->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_ffn_up->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_ffn_down->type != DS4_TENSOR_Q8_0 ||
+        layer->glm_ffn_gate->ndim != 2 ||
+        layer->glm_ffn_up->ndim != 2 ||
+        layer->glm_ffn_down->ndim != 2) {
+        return false;
+    }
+
+    const uint64_t hidden = layer->glm_ffn_gate->dim[1];
+    const uint64_t in_dim = layer->glm_ffn_gate->dim[0];
+    if (in_dim != DS4_N_EMBD ||
+        layer->glm_ffn_up->dim[0] != in_dim ||
+        layer->glm_ffn_up->dim[1] != hidden ||
+        layer->glm_ffn_down->dim[0] != hidden ||
+        layer->glm_ffn_down->dim[1] != DS4_N_EMBD ||
+        hidden == 0 ||
+        hidden > UINT32_MAX ||
+        (uint64_t)n_tok > UINT64_MAX / DS4_N_EMBD ||
+        (uint64_t)n_tok > UINT64_MAX / hidden) {
+        return false;
+    }
+
+    const uint64_t embd_count = (uint64_t)n_tok * DS4_N_EMBD;
+    const uint64_t hidden_count = (uint64_t)n_tok * hidden;
+    if (embd_count > UINT32_MAX ||
+        hidden_count > UINT32_MAX ||
+        embd_count > UINT64_MAX / sizeof(float) ||
+        hidden_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+
+    const uint64_t embd_bytes = embd_count * sizeof(float);
+    const uint64_t hidden_bytes = hidden_count * sizeof(float);
+    if (ds4_gpu_tensor_bytes(after_attn_tensor) < embd_bytes ||
+        ds4_gpu_tensor_bytes(out_tensor) < embd_bytes) {
+        return false;
+    }
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_norm,
+                                   &scratch->ffn_norm_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_gate,
+                                   &scratch->ffn_gate_bytes,
+                                   hidden_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_up,
+                                   &scratch->ffn_up_bytes,
+                                   hidden_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_mid,
+                                   &scratch->ffn_mid_bytes,
+                                   hidden_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_out,
+                                   &scratch->ffn_out_bytes,
+                                   embd_bytes);
+    if (!ok) return false;
+
+    const double t_ffn = glm_dsa_stage_profile_begin();
+    const bool tokenwise =
+        glm_dsa_metal_prompt_dense_ffn_tokenwise_enabled() ||
+        !glm_dsa_metal_prompt_dense_ffn_batch_mode_enabled();
+    const int owns_batch = ds4_gpu_commands_active() == 0;
+    bool opened_batch = false;
+    if (owns_batch) {
+        if (ds4_gpu_begin_commands() == 0) return false;
+        opened_batch = true;
+    }
+
+    if (tokenwise) {
+        const uint64_t embd_row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+        const uint64_t hidden_row_bytes = hidden * sizeof(float);
+        for (uint32_t t = 0; ok && t < n_tok; t++) {
+            const uint64_t embd_off = (uint64_t)t * embd_row_bytes;
+            const uint64_t hidden_off = (uint64_t)t * hidden_row_bytes;
+            ds4_gpu_tensor *after_view = ds4_gpu_tensor_view(after_attn_tensor,
+                                                             embd_off,
+                                                             embd_row_bytes);
+            ds4_gpu_tensor *norm_view = ds4_gpu_tensor_view(scratch->ffn_norm,
+                                                            embd_off,
+                                                            embd_row_bytes);
+            ds4_gpu_tensor *gate_view = ds4_gpu_tensor_view(scratch->ffn_gate,
+                                                            hidden_off,
+                                                            hidden_row_bytes);
+            ds4_gpu_tensor *up_view = ds4_gpu_tensor_view(scratch->ffn_up,
+                                                          hidden_off,
+                                                          hidden_row_bytes);
+            ds4_gpu_tensor *mid_view = ds4_gpu_tensor_view(scratch->ffn_mid,
+                                                           hidden_off,
+                                                           hidden_row_bytes);
+            ds4_gpu_tensor *down_view = ds4_gpu_tensor_view(scratch->ffn_out,
+                                                            embd_off,
+                                                            embd_row_bytes);
+            ds4_gpu_tensor *out_view = ds4_gpu_tensor_view(out_tensor,
+                                                           embd_off,
+                                                           embd_row_bytes);
+            ok = after_view && norm_view && gate_view && up_view &&
+                 mid_view && down_view && out_view;
+            if (ok) {
+                ok = ds4_gpu_rms_norm_weight_tensor(norm_view,
+                                                    after_view,
+                                                    model->map,
+                                                    model->size,
+                                                    layer->ffn_norm->abs_offset,
+                                                    DS4_N_EMBD,
+                                                    DS4_RMS_EPS) != 0 &&
+                     ds4_gpu_matmul_q8_0_tensor(gate_view,
+                                                model->map,
+                                                model->size,
+                                                layer->glm_ffn_gate->abs_offset,
+                                                DS4_N_EMBD,
+                                                hidden,
+                                                norm_view,
+                                                1) != 0 &&
+                     ds4_gpu_matmul_q8_0_tensor(up_view,
+                                                model->map,
+                                                model->size,
+                                                layer->glm_ffn_up->abs_offset,
+                                                DS4_N_EMBD,
+                                                hidden,
+                                                norm_view,
+                                                1) != 0 &&
+                     ds4_gpu_swiglu_tensor(mid_view,
+                                           gate_view,
+                                           up_view,
+                                           (uint32_t)hidden,
+                                           0.0f,
+                                           1.0f) != 0 &&
+                     ds4_gpu_matmul_q8_0_tensor(down_view,
+                                                model->map,
+                                                model->size,
+                                                layer->glm_ffn_down->abs_offset,
+                                                hidden,
+                                                DS4_N_EMBD,
+                                                mid_view,
+                                                1) != 0 &&
+                     ds4_gpu_add_tensor(out_view,
+                                        after_view,
+                                        down_view,
+                                        DS4_N_EMBD) != 0;
+            }
+            ds4_gpu_tensor_free(out_view);
+            ds4_gpu_tensor_free(down_view);
+            ds4_gpu_tensor_free(mid_view);
+            ds4_gpu_tensor_free(up_view);
+            ds4_gpu_tensor_free(gate_view);
+            ds4_gpu_tensor_free(norm_view);
+            ds4_gpu_tensor_free(after_view);
+        }
+    } else {
+        ok = ds4_gpu_rms_norm_weight_rows_tensor(scratch->ffn_norm,
+                                                 after_attn_tensor,
+                                                 model->map,
+                                                 model->size,
+                                                 layer->ffn_norm->abs_offset,
+                                                 DS4_N_EMBD,
+                                                 n_tok,
+                                                 DS4_RMS_EPS) != 0 &&
+             ds4_gpu_matmul_q8_0_tensor(scratch->ffn_gate,
+                                        model->map,
+                                        model->size,
+                                        layer->glm_ffn_gate->abs_offset,
+                                        DS4_N_EMBD,
+                                        hidden,
+                                        scratch->ffn_norm,
+                                        n_tok) != 0 &&
+             ds4_gpu_matmul_q8_0_tensor(scratch->ffn_up,
+                                        model->map,
+                                        model->size,
+                                        layer->glm_ffn_up->abs_offset,
+                                        DS4_N_EMBD,
+                                        hidden,
+                                        scratch->ffn_norm,
+                                        n_tok) != 0 &&
+             ds4_gpu_swiglu_tensor(scratch->ffn_mid,
+                                   scratch->ffn_gate,
+                                   scratch->ffn_up,
+                                   (uint32_t)hidden_count,
+                                   0.0f,
+                                   1.0f) != 0 &&
+             ds4_gpu_matmul_q8_0_tensor(scratch->ffn_out,
+                                        model->map,
+                                        model->size,
+                                        layer->glm_ffn_down->abs_offset,
+                                        hidden,
+                                        DS4_N_EMBD,
+                                        scratch->ffn_mid,
+                                        n_tok) != 0 &&
+             ds4_gpu_add_tensor(out_tensor,
+                                after_attn_tensor,
+                                scratch->ffn_out,
+                                (uint32_t)embd_count) != 0;
+    }
+    if (opened_batch) {
+        const bool end_ok = ds4_gpu_end_commands() != 0;
+        ok = ok && end_ok;
+    }
+    if (ok) {
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_DENSE_FFN, t_ffn);
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_FFN, t_ffn);
+        static bool notice_printed = false;
+        if (!notice_printed) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA using Metal prompt dense FFN resident "
+                    "(no FFN input upload; opt-in)\n");
+            notice_printed = true;
+        }
+    }
+    return ok;
+}
+#endif
+
+#ifndef DS4_NO_GPU
+static bool glm_prompt_sparse_ffn_tokenwise_tensor_metal(
+        ds4_gpu_tensor          *out_tensor,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const ds4_gpu_tensor    *after_attn_tensor,
+        uint32_t                 n_tok,
+        uint32_t                 il,
+        bool                     profile_router,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    if (!out_tensor || !model || !layer || !after_attn_tensor || !scratch ||
+        n_tok == 0 ||
+        glm_dsa_layer_is_dense_ffn(il) ||
+        !glm_dsa_metal_prompt_sparse_ffn_enabled(backend) ||
+        glm_dsa_metal_prompt_sparse_ffn_batch_mode_enabled() ||
+        (profile_router && g_expert_profile.active) ||
+        glm_dsa_backend_moe_check_enabled() ||
+        !layer->ffn_norm ||
+        !layer->ffn_gate_shexp ||
+        !layer->ffn_up_shexp ||
+        !layer->ffn_down_shexp ||
+        !layer->ffn_gate_inp ||
+        !layer->ffn_gate_exps ||
+        !layer->ffn_up_exps ||
+        !layer->ffn_down_exps ||
+        layer->ffn_gate_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_up_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_down_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_gate_inp->type != DS4_TENSOR_F16 ||
+        layer->ffn_gate_shexp->ndim != 2 ||
+        layer->ffn_up_shexp->ndim != 2 ||
+        layer->ffn_down_shexp->ndim != 2 ||
+        layer->ffn_gate_inp->ndim != 2) {
+        return false;
+    }
+
+    const uint64_t shared_dim = layer->ffn_gate_shexp->dim[1];
+    if (shared_dim == 0 ||
+        shared_dim > UINT32_MAX ||
+        layer->ffn_gate_shexp->dim[0] != DS4_N_EMBD ||
+        layer->ffn_up_shexp->dim[0] != DS4_N_EMBD ||
+        layer->ffn_up_shexp->dim[1] != shared_dim ||
+        layer->ffn_down_shexp->dim[0] != shared_dim ||
+        layer->ffn_down_shexp->dim[1] != DS4_N_EMBD ||
+        layer->ffn_gate_inp->dim[0] != DS4_N_EMBD ||
+        layer->ffn_gate_inp->dim[1] != DS4_N_EXPERT) {
+        return false;
+    }
+
+    const uint64_t embd_count = (uint64_t)n_tok * DS4_N_EMBD;
+    const uint64_t shared_count = (uint64_t)n_tok * shared_dim;
+    if (embd_count > UINT32_MAX ||
+        shared_count > UINT32_MAX ||
+        embd_count > UINT64_MAX / sizeof(float) ||
+        shared_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+
+    const uint64_t embd_bytes = embd_count * sizeof(float);
+    const uint64_t shared_bytes = shared_count * sizeof(float);
+    if (ds4_gpu_tensor_bytes(after_attn_tensor) < embd_bytes ||
+        ds4_gpu_tensor_bytes(out_tensor) < embd_bytes) {
+        return false;
+    }
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_norm,
+                                   &scratch->ffn_norm_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_gate,
+                                   &scratch->ffn_gate_bytes,
+                                   shared_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_up,
+                                   &scratch->ffn_up_bytes,
+                                   shared_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_mid,
+                                   &scratch->ffn_mid_bytes,
+                                   shared_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->ffn_out,
+                                   &scratch->ffn_out_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->moe_out,
+                                   &scratch->moe_out_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->dst0,
+                                   &scratch->dst0_bytes,
+                                   embd_bytes);
+    if (!ok) return false;
+
+    const int owns_batch = ds4_gpu_commands_active() == 0;
+    bool opened_batch = false;
+    if (owns_batch) {
+        if (ds4_gpu_begin_commands() == 0) return false;
+        opened_batch = true;
+    }
+
+    const double t_ffn = glm_dsa_stage_profile_begin();
+    const uint64_t embd_row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+    const uint64_t shared_row_bytes = shared_dim * sizeof(float);
+    for (uint32_t t = 0; ok && t < n_tok; t++) {
+        const uint64_t embd_off = (uint64_t)t * embd_row_bytes;
+        const uint64_t shared_off = (uint64_t)t * shared_row_bytes;
+        ds4_gpu_tensor *after_view = ds4_gpu_tensor_view(after_attn_tensor,
+                                                         embd_off,
+                                                         embd_row_bytes);
+        ds4_gpu_tensor *norm_view = ds4_gpu_tensor_view(scratch->ffn_norm,
+                                                        embd_off,
+                                                        embd_row_bytes);
+        ds4_gpu_tensor *shared_gate_view = ds4_gpu_tensor_view(scratch->ffn_gate,
+                                                               shared_off,
+                                                               shared_row_bytes);
+        ds4_gpu_tensor *shared_up_view = ds4_gpu_tensor_view(scratch->ffn_up,
+                                                             shared_off,
+                                                             shared_row_bytes);
+        ds4_gpu_tensor *shared_mid_view = ds4_gpu_tensor_view(scratch->ffn_mid,
+                                                              shared_off,
+                                                              shared_row_bytes);
+        ds4_gpu_tensor *shared_out_view = ds4_gpu_tensor_view(scratch->ffn_out,
+                                                              embd_off,
+                                                              embd_row_bytes);
+        ds4_gpu_tensor *routed_out_view = ds4_gpu_tensor_view(scratch->moe_out,
+                                                              embd_off,
+                                                              embd_row_bytes);
+        ds4_gpu_tensor *ffn_sum_view = ds4_gpu_tensor_view(scratch->dst0,
+                                                           embd_off,
+                                                           embd_row_bytes);
+        ds4_gpu_tensor *out_view = ds4_gpu_tensor_view(out_tensor,
+                                                       embd_off,
+                                                       embd_row_bytes);
+        ok = after_view && norm_view && shared_gate_view && shared_up_view &&
+             shared_mid_view && shared_out_view && routed_out_view &&
+             ffn_sum_view && out_view;
+        if (ok) {
+            ok = ds4_gpu_rms_norm_weight_tensor(norm_view,
+                                                after_view,
+                                                model->map,
+                                                model->size,
+                                                layer->ffn_norm->abs_offset,
+                                                DS4_N_EMBD,
+                                                DS4_RMS_EPS) != 0 &&
+                 ds4_gpu_shared_gate_up_swiglu_q8_0_tensor(
+                         shared_gate_view,
+                         shared_up_view,
+                         shared_mid_view,
+                         model->map,
+                         model->size,
+                         layer->ffn_gate_shexp->abs_offset,
+                         layer->ffn_up_shexp->abs_offset,
+                         DS4_N_EMBD,
+                         shared_dim,
+                         norm_view,
+                         0.0f) != 0 &&
+                 ds4_gpu_matmul_q8_0_tensor(shared_out_view,
+                                            model->map,
+                                            model->size,
+                                            layer->ffn_down_shexp->abs_offset,
+                                            shared_dim,
+                                            DS4_N_EMBD,
+                                            shared_mid_view,
+                                            1) != 0 &&
+                 glm_router_selected_experts_gpu_tensor(model,
+                                                        layer,
+                                                        norm_view,
+                                                        scratch) &&
+                 glm_routed_moe_gpu_tensor_from_selection_tensors(
+                         routed_out_view,
+                         model,
+                         layer,
+                         norm_view,
+                         scratch->moe_selected,
+                         scratch->moe_weights,
+                         il,
+                         backend,
+                         scratch) &&
+                 ds4_gpu_add_tensor(ffn_sum_view,
+                                    shared_out_view,
+                                    routed_out_view,
+                                    DS4_N_EMBD) != 0 &&
+                 ds4_gpu_add_tensor(out_view,
+                                    after_view,
+                                    ffn_sum_view,
+                                    DS4_N_EMBD) != 0;
+        }
+        ds4_gpu_tensor_free(out_view);
+        ds4_gpu_tensor_free(ffn_sum_view);
+        ds4_gpu_tensor_free(routed_out_view);
+        ds4_gpu_tensor_free(shared_out_view);
+        ds4_gpu_tensor_free(shared_mid_view);
+        ds4_gpu_tensor_free(shared_up_view);
+        ds4_gpu_tensor_free(shared_gate_view);
+        ds4_gpu_tensor_free(norm_view);
+        ds4_gpu_tensor_free(after_view);
+    }
+    if (opened_batch) {
+        const bool end_ok = ds4_gpu_end_commands() != 0;
+        ok = ok && end_ok;
+    }
+    if (ok) {
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_FFN, t_ffn);
+        static bool notice_printed = false;
+        if (!notice_printed) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA using Metal prompt sparse FFN resident "
+                    "(no FFN input upload; opt-in)\n");
+            notice_printed = true;
+        }
+    }
+    return ok;
+}
+#endif
+
+#ifndef DS4_NO_GPU
+static bool glm_layer_forward_prompt_resident_metal(
+        float                   *out,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const float             *x,
+        uint32_t                 n_tok,
+        uint32_t                 il,
+        glm_dsa_layer_cache     *cache,
+        uint32_t                 cap,
+        bool                     profile_router,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    if (!out || !model || !layer || !x || !cache || !scratch ||
+        n_tok == 0 ||
+        !glm_dsa_metal_prompt_layer_resident_enabled(backend) ||
+        (glm_dsa_layer_is_dense_ffn(il) &&
+         !glm_dsa_metal_prompt_dense_ffn_enabled(backend)) ||
+        (!glm_dsa_layer_is_dense_ffn(il) &&
+         !glm_dsa_metal_prompt_sparse_ffn_enabled(backend)) ||
+        (!glm_dsa_layer_is_dense_ffn(il) &&
+         profile_router &&
+         g_expert_profile.active)) {
+        return false;
+    }
+    if ((uint64_t)n_tok > UINT64_MAX / DS4_N_EMBD) return false;
+    const uint64_t embd_count = (uint64_t)n_tok * DS4_N_EMBD;
+    if (embd_count > UINT32_MAX ||
+        embd_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+    const uint64_t embd_bytes = embd_count * sizeof(float);
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->layer_in,
+                                   &scratch->layer_in_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->after_attn,
+                                   &scratch->after_attn_bytes,
+                                   embd_bytes) &&
+        glm_dsa_gpu_scratch_ensure(&scratch->layer_out,
+                                   &scratch->layer_out_bytes,
+                                   embd_bytes) &&
+        ds4_gpu_tensor_write(scratch->layer_in, 0, x, embd_bytes) != 0;
+    if (!ok) return false;
+
+    bool cache_mutated = false;
+    ok = glm_attention_prompt_batch_resident_tensor_metal(model,
+                                                          layer,
+                                                          scratch->layer_in,
+                                                          n_tok,
+                                                          il,
+                                                          cache,
+                                                          cap,
+                                                          backend,
+                                                          scratch,
+                                                          &cache_mutated);
+    if (!ok && !cache_mutated) {
+        ok = glm_attention_prompt_batch_resident_metal(model,
+                                                       layer,
+                                                       x,
+                                                       n_tok,
+                                                       il,
+                                                       cache,
+                                                       cap,
+                                                       backend,
+                                                       scratch,
+                                                       &cache_mutated);
+    }
+    if (!ok) {
+        if (cache_mutated) {
+            ds4_die("GLM-DSA resident prompt attention failed after mutating KV cache");
+        }
+        return false;
+    }
+
+    const int owns_batch = ds4_gpu_commands_active() == 0;
+    bool opened_batch = false;
+    if (owns_batch) {
+        if (ds4_gpu_begin_commands() == 0) {
+            ds4_die("GLM-DSA resident prompt layer failed to open command batch after KV cache mutation");
+        }
+        opened_batch = true;
+    }
+
+    ok = ds4_gpu_add_tensor(scratch->after_attn,
+                            scratch->layer_in,
+                            scratch->attn_out,
+                            (uint32_t)embd_count) != 0;
+    if (ok && glm_dsa_layer_is_dense_ffn(il)) {
+        ok = glm_prompt_dense_ffn_tensor_metal(scratch->layer_out,
+                                               model,
+                                               layer,
+                                               scratch->after_attn,
+                                               n_tok,
+                                               il,
+                                               backend,
+                                               scratch);
+    } else if (ok) {
+        ok = glm_prompt_sparse_ffn_tokenwise_tensor_metal(scratch->layer_out,
+                                                          model,
+                                                          layer,
+                                                          scratch->after_attn,
+                                                          n_tok,
+                                                          il,
+                                                          profile_router,
+                                                          backend,
+                                                          scratch);
+    }
+    if (opened_batch) {
+        const bool end_ok = ds4_gpu_end_commands() != 0;
+        ok = ok && end_ok;
+    }
+    if (!ok) {
+        ds4_die("GLM-DSA resident prompt FFN failed after mutating KV cache");
+    }
+    ok = ds4_gpu_tensor_read(scratch->layer_out, 0, out, embd_bytes) != 0;
+    if (!ok) {
+        ds4_die("GLM-DSA resident prompt layer readback failed");
+    }
+
+    static bool notice_printed = false;
+    if (!notice_printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA using Metal prompt resident layer "
+                "(attention+residual+FFN, one layer readback; opt-in)\n");
+        notice_printed = true;
+    }
+    return true;
+}
+
+static bool glm_layer_forward_prompt_resident_tensor_metal(
+        ds4_gpu_tensor          *out_tensor,
+        const ds4_model         *model,
+        const ds4_layer_weights *layer,
+        const ds4_gpu_tensor    *x_tensor,
+        uint32_t                 n_tok,
+        uint32_t                 il,
+        glm_dsa_layer_cache     *cache,
+        uint32_t                 cap,
+        bool                     profile_router,
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+    if (!out_tensor || !model || !layer || !x_tensor || !cache || !scratch ||
+        n_tok == 0 ||
+        !glm_dsa_metal_prompt_chain_resident_enabled(backend) ||
+        !glm_dsa_metal_prompt_layer_resident_enabled(backend) ||
+        !glm_dsa_metal_prompt_attention_tensor_enabled(backend) ||
+        (glm_dsa_layer_is_dense_ffn(il) &&
+         !glm_dsa_metal_prompt_dense_ffn_enabled(backend)) ||
+        (!glm_dsa_layer_is_dense_ffn(il) &&
+         !glm_dsa_metal_prompt_sparse_ffn_enabled(backend)) ||
+        (!glm_dsa_layer_is_dense_ffn(il) &&
+         profile_router &&
+         g_expert_profile.active)) {
+        return false;
+    }
+    if ((uint64_t)n_tok > UINT64_MAX / DS4_N_EMBD) return false;
+    const uint64_t embd_count = (uint64_t)n_tok * DS4_N_EMBD;
+    if (embd_count > UINT32_MAX ||
+        embd_count > UINT64_MAX / sizeof(float)) {
+        return false;
+    }
+    const uint64_t embd_bytes = embd_count * sizeof(float);
+    if (ds4_gpu_tensor_bytes(x_tensor) < embd_bytes ||
+        ds4_gpu_tensor_bytes(out_tensor) < embd_bytes) {
+        return false;
+    }
+
+    bool ok =
+        glm_dsa_gpu_scratch_ensure(&scratch->after_attn,
+                                   &scratch->after_attn_bytes,
+                                   embd_bytes);
+    if (!ok) return false;
+
+    bool cache_mutated = false;
+    ok = glm_attention_prompt_batch_resident_tensor_metal(model,
+                                                          layer,
+                                                          x_tensor,
+                                                          n_tok,
+                                                          il,
+                                                          cache,
+                                                          cap,
+                                                          backend,
+                                                          scratch,
+                                                          &cache_mutated);
+    if (!ok) {
+        if (cache_mutated) {
+            ds4_die("GLM-DSA resident prompt tensor attention failed after mutating KV cache");
+        }
+        return false;
+    }
+
+    const int owns_batch = ds4_gpu_commands_active() == 0;
+    bool opened_batch = false;
+    if (owns_batch) {
+        if (ds4_gpu_begin_commands() == 0) {
+            ds4_die("GLM-DSA resident prompt tensor layer failed to open command batch after KV cache mutation");
+        }
+        opened_batch = true;
+    }
+
+    ok = ds4_gpu_add_tensor(scratch->after_attn,
+                            x_tensor,
+                            scratch->attn_out,
+                            (uint32_t)embd_count) != 0;
+    if (ok && glm_dsa_layer_is_dense_ffn(il)) {
+        ok = glm_prompt_dense_ffn_tensor_metal(out_tensor,
+                                               model,
+                                               layer,
+                                               scratch->after_attn,
+                                               n_tok,
+                                               il,
+                                               backend,
+                                               scratch);
+    } else if (ok) {
+        if (glm_dsa_metal_prompt_sparse_ffn_batch_mode_enabled()) {
+            ok = glm_prompt_sparse_ffn_batch_tensor_metal(out_tensor,
+                                                          model,
+                                                          layer,
+                                                          scratch->after_attn,
+                                                          n_tok,
+                                                          il,
+                                                          profile_router,
+                                                          backend,
+                                                          scratch);
+        } else {
+            ok = glm_prompt_sparse_ffn_tokenwise_tensor_metal(out_tensor,
+                                                              model,
+                                                              layer,
+                                                              scratch->after_attn,
+                                                              n_tok,
+                                                              il,
+                                                              profile_router,
+                                                              backend,
+                                                              scratch);
+        }
+    }
+    if (opened_batch) {
+        const bool end_ok = ds4_gpu_end_commands() != 0;
+        ok = ok && end_ok;
+    }
+    if (!ok) {
+        ds4_die("GLM-DSA resident prompt tensor FFN failed after mutating KV cache");
+    }
+
+    static bool notice_printed = false;
+    if (!notice_printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA using Metal prompt resident tensor layer "
+                "(attention+residual+FFN, no layer readback; opt-in)\n");
+        notice_printed = true;
+    }
+    return true;
+}
+#endif
 
 static void glm_layer_forward_prompt(
         float                   *out,
@@ -12927,13 +19961,83 @@ static void glm_layer_forward_prompt(
         glm_dsa_layer_cache     *cache,
         uint32_t                 cap,
         bool                     profile_router,
-        ds4_backend              backend) {
+        ds4_backend              backend,
+        glm_dsa_gpu_scratch     *scratch) {
+#ifndef DS4_NO_GPU
+    if (glm_layer_forward_prompt_resident_metal(out,
+                                                model,
+                                                layer,
+                                                x,
+                                                n_tok,
+                                                il,
+                                                cache,
+                                                cap,
+                                                profile_router,
+                                                backend,
+                                                scratch)) {
+        return;
+    }
+#endif
     float *attn = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(attn[0]));
     float *ffn_norm = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn_norm[0]));
     float *ffn = xmalloc((size_t)DS4_N_EMBD * sizeof(ffn[0]));
 
     glm_attention_prompt_batch(attn, model, layer, x, n_tok, il, cache, cap,
-                               backend);
+                               backend, scratch);
+    if (glm_dsa_layer_is_dense_ffn(il)) {
+        for (uint32_t t = 0; t < n_tok; t++) {
+            const float *xt = x + (uint64_t)t * DS4_N_EMBD;
+            const float *at = attn + (uint64_t)t * DS4_N_EMBD;
+            float *ot = out + (uint64_t)t * DS4_N_EMBD;
+            for (uint32_t i = 0; i < DS4_N_EMBD; i++) ot[i] = xt[i] + at[i];
+        }
+        if (glm_prompt_dense_ffn_batch_metal(out,
+                                             model,
+                                             layer,
+                                             out,
+                                             n_tok,
+                                             il,
+                                             backend,
+                                             scratch)) {
+            free(ffn);
+            free(ffn_norm);
+            free(attn);
+            return;
+        }
+    } else if (glm_dsa_metal_prompt_sparse_ffn_enabled(backend)) {
+        for (uint32_t t = 0; t < n_tok; t++) {
+            const float *xt = x + (uint64_t)t * DS4_N_EMBD;
+            const float *at = attn + (uint64_t)t * DS4_N_EMBD;
+            float *ot = out + (uint64_t)t * DS4_N_EMBD;
+            for (uint32_t i = 0; i < DS4_N_EMBD; i++) ot[i] = xt[i] + at[i];
+        }
+        bool sparse_done = glm_prompt_sparse_ffn_tokenwise_metal(out,
+                                                                 model,
+                                                                 layer,
+                                                                 out,
+                                                                 n_tok,
+                                                                 il,
+                                                                 profile_router,
+                                                                 backend,
+                                                                 scratch);
+        if (!sparse_done && glm_dsa_metal_prompt_sparse_ffn_batch_mode_enabled()) {
+            sparse_done = glm_prompt_sparse_ffn_batch_metal(out,
+                                                            model,
+                                                            layer,
+                                                            out,
+                                                            n_tok,
+                                                            il,
+                                                            profile_router,
+                                                            backend,
+                                                            scratch);
+        }
+        if (sparse_done) {
+            free(ffn);
+            free(ffn_norm);
+            free(attn);
+            return;
+        }
+    }
     for (uint32_t t = 0; t < n_tok; t++) {
         const float *xt = x + (uint64_t)t * DS4_N_EMBD;
         const float *at = attn + (uint64_t)t * DS4_N_EMBD;
@@ -12942,12 +20046,14 @@ static void glm_layer_forward_prompt(
         for (uint32_t i = 0; i < DS4_N_EMBD; i++) ot[i] = xt[i] + at[i];
         rms_norm_weight(ffn_norm, ot, tensor_data(model, layer->ffn_norm),
                         DS4_N_EMBD, DS4_RMS_EPS);
+        double t_ffn = glm_dsa_stage_profile_begin();
         if (glm_dsa_layer_is_dense_ffn(il)) {
-            glm_dense_ffn_one(ffn, model, layer, ffn_norm);
+            glm_dense_ffn_one(ffn, model, layer, ffn_norm, backend, scratch);
         } else {
             glm_sparse_ffn_one(ffn, model, layer, ffn_norm, il, t,
-                               profile_router);
+                               profile_router, backend, scratch);
         }
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_FFN, t_ffn);
         for (uint32_t i = 0; i < DS4_N_EMBD; i++) ot[i] += ffn[i];
     }
 
@@ -12972,10 +20078,6 @@ static void glm_output_logits_one(
 
 #ifndef DS4_NO_GPU
 #if !defined(__APPLE__)
-static float max_abs_diff(const float *a, const float *b, uint64_t n);
-static float rms_abs_diff(const float *a, const float *b, uint64_t n);
-static uint64_t argmax_f32(const float *x, uint64_t n);
-
 static bool glm_dsa_cuda_output_head_disabled(void) {
     return getenv("DS4_GLM_DSA_DISABLE_CUDA_OUTPUT_HEAD") != NULL;
 }
@@ -12983,29 +20085,52 @@ static bool glm_dsa_cuda_output_head_disabled(void) {
 static bool glm_dsa_cuda_output_head_check_enabled(void) {
     return getenv("DS4_GLM_DSA_CUDA_CHECK") != NULL;
 }
+#else
+static bool glm_dsa_metal_output_head_disabled(void) {
+    return getenv("DS4_GLM_DSA_DISABLE_METAL_OUTPUT_HEAD") != NULL;
+}
 
-static bool glm_output_logits_one_cuda(
+static bool glm_dsa_metal_output_head_check_enabled(void) {
+    return getenv("DS4_GLM_DSA_METAL_CHECK") != NULL;
+}
+
+static float glm_dsa_metal_output_head_check_tolerance(void) {
+    const char *v = getenv("DS4_GLM_DSA_METAL_CHECK_TOL");
+    if (!v || !v[0]) return 1.0e-1f;
+    char *end = NULL;
+    const float tol = strtof(v, &end);
+    if (end == v || tol < 0.0f || !isfinite(tol)) return 1.0e-1f;
+    return tol;
+}
+#endif
+
+static bool glm_output_logits_one_gpu(
         float             *logits,
         const ds4_model   *model,
         const ds4_weights *weights,
-        const float       *x) {
-    if (!logits || !model || !weights || !x ||
+        const ds4_gpu_tensor *inp,
+        const char        *backend_name) {
+    if (!logits || !model || !weights || !inp ||
         !weights->output_norm || !weights->output) {
+        return false;
+    }
+    if (ds4_gpu_tensor_bytes(inp) < (uint64_t)DS4_N_EMBD * sizeof(float)) {
         return false;
     }
     if (weights->output->type != DS4_TENSOR_Q8_0 ||
         weights->output->dim[0] != DS4_N_EMBD ||
         weights->output->dim[1] != DS4_N_VOCAB) {
-        fprintf(stderr, "ds4: GLM-DSA CUDA output head requires a Q8_0 output tensor\n");
+        fprintf(stderr, "ds4: GLM-DSA %s output head requires a Q8_0 output tensor\n",
+                backend_name);
         return false;
     }
 
-    ds4_gpu_tensor *inp = ds4_gpu_tensor_alloc((uint64_t)DS4_N_EMBD * sizeof(float));
     ds4_gpu_tensor *norm = ds4_gpu_tensor_alloc((uint64_t)DS4_N_EMBD * sizeof(float));
     ds4_gpu_tensor *out = ds4_gpu_tensor_alloc((uint64_t)DS4_N_VOCAB * sizeof(float));
-    bool ok = inp && norm && out;
+    bool ok = norm && out;
+    const bool owns_batch = ds4_gpu_commands_active() == 0;
 
-    if (ok) ok = ds4_gpu_tensor_write(inp, 0, x, (uint64_t)DS4_N_EMBD * sizeof(float)) != 0;
+    if (ok && owns_batch) ok = ds4_gpu_begin_commands() != 0;
     if (ok) ok = ds4_gpu_rms_norm_weight_tensor(norm,
                                                   inp,
                                                   model->map,
@@ -13021,15 +20146,138 @@ static bool glm_output_logits_one_cuda(
                                               DS4_N_VOCAB,
                                               norm,
                                               1) != 0;
+    if (ds4_gpu_commands_active()) ok = ds4_gpu_end_commands() != 0 && ok;
     if (ok) ok = ds4_gpu_tensor_read(out, 0, logits,
                                       (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
 
     ds4_gpu_tensor_free(out);
     ds4_gpu_tensor_free(norm);
+    return ok;
+}
+
+static bool glm_output_logits_one_gpu_from_cpu(
+        float             *logits,
+        const ds4_model   *model,
+        const ds4_weights *weights,
+        const float       *x,
+        const char        *backend_name) {
+    if (!x) return false;
+    ds4_gpu_tensor *inp = ds4_gpu_tensor_alloc((uint64_t)DS4_N_EMBD * sizeof(float));
+    bool ok = inp != NULL;
+    if (ok) ok = ds4_gpu_tensor_write(inp, 0, x,
+                                      (uint64_t)DS4_N_EMBD * sizeof(float)) != 0;
+    if (ok) ok = glm_output_logits_one_gpu(logits, model, weights, inp,
+                                           backend_name);
     ds4_gpu_tensor_free(inp);
     return ok;
 }
+
+static bool glm_output_logits_one_backend_tensor(
+        float                *logits,
+        const ds4_model      *model,
+        const ds4_weights    *weights,
+        const ds4_gpu_tensor *x_tensor,
+        ds4_backend           backend) {
+#if !defined(__APPLE__)
+    if (backend == DS4_BACKEND_CUDA && !glm_dsa_cuda_output_head_disabled()) {
+        float *cpu_ref = NULL;
+        float *x_cpu = NULL;
+        if (glm_dsa_cuda_output_head_check_enabled()) {
+            x_cpu = xmalloc((size_t)DS4_N_EMBD * sizeof(x_cpu[0]));
+            cpu_ref = xmalloc((size_t)DS4_N_VOCAB * sizeof(cpu_ref[0]));
+            if (ds4_gpu_tensor_read(x_tensor, 0, x_cpu,
+                                    (uint64_t)DS4_N_EMBD * sizeof(float)) == 0) {
+                free(cpu_ref);
+                free(x_cpu);
+                return false;
+            }
+            glm_output_logits_one(cpu_ref, model, weights, x_cpu);
+        }
+        if (!glm_output_logits_one_gpu(logits, model, weights, x_tensor, "CUDA")) {
+            free(cpu_ref);
+            free(x_cpu);
+            return false;
+        }
+        if (cpu_ref) {
+            const float max_diff = max_abs_diff(cpu_ref, logits, DS4_N_VOCAB);
+            const float rms_diff = rms_abs_diff(cpu_ref, logits, DS4_N_VOCAB);
+            const uint64_t cpu_top = argmax_f32(cpu_ref, DS4_N_VOCAB);
+            const uint64_t gpu_top = argmax_f32(logits, DS4_N_VOCAB);
+            fprintf(stderr,
+                    "ds4: GLM-DSA CUDA tensor output head check logits_max=%g "
+                    "logits_rms=%g cpu_top=%llu gpu_top=%llu "
+                    "cpu_top_logit=%g gpu_top_logit=%g\n",
+                    max_diff,
+                    rms_diff,
+                    (unsigned long long)cpu_top,
+                    (unsigned long long)gpu_top,
+                    cpu_ref[cpu_top],
+                    logits[gpu_top]);
+            if (cpu_top != gpu_top || max_diff > 1.0e-3f) {
+                free(cpu_ref);
+                free(x_cpu);
+                ds4_die("GLM-DSA CUDA tensor output head check failed");
+            }
+        }
+        free(cpu_ref);
+        free(x_cpu);
+        return true;
+    }
+#else
+    if (backend == DS4_BACKEND_METAL && !glm_dsa_metal_output_head_disabled()) {
+        float *cpu_ref = NULL;
+        float *x_cpu = NULL;
+        if (glm_dsa_metal_output_head_check_enabled()) {
+            x_cpu = xmalloc((size_t)DS4_N_EMBD * sizeof(x_cpu[0]));
+            cpu_ref = xmalloc((size_t)DS4_N_VOCAB * sizeof(cpu_ref[0]));
+            if (ds4_gpu_tensor_read(x_tensor, 0, x_cpu,
+                                    (uint64_t)DS4_N_EMBD * sizeof(float)) == 0) {
+                free(cpu_ref);
+                free(x_cpu);
+                return false;
+            }
+            glm_output_logits_one(cpu_ref, model, weights, x_cpu);
+        }
+        if (!glm_output_logits_one_gpu(logits, model, weights, x_tensor, "Metal")) {
+            free(cpu_ref);
+            free(x_cpu);
+            return false;
+        }
+        if (cpu_ref) {
+            const float max_diff = max_abs_diff(cpu_ref, logits, DS4_N_VOCAB);
+            const float rms_diff = rms_abs_diff(cpu_ref, logits, DS4_N_VOCAB);
+            const uint64_t cpu_top = argmax_f32(cpu_ref, DS4_N_VOCAB);
+            const uint64_t gpu_top = argmax_f32(logits, DS4_N_VOCAB);
+            const float tol = glm_dsa_metal_output_head_check_tolerance();
+            fprintf(stderr,
+                    "ds4: GLM-DSA Metal tensor output head check logits_max=%g "
+                    "logits_rms=%g cpu_top=%llu gpu_top=%llu "
+                    "cpu_top_logit=%g gpu_top_logit=%g tol=%g\n",
+                    max_diff,
+                    rms_diff,
+                    (unsigned long long)cpu_top,
+                    (unsigned long long)gpu_top,
+                    cpu_ref[cpu_top],
+                    logits[gpu_top],
+                    tol);
+            if (cpu_top != gpu_top || max_diff > tol) {
+                free(cpu_ref);
+                free(x_cpu);
+                ds4_die("GLM-DSA Metal tensor output head check failed");
+            }
+        }
+        free(cpu_ref);
+        free(x_cpu);
+        return true;
+    }
 #endif
+    (void)logits;
+    (void)model;
+    (void)weights;
+    (void)x_tensor;
+    (void)backend;
+    return false;
+}
 
 static void glm_output_logits_one_backend(
         float             *logits,
@@ -13041,9 +20289,12 @@ static void glm_output_logits_one_backend(
     if (backend == DS4_BACKEND_CUDA && !glm_dsa_cuda_output_head_disabled()) {
         static bool notice_printed = false;
         if (!notice_printed) {
+            const char *layer_desc = glm_dsa_backend_q8_2d_enabled(backend) ?
+                "mixed CPU/backend layers" : "CPU layers";
             fprintf(stderr,
-                    "ds4: GLM-DSA CUDA diagnostic using CUDA output head "
-                    "(CPU layers, CUDA RMSNorm+Q8_0 vocab projection)\n");
+                    "ds4: GLM-DSA session/diagnostic using CUDA output head "
+                    "(%s, CUDA RMSNorm+Q8_0 vocab projection)\n",
+                    layer_desc);
             notice_printed = true;
         }
 
@@ -13053,7 +20304,7 @@ static void glm_output_logits_one_backend(
             glm_output_logits_one(cpu_ref, model, weights, x);
         }
 
-        if (!glm_output_logits_one_cuda(logits, model, weights, x)) {
+        if (!glm_output_logits_one_gpu_from_cpu(logits, model, weights, x, "CUDA")) {
             free(cpu_ref);
             ds4_die("GLM-DSA CUDA output head failed");
         }
@@ -13082,7 +20333,54 @@ static void glm_output_logits_one_backend(
         return;
     }
 #else
-    (void)backend;
+    if (backend == DS4_BACKEND_METAL && !glm_dsa_metal_output_head_disabled()) {
+        static bool notice_printed = false;
+        if (!notice_printed) {
+            const char *layer_desc = glm_dsa_backend_q8_2d_enabled(backend) ?
+                "mixed CPU/backend layers" : "CPU layers";
+            fprintf(stderr,
+                    "ds4: GLM-DSA session/diagnostic using Metal output head "
+                    "(%s, Metal RMSNorm+Q8_0 vocab projection)\n",
+                    layer_desc);
+            notice_printed = true;
+        }
+
+        float *cpu_ref = NULL;
+        if (glm_dsa_metal_output_head_check_enabled()) {
+            cpu_ref = xmalloc((size_t)DS4_N_VOCAB * sizeof(cpu_ref[0]));
+            glm_output_logits_one(cpu_ref, model, weights, x);
+        }
+
+        if (!glm_output_logits_one_gpu_from_cpu(logits, model, weights, x, "Metal")) {
+            free(cpu_ref);
+            ds4_die("GLM-DSA Metal output head failed");
+        }
+
+        if (cpu_ref) {
+            const float max_diff = max_abs_diff(cpu_ref, logits, DS4_N_VOCAB);
+            const float rms_diff = rms_abs_diff(cpu_ref, logits, DS4_N_VOCAB);
+            const uint64_t cpu_top = argmax_f32(cpu_ref, DS4_N_VOCAB);
+            const uint64_t gpu_top = argmax_f32(logits, DS4_N_VOCAB);
+            const float tol = glm_dsa_metal_output_head_check_tolerance();
+            fprintf(stderr,
+                    "ds4: GLM-DSA Metal output head check logits_max=%g "
+                    "logits_rms=%g cpu_top=%llu gpu_top=%llu "
+                    "cpu_top_logit=%g gpu_top_logit=%g tol=%g\n",
+                    max_diff,
+                    rms_diff,
+                    (unsigned long long)cpu_top,
+                    (unsigned long long)gpu_top,
+                    cpu_ref[cpu_top],
+                    logits[gpu_top],
+                    tol);
+            if (cpu_top != gpu_top || max_diff > tol) {
+                free(cpu_ref);
+                ds4_die("GLM-DSA Metal output head check failed");
+            }
+            free(cpu_ref);
+        }
+        return;
+    }
 #endif
     glm_output_logits_one(logits, model, weights, x);
 }
@@ -13093,14 +20391,19 @@ static void forward_glm_dsa_first_token_cpu(
         const ds4_model   *model,
         const ds4_weights *weights,
         int                token,
-        ds4_backend        backend) {
+        ds4_backend        backend,
+        glm_dsa_gpu_scratch *scratch) {
+    glm_dsa_stage_profile_reset("first-token", 1);
+    const double t_total = glm_dsa_stage_profile_begin();
     float *cur = xmalloc((size_t)DS4_N_EMBD * sizeof(cur[0]));
     float *next = xmalloc((size_t)DS4_N_EMBD * sizeof(next[0]));
 
     embed_token_f16(model, weights, token, cur);
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const double t_layer = glm_dsa_stage_profile_begin();
         glm_layer_forward_single(next, model, &weights->layer[il], cur, il,
-                                 0, true, backend);
+                                 0, true, backend, scratch);
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_LAYER, t_layer);
         float *tmp = cur;
         cur = next;
         next = tmp;
@@ -13112,29 +20415,375 @@ static void forward_glm_dsa_first_token_cpu(
 
 #ifdef DS4_NO_GPU
     (void)backend;
-    glm_output_logits_one(logits, model, weights, cur);
+    if (logits) {
+        const double t_output = glm_dsa_stage_profile_begin();
+        glm_output_logits_one(logits, model, weights, cur);
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_OUTPUT, t_output);
+    }
 #else
+    const double t_output = glm_dsa_stage_profile_begin();
     glm_output_logits_one_backend(logits, model, weights, cur, backend);
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_OUTPUT, t_output);
 #endif
 
     free(next);
     free(cur);
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_TOTAL, t_total);
+    glm_dsa_stage_profile_report();
 }
 
-#ifndef DS4_NO_GPU
-static float max_abs_diff(const float *a, const float *b, uint64_t n);
-static float rms_abs_diff(const float *a, const float *b, uint64_t n);
-#endif
 static bool glm_dsa_cuda_3d_layer_check_enabled(void);
+static bool glm_dsa_quiet_progress(void);
+static bool forward_glm_dsa_cached_token_cpu(
+        float                *logits,
+        const ds4_model      *model,
+        const ds4_weights    *weights,
+        glm_dsa_decode_cache *cache,
+        int                   token,
+        uint32_t              pos,
+        ds4_backend           backend,
+        bool                  profile_router,
+        ds4_session_cancel_fn cancel,
+        void                 *cancel_ud,
+        glm_dsa_gpu_scratch  *scratch);
 
-static void forward_glm_dsa_prompt_cached_cpu(
+#ifndef DS4_NO_GPU
+static bool forward_glm_dsa_prompt_cached_resident_chain(
+        float                *logits,
+        const ds4_model      *model,
+        const ds4_weights    *weights,
+        const ds4_tokens     *prompt,
+        glm_dsa_decode_cache *cache,
+        ds4_backend           backend,
+        bool                  profile_router,
+        ds4_session_cancel_fn cancel,
+        void                 *cancel_ud,
+        glm_dsa_gpu_scratch  *scratch) {
+    if (!logits || !model || !weights || !prompt || prompt->len <= 0 ||
+        !cache || !scratch ||
+        !glm_dsa_metal_prompt_chain_resident_enabled(backend) ||
+        !glm_dsa_metal_prompt_layer_resident_enabled(backend) ||
+        !glm_dsa_metal_prompt_attention_tensor_enabled(backend) ||
+        !glm_dsa_metal_prompt_dense_ffn_enabled(backend) ||
+        !glm_dsa_metal_prompt_sparse_ffn_enabled(backend) ||
+        !glm_dsa_metal_prompt_attention_enabled(backend, cache->cap) ||
+        !glm_dsa_metal_prompt_kv_batch_enabled(backend) ||
+        !glm_dsa_metal_prompt_gpu_kv_only_enabled(backend, cache->cap) ||
+        cache->layer[0].len != 0 ||
+        (uint32_t)prompt->len > cache->cap) {
+        return false;
+    }
+
+    const uint32_t n_tok = (uint32_t)prompt->len;
+    if ((uint64_t)n_tok > UINT64_MAX / DS4_N_EMBD) return false;
+    const uint64_t embd_count = (uint64_t)n_tok * DS4_N_EMBD;
+    if (embd_count > UINT64_MAX / sizeof(float)) return false;
+    const uint64_t embd_bytes = embd_count * sizeof(float);
+    const uint64_t embd_row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+
+    ds4_gpu_tensor *cur_t = ds4_gpu_tensor_alloc(embd_bytes);
+    ds4_gpu_tensor *next_t = ds4_gpu_tensor_alloc(embd_bytes);
+    const bool have_layer_buffers = cur_t && next_t;
+    bool ok = false;
+    if (have_layer_buffers &&
+        glm_dsa_metal_prompt_embed_tensor_enabled(backend) &&
+        weights->token_embd &&
+        weights->token_embd->type == DS4_TENSOR_F16 &&
+        weights->token_embd->dim[0] == DS4_N_EMBD &&
+        weights->token_embd->dim[1] <= UINT32_MAX) {
+        ds4_gpu_tensor *tokens_t =
+            ds4_gpu_tensor_alloc((uint64_t)n_tok * sizeof(int32_t));
+        int32_t *token_ids = tokens_t ?
+            xmalloc((size_t)n_tok * sizeof(token_ids[0])) : NULL;
+        ok = tokens_t && token_ids;
+        for (uint32_t t = 0; t < n_tok; t++) {
+            if (prompt->v[t] < 0 ||
+                (uint64_t)prompt->v[t] >= weights->token_embd->dim[1]) {
+                ok = false;
+                break;
+            }
+            token_ids[t] = (int32_t)prompt->v[t];
+        }
+        if (ok) {
+            ok = ds4_gpu_tensor_write(tokens_t,
+                                      0,
+                                      token_ids,
+                                      (uint64_t)n_tok * sizeof(token_ids[0])) != 0 &&
+                 ds4_gpu_embed_tokens_hc_tensor(cur_t,
+                                                tokens_t,
+                                                model->map,
+                                                model->size,
+                                                weights->token_embd->abs_offset,
+                                                (uint32_t)weights->token_embd->dim[1],
+                                                n_tok,
+                                                DS4_N_EMBD,
+                                                1) != 0;
+        }
+        free(token_ids);
+        ds4_gpu_tensor_free(tokens_t);
+    }
+    if (!ok && have_layer_buffers) {
+        if (glm_dsa_require_metal_full_graph(backend)) {
+            ds4_gpu_tensor_free(next_t);
+            ds4_gpu_tensor_free(cur_t);
+            ds4_die("GLM-DSA Metal full graph required but prompt embedding tensor path was unavailable");
+        }
+        float *host_embed = xmalloc((size_t)embd_count * sizeof(host_embed[0]));
+        for (uint32_t t = 0; t < n_tok; t++) {
+            embed_token_f16(model,
+                            weights,
+                            prompt->v[t],
+                            host_embed + (uint64_t)t * DS4_N_EMBD);
+        }
+        ok = ds4_gpu_tensor_write(cur_t, 0, host_embed, embd_bytes) != 0;
+        free(host_embed);
+    }
+    if (!ok) {
+        ds4_gpu_tensor_free(next_t);
+        ds4_gpu_tensor_free(cur_t);
+        return false;
+    }
+
+    glm_dsa_stage_profile_reset("prompt-resident-chain", n_tok);
+    const double t_total = glm_dsa_stage_profile_begin();
+    const bool prompt_chain_graph =
+        glm_dsa_metal_prompt_chain_graph_enabled(backend);
+    bool prompt_graph_batch = false;
+
+    static bool notice_printed = false;
+    if (!notice_printed) {
+        if (prompt_chain_graph) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA using Metal prompt resident chain graph "
+                    "(single command batch through layers+output; logits read back)\n");
+        } else {
+            fprintf(stderr,
+                    "ds4: GLM-DSA using Metal prompt resident chain "
+                    "(GPU tensor ping-pong; logits read back only at output)\n");
+        }
+        notice_printed = true;
+    }
+
+    if (prompt_chain_graph) {
+        if (ds4_gpu_commands_active() || ds4_gpu_begin_commands() == 0) {
+            ds4_gpu_tensor_free(next_t);
+            ds4_gpu_tensor_free(cur_t);
+            return false;
+        }
+        prompt_graph_batch = true;
+    }
+
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (cancel && cancel(cancel_ud)) {
+            fputc('\n', stderr);
+            if (prompt_graph_batch) {
+                (void)ds4_gpu_end_commands();
+                prompt_graph_batch = false;
+            }
+            ds4_gpu_tensor_free(next_t);
+            ds4_gpu_tensor_free(cur_t);
+            return false;
+        }
+
+        const double t_layer = glm_dsa_stage_profile_begin();
+        if (!glm_layer_forward_prompt_resident_tensor_metal(next_t,
+                                                            model,
+                                                            &weights->layer[il],
+                                                            cur_t,
+                                                            n_tok,
+                                                            il,
+                                                            &cache->layer[il],
+                                                            cache->cap,
+                                                            profile_router,
+                                                            backend,
+                                                            scratch)) {
+            if (prompt_graph_batch) {
+                (void)ds4_gpu_end_commands();
+                prompt_graph_batch = false;
+            }
+            ds4_gpu_tensor_free(next_t);
+            ds4_gpu_tensor_free(cur_t);
+            if (prompt_chain_graph && il != 0) {
+                ds4_die("GLM-DSA Metal prompt resident chain graph failed after partial cache update");
+            }
+            return false;
+        }
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_LAYER, t_layer);
+
+        ds4_gpu_tensor *tmp = cur_t;
+        cur_t = next_t;
+        next_t = tmp;
+        if (!glm_dsa_quiet_progress()) {
+            fprintf(stderr, "ds4: GLM-DSA prompt resident chain layer %u/%u\r",
+                    il + 1u, DS4_N_LAYER);
+            fflush(stderr);
+        }
+    }
+    if (!glm_dsa_quiet_progress()) fputc('\n', stderr);
+    if (cancel && cancel(cancel_ud)) {
+        if (prompt_graph_batch) {
+            (void)ds4_gpu_end_commands();
+            prompt_graph_batch = false;
+        }
+        ds4_gpu_tensor_free(next_t);
+        ds4_gpu_tensor_free(cur_t);
+        return false;
+    }
+
+    const double t_output = glm_dsa_stage_profile_begin();
+    ds4_gpu_tensor *last_view =
+        ds4_gpu_tensor_view(cur_t,
+                            (uint64_t)(n_tok - 1u) * embd_row_bytes,
+                            embd_row_bytes);
+    ok = last_view &&
+         glm_output_logits_one_backend_tensor(logits,
+                                             model,
+                                             weights,
+                                             last_view,
+                                             backend);
+    ds4_gpu_tensor_free(last_view);
+    if (prompt_graph_batch) {
+        if (ds4_gpu_commands_active()) {
+            const bool end_ok = ds4_gpu_end_commands() != 0;
+            ok = ok && end_ok;
+        }
+        prompt_graph_batch = false;
+    }
+    if (!ok) {
+        ds4_gpu_tensor_free(next_t);
+        ds4_gpu_tensor_free(cur_t);
+        ds4_die("GLM-DSA resident prompt chain output head failed after mutating KV cache");
+    }
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_OUTPUT, t_output);
+
+    ds4_gpu_tensor_free(next_t);
+    ds4_gpu_tensor_free(cur_t);
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_TOTAL, t_total);
+    glm_dsa_stage_profile_report();
+    return true;
+}
+
+static bool forward_glm_dsa_prompt_cached_graph(
+        float                *logits,
+        const ds4_model      *model,
+        const ds4_weights    *weights,
+        const ds4_tokens     *prompt,
+        glm_dsa_decode_cache *cache,
+        ds4_backend           backend,
+        bool                  profile_router,
+        ds4_session_cancel_fn cancel,
+        void                 *cancel_ud,
+        glm_dsa_gpu_scratch  *scratch) {
+    if (!logits || !model || !weights || !prompt || prompt->len <= 0 ||
+        !cache || !scratch ||
+        getenv("DS4_GLM_DSA_DISABLE_METAL_PROMPT_GRAPH") != NULL ||
+        !glm_dsa_metal_decode_graph_enabled(backend, cache->cap,
+                                            profile_router)) {
+        return false;
+    }
+    if (cache->layer[0].len != 0 || (uint32_t)prompt->len > cache->cap) {
+        return false;
+    }
+
+    static bool notice_printed = false;
+    if (!notice_printed) {
+        fprintf(stderr,
+                "ds4: GLM-DSA using Metal prompt token graph "
+                "(decode graph replay; logits only on final prompt token)\n");
+        notice_printed = true;
+    }
+
+    for (uint32_t t = 0; t < (uint32_t)prompt->len; t++) {
+        if (cancel && cancel(cancel_ud)) {
+            fputc('\n', stderr);
+            return false;
+        }
+        float *token_logits = (t + 1u == (uint32_t)prompt->len) ? logits : NULL;
+        if (!forward_glm_dsa_cached_token_cpu(token_logits,
+                                              model,
+                                              weights,
+                                              cache,
+                                              prompt->v[t],
+                                              t,
+                                              backend,
+                                              profile_router,
+                                              cancel,
+                                              cancel_ud,
+                                              scratch)) {
+            return false;
+        }
+        if (!glm_dsa_quiet_progress()) {
+            fprintf(stderr, "ds4: GLM-DSA prompt graph token %u/%u\r",
+                    t + 1u, (uint32_t)prompt->len);
+            fflush(stderr);
+        }
+    }
+    if (!glm_dsa_quiet_progress()) fputc('\n', stderr);
+    return true;
+}
+#endif
+
+static bool forward_glm_dsa_prompt_cached_cpu(
         float             *logits,
         const ds4_model   *model,
         const ds4_weights *weights,
         const ds4_tokens  *prompt,
         glm_dsa_decode_cache *cache,
         ds4_backend        backend,
-        bool               profile_router) {
+        bool               profile_router,
+        ds4_session_cancel_fn cancel,
+        void              *cancel_ud,
+        glm_dsa_gpu_scratch *scratch) {
+#ifndef DS4_NO_GPU
+    const bool require_full_graph = glm_dsa_require_metal_full_graph(backend);
+    const char *prompt_graph_env = getenv("DS4_GLM_DSA_ENABLE_METAL_PROMPT_GRAPH");
+    if (prompt_graph_env && prompt_graph_env[0] &&
+        strcmp(prompt_graph_env, "0") != 0) {
+        if (cache && scratch &&
+            glm_dsa_metal_decode_graph_enabled(backend, cache->cap,
+                                               profile_router)) {
+            const bool ok = forward_glm_dsa_prompt_cached_graph(logits,
+                                                                model,
+                                                                weights,
+                                                                prompt,
+                                                                cache,
+                                                                backend,
+                                                                profile_router,
+                                                                cancel,
+                                                                cancel_ud,
+                                                                scratch);
+            if (!ok && require_full_graph && !(cancel && cancel(cancel_ud))) {
+                ds4_die("GLM-DSA Metal full graph required but prompt token graph failed");
+            }
+            return ok;
+        }
+        if (require_full_graph) {
+            ds4_die("GLM-DSA Metal full graph required but prompt token graph is unavailable");
+        }
+    }
+    if (cache && scratch &&
+        glm_dsa_metal_prompt_chain_resident_enabled(backend)) {
+        if (forward_glm_dsa_prompt_cached_resident_chain(logits,
+                                                         model,
+                                                         weights,
+                                                         prompt,
+                                                         cache,
+                                                         backend,
+                                                         profile_router,
+                                                         cancel,
+                                                         cancel_ud,
+                                                         scratch)) {
+            return true;
+        }
+        if (require_full_graph && !(cancel && cancel(cancel_ud))) {
+            ds4_die("GLM-DSA Metal full graph required but prompt resident chain failed");
+        }
+    } else if (require_full_graph) {
+        ds4_die("GLM-DSA Metal full graph required but prompt resident chain is unavailable");
+    }
+#endif
+    glm_dsa_stage_profile_reset("prompt", (uint32_t)prompt->len);
+    const double t_total = glm_dsa_stage_profile_begin();
     const uint32_t n_tok = (uint32_t)prompt->len;
     float *cur = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(cur[0]));
     float *next = xmalloc((size_t)n_tok * DS4_N_EMBD * sizeof(next[0]));
@@ -13148,16 +20797,26 @@ static void forward_glm_dsa_prompt_cached_cpu(
                         cur + (uint64_t)t * DS4_N_EMBD);
     }
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (cancel && cancel(cancel_ud)) {
+            fputc('\n', stderr);
+            free(layer_ref);
+            free(next);
+            free(cur);
+            return false;
+        }
+        const double t_layer = glm_dsa_stage_profile_begin();
         glm_layer_forward_prompt(next, model, &weights->layer[il], cur, n_tok, il,
                                  cache ? &cache->layer[il] : NULL,
                                  cache ? cache->cap : 0,
                                  profile_router,
-                                 backend);
+                                 backend,
+                                 scratch);
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_LAYER, t_layer);
 #ifndef DS4_NO_GPU
         if (layer_ref) {
             glm_layer_forward_prompt(layer_ref, model, &weights->layer[il],
                                      cur, n_tok, il, NULL, 0, false,
-                                     DS4_BACKEND_CPU);
+                                     DS4_BACKEND_CPU, NULL);
             fprintf(stderr,
                     "ds4: GLM-DSA CUDA 3D layer check layer=%u max=%g rms=%g\n",
                     il,
@@ -13170,25 +20829,40 @@ static void forward_glm_dsa_prompt_cached_cpu(
         float *tmp = cur;
         cur = next;
         next = tmp;
-        fprintf(stderr, "ds4: GLM-DSA prompt layer %u/%u\r",
-                il + 1u, DS4_N_LAYER);
-        fflush(stderr);
+        if (!glm_dsa_quiet_progress()) {
+            fprintf(stderr, "ds4: GLM-DSA prompt layer %u/%u\r",
+                    il + 1u, DS4_N_LAYER);
+            fflush(stderr);
+        }
     }
-    fputc('\n', stderr);
+    if (!glm_dsa_quiet_progress()) fputc('\n', stderr);
+    if (cancel && cancel(cancel_ud)) {
+        free(layer_ref);
+        free(next);
+        free(cur);
+        return false;
+    }
 
 #ifdef DS4_NO_GPU
     (void)backend;
+    const double t_output = glm_dsa_stage_profile_begin();
     glm_output_logits_one(logits, model, weights,
                           cur + (uint64_t)(n_tok - 1u) * DS4_N_EMBD);
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_OUTPUT, t_output);
 #else
+    const double t_output = glm_dsa_stage_profile_begin();
     glm_output_logits_one_backend(logits, model, weights,
                                   cur + (uint64_t)(n_tok - 1u) * DS4_N_EMBD,
                                   backend);
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_OUTPUT, t_output);
 #endif
 
     free(layer_ref);
     free(next);
     free(cur);
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_TOTAL, t_total);
+    glm_dsa_stage_profile_report();
+    return true;
 }
 
 static void forward_glm_dsa_prompt_cpu(
@@ -13196,8 +20870,9 @@ static void forward_glm_dsa_prompt_cpu(
         const ds4_model   *model,
         const ds4_weights *weights,
         const ds4_tokens  *prompt) {
-    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, NULL,
-                                      DS4_BACKEND_CPU, false);
+    (void)forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt,
+                                            NULL, DS4_BACKEND_CPU, false,
+                                            NULL, NULL, NULL);
 }
 
 static bool glm_dsa_cuda_3d_layer_check_enabled(void) {
@@ -13209,7 +20884,88 @@ static bool glm_dsa_cuda_3d_layer_check_enabled(void) {
 #endif
 }
 
-static void forward_glm_dsa_cached_token_cpu(
+static bool glm_dsa_quiet_progress(void) {
+    const char *v = getenv("DS4_GLM_DSA_QUIET_PROGRESS");
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+#ifndef DS4_NO_GPU
+static bool glm_dsa_stream_cache_profile_requested(void) {
+    const char *v = getenv("DS4_GLM_DSA_STREAM_CACHE_PROFILE");
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+static uint64_t glm_dsa_u64_delta(uint64_t after, uint64_t before) {
+    return after >= before ? after - before : after;
+}
+
+static double glm_dsa_f64_delta(double after, double before) {
+    return after >= before ? after - before : after;
+}
+
+static double glm_dsa_profile_gib(uint64_t bytes) {
+    return (double)bytes / (1024.0 * 1024.0 * 1024.0);
+}
+
+static double glm_dsa_profile_mib(uint64_t bytes) {
+    return (double)bytes / (1024.0 * 1024.0);
+}
+
+static void glm_dsa_stream_cache_profile_report(
+        const char                                  *scope,
+        uint32_t                                     pos,
+        const ds4_gpu_stream_expert_cache_stats     *before,
+        const ds4_gpu_stream_expert_cache_stats     *after) {
+    if (!glm_dsa_stream_cache_profile_requested() || !before || !after) return;
+
+    const uint64_t hit_delta =
+        glm_dsa_u64_delta(after->hits, before->hits);
+    const uint64_t miss_delta =
+        glm_dsa_u64_delta(after->misses, before->misses);
+    const uint64_t lookup_delta = hit_delta + miss_delta;
+    const uint64_t total_lookups = after->hits + after->misses;
+    const double hit_rate_delta = lookup_delta ?
+        (double)hit_delta / (double)lookup_delta : 0.0;
+    const double hit_rate_total = total_lookups ?
+        (double)after->hits / (double)total_lookups : 0.0;
+    const uint64_t pread_delta =
+        glm_dsa_u64_delta(after->pread_bytes, before->pread_bytes);
+    const double pread_ms_delta =
+        glm_dsa_f64_delta(after->pread_ms, before->pread_ms);
+
+    fprintf(stderr,
+            "ds4: GLM-DSA stream cache profile %s pos=%u budget=%u entries=%u "
+            "live=%.2f/%.2f GiB expert=%.2f MiB "
+            "hits=+%llu misses=+%llu hit_rate_delta=%.3f hit_rate_total=%.3f "
+            "pread=+%.3f GiB pread_ms=+%.3f evictions=+%llu wraps=+%llu "
+            "allocs=+%llu reuses=+%llu decode_tokens=+%llu\n",
+            scope ? scope : "forward",
+            pos,
+            after->configured_count,
+            after->current_count,
+            glm_dsa_profile_gib(after->live_bytes),
+            glm_dsa_profile_gib(after->target_bytes),
+            glm_dsa_profile_mib(after->expert_bytes),
+            (unsigned long long)hit_delta,
+            (unsigned long long)miss_delta,
+            hit_rate_delta,
+            hit_rate_total,
+            glm_dsa_profile_gib(pread_delta),
+            pread_ms_delta,
+            (unsigned long long)glm_dsa_u64_delta(after->evictions,
+                                                  before->evictions),
+            (unsigned long long)glm_dsa_u64_delta(after->wraps,
+                                                  before->wraps),
+            (unsigned long long)glm_dsa_u64_delta(after->buffer_allocs,
+                                                  before->buffer_allocs),
+            (unsigned long long)glm_dsa_u64_delta(after->buffer_reuses,
+                                                  before->buffer_reuses),
+            (unsigned long long)glm_dsa_u64_delta(after->decode_tokens,
+                                                  before->decode_tokens));
+}
+#endif
+
+static bool forward_glm_dsa_cached_token_cpu(
         float                *logits,
         const ds4_model      *model,
         const ds4_weights    *weights,
@@ -13217,35 +20973,357 @@ static void forward_glm_dsa_cached_token_cpu(
         int                   token,
         uint32_t              pos,
         ds4_backend           backend,
-        bool                  profile_router) {
+        bool                  profile_router,
+        ds4_session_cancel_fn cancel,
+        void                 *cancel_ud,
+        glm_dsa_gpu_scratch  *scratch) {
+    glm_dsa_stage_profile_reset("cached-token", 1);
+    const double t_total = glm_dsa_stage_profile_begin();
     float *cur = xmalloc((size_t)DS4_N_EMBD * sizeof(cur[0]));
     float *next = xmalloc((size_t)DS4_N_EMBD * sizeof(next[0]));
-
+    uint32_t start_il = 0;
+    bool output_done = false;
+#ifndef DS4_NO_GPU
+    const bool require_full_graph = glm_dsa_require_metal_full_graph(backend);
+    ds4_gpu_stream_expert_cache_stats stream_cache_stats_before;
+    const bool stream_cache_profile_active =
+        glm_dsa_stream_cache_profile_requested() &&
+        ds4_gpu_stream_expert_cache_get_stats(&stream_cache_stats_before) != 0;
+    bool decode_graph_active = false;
+    bool cur_valid = false;
+    if (!require_full_graph) {
+        embed_token_f16(model, weights, token, cur);
+        cur_valid = true;
+    }
+#else
+    bool cur_valid = true;
     embed_token_f16(model, weights, token, cur);
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+#endif
+
+#ifndef DS4_NO_GPU
+    if (scratch &&
+        getenv("DS4_GLM_DSA_DISABLE_METAL_LAYER_CHAIN") == NULL &&
+        getenv("DS4_GLM_DSA_DISABLE_METAL_DENSE_CHAIN") == NULL) {
+        const uint64_t embd_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+        bool chain_ok =
+            glm_dsa_gpu_scratch_ensure(&scratch->dst0,
+                                       &scratch->dst0_bytes,
+                                       embd_bytes) &&
+            glm_dsa_gpu_scratch_ensure(&scratch->dst1,
+                                       &scratch->dst1_bytes,
+                                       embd_bytes);
+        const bool dense_chain_enabled =
+            glm_dsa_metal_attention_enabled(backend, cache->cap) &&
+            glm_dsa_metal_q_path_enabled(backend);
+        const bool sparse_chain_enabled =
+            dense_chain_enabled &&
+            glm_dsa_metal_sparse_layer_enabled(backend) &&
+            glm_dsa_backend_moe_enabled(backend);
+        const bool decode_graph_enabled =
+            glm_dsa_metal_decode_graph_enabled(backend, cache->cap,
+                                               profile_router);
+        decode_graph_active = decode_graph_enabled;
+        if (require_full_graph && !decode_graph_enabled) {
+            ds4_die("GLM-DSA Metal full graph required but cached decode graph is unavailable");
+        }
+        if (require_full_graph && !glm_dsa_metal_output_graph_enabled()) {
+            ds4_die("GLM-DSA Metal full graph required but decode tensor output graph is unavailable");
+        }
+        const ds4_gpu_tensor *src_tensor = NULL;
+        ds4_gpu_tensor *dst_tensor = scratch->dst0;
+        bool decode_embed_tensor_used = false;
+        bool chain_used_sparse = false;
+        bool decode_graph_batch = false;
+        uint32_t il = 0;
+        if (chain_ok && decode_graph_enabled) {
+            chain_ok = ds4_gpu_begin_commands() != 0;
+            decode_graph_batch = chain_ok;
+        }
+        if (chain_ok && glm_dsa_metal_decode_embed_tensor_enabled(backend)) {
+            chain_ok =
+                weights->token_embd &&
+                weights->token_embd->type == DS4_TENSOR_F16 &&
+                weights->token_embd->dim[0] == DS4_N_EMBD &&
+                weights->token_embd->dim[1] <= UINT32_MAX &&
+                token >= 0 &&
+                (uint64_t)token < weights->token_embd->dim[1] &&
+                glm_dsa_gpu_scratch_ensure(&scratch->inp,
+                                           &scratch->inp_bytes,
+                                           embd_bytes) &&
+                ds4_gpu_embed_token_hc_tensor(scratch->inp,
+                                              model->map,
+                                              model->size,
+                                              weights->token_embd->abs_offset,
+                                              (uint32_t)weights->token_embd->dim[1],
+                                              (uint32_t)token,
+                                              DS4_N_EMBD,
+                                              1) != 0;
+            if (chain_ok) {
+                src_tensor = scratch->inp;
+                decode_embed_tensor_used = true;
+                static bool notice_printed = false;
+                if (!notice_printed) {
+                    fprintf(stderr,
+                            "ds4: GLM-DSA using Metal decode embedding tensor "
+                            "(token_embd row copied on GPU)\n");
+                    notice_printed = true;
+                }
+            } else {
+                if (decode_graph_batch) {
+                    (void)ds4_gpu_end_commands();
+                    decode_graph_batch = false;
+                }
+                if (require_full_graph) {
+                    ds4_die("GLM-DSA Metal full graph required but decode embedding tensor path was unavailable");
+                }
+            }
+        } else if (require_full_graph) {
+            if (decode_graph_batch) {
+                (void)ds4_gpu_end_commands();
+                decode_graph_batch = false;
+            }
+            ds4_die("GLM-DSA Metal full graph required but decode embedding tensor path is unavailable");
+        }
+        for (; chain_ok && il < DS4_N_LAYER; il++) {
+            const bool dense_layer = glm_dsa_layer_is_dense_ffn(il);
+            if ((dense_layer && !dense_chain_enabled) ||
+                (!dense_layer && !sparse_chain_enabled)) {
+                break;
+            }
+            if (cancel && cancel(cancel_ud)) {
+                if (decode_graph_batch) (void)ds4_gpu_end_commands();
+                fputc('\n', stderr);
+                free(next);
+                free(cur);
+                return false;
+            }
+            const double t_layer = glm_dsa_stage_profile_begin();
+            if (il == 0 && !src_tensor && !cur_valid) {
+                embed_token_f16(model, weights, token, cur);
+                cur_valid = true;
+            }
+            const float *layer_cpu =
+                (il == 0 && !decode_embed_tensor_used) ? cur : NULL;
+            if (dense_layer) {
+                chain_ok =
+                    glm_layer_forward_cached_dense_tensor_impl(
+                            NULL,
+                            dst_tensor,
+                            model,
+                            &weights->layer[il],
+                            &cache->layer[il],
+                            src_tensor,
+                            layer_cpu,
+                            pos,
+                            il,
+                            cache->cap,
+                            backend,
+                            scratch);
+            } else {
+                chain_ok =
+                    glm_layer_forward_cached_sparse_tensor_impl(
+                            NULL,
+                            dst_tensor,
+                            model,
+                            &weights->layer[il],
+                            &cache->layer[il],
+                            src_tensor,
+                            layer_cpu,
+                            pos,
+                            il,
+                            cache->cap,
+                            profile_router,
+                            backend,
+                            scratch);
+                if (chain_ok) chain_used_sparse = true;
+            }
+            if (!chain_ok) {
+                if (il != 0) {
+                    ds4_die("GLM-DSA Metal cached layer chain failed after partial cache update");
+                }
+                break;
+            }
+            glm_dsa_stage_profile_add(GLM_DSA_STAGE_LAYER, t_layer);
+            src_tensor = dst_tensor;
+            dst_tensor = dst_tensor == scratch->dst0 ? scratch->dst1 : scratch->dst0;
+            if (!glm_dsa_quiet_progress()) {
+                fprintf(stderr, "ds4: GLM-DSA cached token %u layer %u/%u\r",
+                        pos + 1u, il + 1u, DS4_N_LAYER);
+                fflush(stderr);
+            }
+        }
+        if (chain_ok && il != 0 && src_tensor) {
+            if (il == DS4_N_LAYER && logits) {
+                if (decode_graph_batch &&
+                    !glm_dsa_metal_output_graph_enabled()) {
+                    const bool end_ok = ds4_gpu_end_commands() != 0;
+                    decode_graph_batch = false;
+                    if (!end_ok) {
+                        ds4_die("GLM-DSA Metal decode graph failed before output head");
+                    }
+                }
+                const double t_output = glm_dsa_stage_profile_begin();
+                output_done = glm_output_logits_one_backend_tensor(logits,
+                                                                   model,
+                                                                   weights,
+                                                                   src_tensor,
+                                                                   backend);
+                if (decode_graph_batch) {
+                    decode_graph_batch = ds4_gpu_commands_active() != 0;
+                }
+                if (output_done) {
+                    glm_dsa_stage_profile_add(GLM_DSA_STAGE_OUTPUT, t_output);
+                }
+            }
+            if (decode_graph_batch) {
+                const bool end_ok = ds4_gpu_end_commands() != 0;
+                decode_graph_batch = false;
+                if (!end_ok) {
+                    if (il != 0) {
+                        ds4_die("GLM-DSA Metal decode graph failed after partial cache update");
+                    }
+                    chain_ok = false;
+                }
+            }
+            if (!output_done && (logits || il < DS4_N_LAYER)) {
+                if (ds4_gpu_tensor_read(src_tensor, 0, cur, embd_bytes) == 0) {
+                    ds4_die("GLM-DSA Metal cached layer chain readback failed");
+                }
+                cur_valid = true;
+            }
+            start_il = il;
+            static bool decode_graph_notice_printed = false;
+            static bool chain_notice_printed = false;
+            if (decode_graph_enabled && il == DS4_N_LAYER && output_done) {
+                if (!decode_graph_notice_printed) {
+                    if (glm_dsa_metal_output_graph_enabled()) {
+                        fprintf(stderr,
+                                "ds4: GLM-DSA using Metal cached decode graph "
+                                "(single command batch through dense+sparse layers "
+                                "and tensor output head; logits read back)\n");
+                    } else {
+                        fprintf(stderr,
+                                "ds4: GLM-DSA using Metal cached decode graph "
+                                "(single command batch across dense+sparse layers; "
+                                "tensor output head/logits read back separately)\n");
+                    }
+                    decode_graph_notice_printed = true;
+                }
+            } else if (!chain_notice_printed) {
+                if (il == DS4_N_LAYER && output_done) {
+                    fprintf(stderr,
+                            "ds4: GLM-DSA using Metal cached layer chain "
+                            "(hidden tensor resident through output head; logits read back)\n");
+                } else if (il == DS4_N_LAYER) {
+                    fprintf(stderr,
+                            "ds4: GLM-DSA using Metal cached layer chain "
+                            "(hidden tensor resident across dense+sparse layers)\n");
+                } else if (chain_used_sparse) {
+                    fprintf(stderr,
+                            "ds4: GLM-DSA using Metal cached partial layer chain "
+                            "(hidden tensor resident across dense+sparse prefix)\n");
+                } else {
+                    fprintf(stderr,
+                            "ds4: GLM-DSA using Metal cached dense prefix chain "
+                            "(hidden tensor resident across dense layers)\n");
+                }
+                chain_notice_printed = true;
+            }
+        }
+        if (decode_graph_batch) {
+            const bool end_ok = ds4_gpu_end_commands() != 0;
+            decode_graph_batch = false;
+            if (!end_ok || il != 0) {
+                ds4_die("GLM-DSA Metal decode graph failed before fallback");
+            }
+            chain_ok = false;
+        }
+    }
+#else
+    (void)start_il;
+#endif
+
+#ifndef DS4_NO_GPU
+    if (start_il < DS4_N_LAYER &&
+        glm_dsa_decode_cache_cpu_stale_range(cache, start_il, DS4_N_LAYER)) {
+        ds4_die("GLM-DSA Metal cached layer chain cannot fall back with stale CPU KV cache");
+    }
+    if (require_full_graph && !decode_graph_active) {
+        ds4_die("GLM-DSA Metal full graph required but cached decode graph was not used");
+    }
+    if (require_full_graph && start_il < DS4_N_LAYER) {
+        ds4_die("GLM-DSA Metal full graph required but cached decode graph did not cover every layer");
+    }
+#endif
+
+    if (start_il < DS4_N_LAYER && !cur_valid) {
+        embed_token_f16(model, weights, token, cur);
+        cur_valid = true;
+    }
+    for (uint32_t il = start_il; il < DS4_N_LAYER; il++) {
+        if (cancel && cancel(cancel_ud)) {
+            fputc('\n', stderr);
+            free(next);
+            free(cur);
+            return false;
+        }
+        const double t_layer = glm_dsa_stage_profile_begin();
         glm_layer_forward_cached_one(next, model, &weights->layer[il],
                                      &cache->layer[il], cur, pos, il,
                                      cache->cap,
                                      profile_router,
-                                     backend);
+                                     backend,
+                                     scratch);
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_LAYER, t_layer);
         float *tmp = cur;
         cur = next;
         next = tmp;
-        fprintf(stderr, "ds4: GLM-DSA cached token %u layer %u/%u\r",
-                pos + 1u, il + 1u, DS4_N_LAYER);
-        fflush(stderr);
+        if (!glm_dsa_quiet_progress()) {
+            fprintf(stderr, "ds4: GLM-DSA cached token %u layer %u/%u\r",
+                    pos + 1u, il + 1u, DS4_N_LAYER);
+            fflush(stderr);
+        }
     }
-    fputc('\n', stderr);
+    if (!glm_dsa_quiet_progress()) fputc('\n', stderr);
+    if (cancel && cancel(cancel_ud)) {
+        free(next);
+        free(cur);
+        return false;
+    }
 
 #ifdef DS4_NO_GPU
     (void)backend;
+    const double t_output = glm_dsa_stage_profile_begin();
     glm_output_logits_one(logits, model, weights, cur);
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_OUTPUT, t_output);
 #else
-    glm_output_logits_one_backend(logits, model, weights, cur, backend);
+    if (!output_done && logits) {
+        if (require_full_graph) {
+            ds4_die("GLM-DSA Metal full graph required but tensor output head was unavailable");
+        }
+        const double t_output = glm_dsa_stage_profile_begin();
+        glm_output_logits_one_backend(logits, model, weights, cur, backend);
+        glm_dsa_stage_profile_add(GLM_DSA_STAGE_OUTPUT, t_output);
+    }
 #endif
 
     free(next);
     free(cur);
+    glm_dsa_stage_profile_add(GLM_DSA_STAGE_TOTAL, t_total);
+    glm_dsa_stage_profile_report();
+#ifndef DS4_NO_GPU
+    if (stream_cache_profile_active) {
+        ds4_gpu_stream_expert_cache_stats stream_cache_stats_after;
+        if (ds4_gpu_stream_expert_cache_get_stats(
+                    &stream_cache_stats_after) != 0) {
+            glm_dsa_stream_cache_profile_report("cached-token",
+                                                pos,
+                                                &stream_cache_stats_before,
+                                                &stream_cache_stats_after);
+        }
+    }
+#endif
+    return true;
 }
 
 /* Allocation-free logits head for CPU decode. */
@@ -16817,6 +24895,34 @@ static bool metal_graph_decode_iq2_selected_slots_expected(
            getenv("DS4_METAL_DISABLE_IQ2_SELECTED_EXPERT_VIEWS") == NULL;
 }
 
+static bool metal_graph_decode_q2_selected_slots_expected(
+        const ds4_gpu_graph     *g,
+        const ds4_layer_weights *layer) {
+    return g &&
+           g->ssd_streaming &&
+           !g->quality &&
+           layer &&
+           layer->ffn_gate_exps &&
+           layer->ffn_up_exps &&
+           layer->ffn_down_exps &&
+           layer->ffn_gate_exps->type == DS4_TENSOR_Q2_K &&
+           layer->ffn_up_exps->type == DS4_TENSOR_Q2_K &&
+           layer->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
+           DS4_N_EXPERT_USED > 0 &&
+           DS4_N_EXPERT_USED <= DS4_MAX_EXPERT_USED &&
+           DS4_N_EXPERT >= 128 &&
+           getenv("DS4_METAL_MOE_WRITE_CLAMPED_ACT") == NULL &&
+           getenv("DS4_METAL_DISABLE_ROUTED_PAIR_SWIGLU_FUSION") == NULL &&
+           getenv("DS4_METAL_DISABLE_Q2_SELECTED_EXPERT_VIEWS") == NULL;
+}
+
+static bool metal_graph_decode_stream_cache_selected_slots_expected(
+        const ds4_gpu_graph     *g,
+        const ds4_layer_weights *layer) {
+    return metal_graph_decode_iq2_selected_slots_expected(g, layer) ||
+           metal_graph_decode_q2_selected_slots_expected(g, layer);
+}
+
 static bool metal_graph_decode_cuda_selected_slots_expected(
         const ds4_gpu_graph     *g,
         const ds4_layer_weights *layer) {
@@ -17034,11 +25140,11 @@ static bool metal_graph_streaming_expert_hotlist_load_default(
     return true;
 }
 
-static uint32_t metal_graph_streaming_expert_preload_count(
-        const ds4_gpu_graph *g,
-        uint32_t             cache_budget) {
-    if (!g || cache_budget == 0) return 0;
-    uint32_t preload = g->streaming_preload_experts;
+static uint32_t streaming_expert_preload_count(
+        uint32_t requested_preload,
+        uint32_t cache_budget) {
+    if (cache_budget == 0) return 0;
+    uint32_t preload = requested_preload;
     if (preload == 0) {
         preload = cache_budget;
         /* Auto mode is a hot seed, not a request to synchronously fill the
@@ -17061,6 +25167,44 @@ static uint32_t metal_graph_streaming_expert_preload_count(
     const uint64_t max_possible = (uint64_t)DS4_N_LAYER * DS4_N_EXPERT;
     if ((uint64_t)preload > max_possible) preload = (uint32_t)max_possible;
     return preload;
+}
+
+static uint32_t streaming_expert_preload_env_override(
+        uint32_t    requested_preload,
+        const char *primary_name,
+        const char *fallback_name) {
+    const char *name = primary_name;
+    const char *env = name ? getenv(name) : NULL;
+    if ((!env || !env[0]) && fallback_name) {
+        name = fallback_name;
+        env = getenv(name);
+    }
+    if (!env || !env[0]) return requested_preload;
+
+    char *end = NULL;
+    unsigned long v = strtoul(env, &end, 10);
+    if (end == env || *end != '\0') {
+        fprintf(stderr,
+                "ds4: ignoring invalid streaming expert hotlist preload "
+                "%s=%s\n",
+                name ? name : "(env)",
+                env);
+        return requested_preload;
+    }
+    return v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
+}
+
+static uint32_t metal_graph_streaming_expert_preload_count(
+        const ds4_gpu_graph *g,
+        uint32_t             cache_budget) {
+    if (!g) return 0;
+    const uint32_t requested_preload =
+        streaming_expert_preload_env_override(
+                g->streaming_preload_experts,
+                NULL,
+                "DS4_METAL_STREAMING_EXPERT_HOTLIST_PRELOAD");
+    return streaming_expert_preload_count(requested_preload,
+                                          cache_budget);
 }
 
 static bool metal_graph_decode_set_hash_selected_override(
@@ -22756,7 +30900,7 @@ static bool metal_graph_seed_streaming_expert_cache_from_prefill(
     uint32_t seeded_rows = 0;
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const ds4_layer_weights *layer = &weights->layer[il];
-        if (!metal_graph_decode_iq2_selected_slots_expected(g, layer)) continue;
+        if (!metal_graph_decode_stream_cache_selected_slots_expected(g, layer)) continue;
 
         const uint64_t gate_row_bytes = routed_expert_row_bytes(layer->ffn_gate_exps);
         const uint64_t down_row_bytes = routed_expert_row_bytes(layer->ffn_down_exps);
@@ -22808,7 +30952,7 @@ static bool metal_graph_seed_streaming_expert_cache_from_hotlist(
     uint32_t cache_budget = 0;
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const ds4_layer_weights *layer = &weights->layer[il];
-        if (!metal_graph_decode_iq2_selected_slots_expected(g, layer)) continue;
+        if (!metal_graph_decode_stream_cache_selected_slots_expected(g, layer)) continue;
 
         const uint64_t gate_row_bytes = routed_expert_row_bytes(layer->ffn_gate_exps);
         const uint64_t down_row_bytes = routed_expert_row_bytes(layer->ffn_down_exps);
@@ -22881,7 +31025,7 @@ static bool metal_graph_seed_streaming_expert_cache_from_hotlist(
         const uint32_t n = counts[il];
         if (n == 0) continue;
         const ds4_layer_weights *layer = &weights->layer[il];
-        if (!metal_graph_decode_iq2_selected_slots_expected(g, layer)) continue;
+        if (!metal_graph_decode_stream_cache_selected_slots_expected(g, layer)) continue;
 
         const uint64_t gate_row_bytes = routed_expert_row_bytes(layer->ffn_gate_exps);
         const uint64_t down_row_bytes = routed_expert_row_bytes(layer->ffn_down_exps);
@@ -22922,6 +31066,138 @@ static bool metal_graph_seed_streaming_expert_cache_from_hotlist(
         fprintf(stderr,
                 "ds4: Metal streaming expert hotlist seed source=%s preload=%u loaded=%u layers=%u experts=%u time=%.3f ms\n",
                 source_name,
+                preload_count,
+                loaded,
+                seeded_layers,
+                seeded_experts,
+                (now_sec() - t0) * 1000.0);
+    }
+    return true;
+}
+
+static bool glm_dsa_streaming_layer_hotlist_seedable(
+        const ds4_layer_weights *layer) {
+    if (!layer ||
+        !layer->ffn_gate_exps ||
+        !layer->ffn_up_exps ||
+        !layer->ffn_down_exps ||
+        DS4_N_EXPERT == 0 ||
+        DS4_N_EXPERT > DS4_MAX_EXPERT ||
+        DS4_N_EXPERT_USED == 0 ||
+        DS4_N_EXPERT_USED > DS4_MAX_EXPERT_USED) {
+        return false;
+    }
+    return tensor_type_has_routed_gate_up_kernel(layer->ffn_gate_exps->type) &&
+           tensor_type_has_routed_gate_up_kernel(layer->ffn_up_exps->type) &&
+           tensor_type_has_routed_down_kernel(layer->ffn_down_exps->type) &&
+           layer->ffn_gate_exps->dim[2] == DS4_N_EXPERT &&
+           layer->ffn_up_exps->dim[2] == DS4_N_EXPERT &&
+           layer->ffn_down_exps->dim[2] == DS4_N_EXPERT;
+}
+
+static bool glm_dsa_seed_streaming_expert_cache_from_hotlist(
+        const ds4_model   *model,
+        const ds4_weights *weights,
+        uint32_t           cache_budget,
+        uint32_t           requested_preload) {
+    if (!model || !weights || cache_budget == 0) return true;
+    if (getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_HOTLIST") != NULL ||
+        getenv("DS4_GLM_DSA_DISABLE_STREAMING_EXPERT_HOTLIST") != NULL) {
+        return true;
+    }
+
+    const char *path = getenv("DS4_GLM_DSA_STREAMING_EXPERT_HOTLIST");
+    if (!path || !path[0]) path = getenv("DS4_METAL_STREAMING_EXPERT_HOTLIST");
+    if (!path || !path[0]) return true;
+
+    requested_preload =
+        streaming_expert_preload_env_override(
+                requested_preload,
+                "DS4_GLM_DSA_STREAMING_EXPERT_HOTLIST_PRELOAD",
+                "DS4_METAL_STREAMING_EXPERT_HOTLIST_PRELOAD");
+    const uint32_t preload_count =
+        streaming_expert_preload_count(requested_preload, cache_budget);
+    if (preload_count == 0) return true;
+
+    const uint32_t current_count =
+        ds4_gpu_stream_expert_cache_current_count();
+    const bool profile =
+        getenv("DS4_METAL_STREAMING_EXPERT_HOTLIST_PROFILE") != NULL ||
+        getenv("DS4_GLM_DSA_STREAMING_EXPERT_HOTLIST_PROFILE") != NULL;
+    if (current_count >= preload_count) {
+        if (profile) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA streaming expert hotlist seed skipped "
+                    "preload=%u current=%u\n",
+                    preload_count,
+                    current_count);
+        }
+        return true;
+    }
+
+    int32_t experts[DS4_MAX_LAYER][DS4_MAX_EXPERT];
+    uint32_t priorities[DS4_MAX_LAYER][DS4_MAX_EXPERT];
+    uint32_t counts[DS4_MAX_LAYER];
+    bool seen[DS4_MAX_LAYER][DS4_MAX_EXPERT];
+    memset(experts, 0, sizeof(experts));
+    memset(priorities, 0, sizeof(priorities));
+    memset(counts, 0, sizeof(counts));
+    memset(seen, 0, sizeof(seen));
+
+    uint32_t loaded = 0;
+    if (!metal_graph_streaming_expert_hotlist_load_file(path,
+                                                        preload_count,
+                                                        experts,
+                                                        priorities,
+                                                        counts,
+                                                        seen,
+                                                        &loaded)) {
+        return false;
+    }
+    if (loaded == 0) return true;
+
+    const double t0 = profile ? now_sec() : 0.0;
+    uint32_t seeded_layers = 0;
+    uint32_t seeded_experts = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const uint32_t n = counts[il];
+        if (n == 0) continue;
+        const ds4_layer_weights *layer = &weights->layer[il];
+        if (!glm_dsa_streaming_layer_hotlist_seedable(layer)) continue;
+
+        uint64_t gate_expert_bytes = 0;
+        uint64_t down_expert_bytes = 0;
+        if (!streaming_layer_gate_down_expert_bytes(layer,
+                                                    &gate_expert_bytes,
+                                                    &down_expert_bytes)) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA streaming hotlist seed could not measure "
+                    "expert size at layer %u\n",
+                    il);
+            return false;
+        }
+        const ds4_gpu_stream_expert_table table =
+            graph_stream_expert_table_make(model,
+                                           layer,
+                                           il,
+                                           gate_expert_bytes,
+                                           down_expert_bytes);
+        if (ds4_gpu_stream_expert_cache_seed_experts(
+                    &table,
+                    experts[il],
+                    priorities[il],
+                    n) == 0) {
+            return false;
+        }
+        seeded_layers++;
+        seeded_experts += n;
+    }
+
+    if (profile) {
+        fprintf(stderr,
+                "ds4: GLM-DSA streaming expert hotlist seed source=%s "
+                "preload=%u loaded=%u layers=%u experts=%u time=%.3f ms\n",
+                path,
                 preload_count,
                 loaded,
                 seeded_layers,
@@ -26337,6 +34613,7 @@ struct ds4_session {
 #endif
     ds4_kv_cache cpu_cache;
     ds4_cpu_decode_scratch cpu_scratch;
+    glm_dsa_decode_cache glm_dsa_cache;
     token_vec checkpoint;
     float *logits;
     float *mtp_logits;
@@ -26647,7 +34924,12 @@ static DS4_MAYBE_UNUSED int payload_read_tensor_span_f32_as_f16(FILE *fp, ds4_gp
 #endif
 
 static bool ds4_session_is_cpu(const ds4_session *s) {
-    return s && s->engine && s->engine->backend == DS4_BACKEND_CPU;
+    return s && s->engine && !s->engine->glm_dsa &&
+           s->engine->backend == DS4_BACKEND_CPU;
+}
+
+static bool ds4_session_is_glm_dsa(const ds4_session *s) {
+    return s && s->engine && s->engine->glm_dsa;
 }
 
 static uint32_t session_cpu_raw_live_rows(const ds4_session *s) {
@@ -26695,6 +34977,15 @@ static void session_cpu_reset_cache(ds4_session *s) {
     kv_cache_init(&s->cpu_cache, (uint32_t)s->ctx_size, 0);
 }
 
+static void session_glm_dsa_reset_cache(ds4_session *s) {
+    glm_dsa_decode_cache_free(&s->glm_dsa_cache);
+    glm_dsa_decode_cache_init(&s->glm_dsa_cache, (uint32_t)s->ctx_size);
+}
+
+static uint32_t session_glm_dsa_cache_len(const ds4_session *s) {
+    return s ? s->glm_dsa_cache.layer[0].len : 0;
+}
+
 static bool ds4_layer_payload_range_valid(uint32_t layer_start, uint32_t layer_end) {
     return layer_start <= layer_end && layer_end < (uint32_t)DS4_N_LAYER;
 }
@@ -26706,6 +34997,7 @@ uint64_t ds4_session_layer_payload_bytes(ds4_session *s,
         !ds4_layer_payload_range_valid(layer_start, layer_end))
         return 0;
     if (ds4_session_is_cpu(s)) return 0;
+    if (ds4_session_is_glm_dsa(s)) return 0;
 #ifdef DS4_NO_GPU
     (void)layer_start;
     (void)layer_end;
@@ -26744,6 +35036,10 @@ int ds4_session_save_layer_payload(ds4_session *s, FILE *fp,
     }
     if (ds4_session_is_cpu(s)) {
         payload_set_err(err, errlen, "distributed layer payloads require the graph backend");
+        return 1;
+    }
+    if (ds4_session_is_glm_dsa(s)) {
+        payload_set_err(err, errlen, "GLM-DSA session layer payloads are not supported yet");
         return 1;
     }
 #ifdef DS4_NO_GPU
@@ -26880,6 +35176,10 @@ int ds4_session_load_layer_payload(ds4_session *s, FILE *fp,
     }
     if (ds4_session_is_cpu(s)) {
         payload_set_err(err, errlen, "distributed layer payloads require the graph backend");
+        return 1;
+    }
+    if (ds4_session_is_glm_dsa(s)) {
+        payload_set_err(err, errlen, "GLM-DSA session layer payloads are not supported yet");
         return 1;
     }
 #ifdef DS4_NO_GPU
@@ -27238,6 +35538,7 @@ static bool spec_frontier_commit_prefix1(ds4_session *s) {
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
     if (!s || !s->checkpoint_valid) return 0;
     if (s->distributed) return 0;
+    if (ds4_session_is_glm_dsa(s)) return 0;
     if (ds4_session_is_cpu(s)) {
         uint64_t bytes = (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t);
         bytes += (uint64_t)s->checkpoint.len * sizeof(uint32_t);
@@ -27300,6 +35601,10 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
         payload_set_err(err, errlen, "session has no valid checkpoint to stage");
         return 1;
     }
+    if (ds4_session_is_glm_dsa(s)) {
+        payload_set_err(err, errlen, "GLM-DSA session payloads are not supported yet");
+        return 1;
+    }
 
     char tmpl[] = "/tmp/ds4-session-payload.XXXXXX";
     int fd = mkstemp(tmpl);
@@ -27350,6 +35655,10 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
     }
     if (s->distributed) {
         return ds4_dist_session_save_payload(s->distributed, s, fp, err, errlen);
+    }
+    if (ds4_session_is_glm_dsa(s)) {
+        payload_set_err(err, errlen, "GLM-DSA session payloads are not supported yet");
+        return 1;
     }
     if (ds4_session_is_cpu(s)) {
         const uint32_t raw_live = session_cpu_raw_live_rows(s);
@@ -27559,6 +35868,10 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
     }
     if (s->distributed) {
         return ds4_dist_session_load_payload(s->distributed, s, fp, payload_bytes, err, errlen);
+    }
+    if (ds4_session_is_glm_dsa(s)) {
+        payload_set_err(err, errlen, "GLM-DSA session payloads are not supported yet");
+        return 1;
     }
     uint64_t remaining = payload_bytes;
     uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS];
@@ -27928,6 +36241,10 @@ int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *
         payload_set_err(err, errlen, "distributed session snapshots are not supported yet");
         return 1;
     }
+    if (ds4_session_is_glm_dsa(s)) {
+        payload_set_err(err, errlen, "GLM-DSA session snapshots are not supported yet");
+        return 1;
+    }
     const uint64_t bytes = ds4_session_payload_bytes(s);
     if (bytes == 0) {
         payload_set_err(err, errlen, "session has no valid checkpoint to snapshot");
@@ -27969,6 +36286,10 @@ int ds4_session_load_snapshot(ds4_session *s, const ds4_session_snapshot *snap, 
     }
     if (s->distributed) {
         payload_set_err(err, errlen, "distributed session snapshots are not supported yet");
+        return 1;
+    }
+    if (ds4_session_is_glm_dsa(s)) {
+        payload_set_err(err, errlen, "GLM-DSA session snapshots are not supported yet");
         return 1;
     }
     if (snap->len > (uint64_t)SIZE_MAX) {
@@ -28419,7 +36740,14 @@ int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *prompt) {
 
     if (e->glm_dsa) {
         float *logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(logits[0]));
-        forward_glm_dsa_first_token_cpu(logits, model, weights, prompt->v[0], e->backend);
+#ifndef DS4_NO_GPU
+        glm_dsa_gpu_scratch scratch = {0};
+        glm_dsa_gpu_scratch *gpu_scratch = &scratch;
+#else
+        glm_dsa_gpu_scratch *gpu_scratch = NULL;
+#endif
+        forward_glm_dsa_first_token_cpu(logits, model, weights,
+                                        prompt->v[0], e->backend, gpu_scratch);
         print_vec_stats("glm-dsa first-token logits", logits, DS4_N_VOCAB);
 
         int best[8];
@@ -28443,6 +36771,9 @@ int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *prompt) {
                 vocab->token[best[i]].ptr);
         }
 
+#ifndef DS4_NO_GPU
+        glm_dsa_gpu_scratch_free(&scratch);
+#endif
         free(logits);
         return 0;
     }
@@ -28511,8 +36842,9 @@ int ds4_engine_glm_dsa_prompt_test(ds4_engine *e, const ds4_tokens *prompt) {
             "ds4: GLM-DSA short-prompt prefill uses dense causal attention "
             "because prompt tokens (%d) <= indexer top-k (%u)\n",
             prompt->len, DS4_N_INDEXER_TOP_K);
-    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, NULL,
-                                      e->backend, true);
+    (void)forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt,
+                                            NULL, e->backend, true,
+                                            NULL, NULL, NULL);
     print_vec_stats("glm-dsa prompt logits", logits, DS4_N_VOCAB);
 
     int best[8];
@@ -28665,8 +36997,10 @@ int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int 
 
     fprintf(stderr,
             "ds4: GLM-DSA greedy diagnostic uses a CPU incremental short-prompt KV cache\n");
-    forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt, &cache,
-                                      e->backend, true);
+    (void)forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt,
+                                            &cache, e->backend, true,
+                                            NULL, NULL,
+                                            glm_dsa_decode_cache_gpu_scratch(&cache));
     if (cache_check &&
         glm_dsa_cache_check_logits(model, weights, &transcript, logits, "prefill") != 0) {
         fprintf(stderr, "ds4: GLM-DSA prefill cache check failed\n");
@@ -28696,8 +37030,11 @@ int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int 
         token_vec_push(&transcript, token);
 
         if (i + 1u < steps) {
-            forward_glm_dsa_cached_token_cpu(logits, model, weights, &cache,
-                                             token, pos, e->backend, true);
+            (void)forward_glm_dsa_cached_token_cpu(logits, model, weights,
+                                                   &cache, token, pos,
+                                                   e->backend, true,
+                                                   NULL, NULL,
+                                                   glm_dsa_decode_cache_gpu_scratch(&cache));
             if (cache_check &&
                 glm_dsa_cache_check_logits(model, weights, &transcript, logits,
                                            "decode") != 0) {
@@ -28712,6 +37049,159 @@ int ds4_engine_glm_dsa_greedy_test(ds4_engine *e, const ds4_tokens *prompt, int 
         pos++;
     }
     fputc('\n', stdout);
+
+    free(logits);
+    token_vec_free(&transcript);
+    glm_dsa_decode_cache_free(&cache);
+    return 0;
+}
+
+int ds4_engine_glm_dsa_preview(
+        ds4_engine        *e,
+        const ds4_tokens  *prompt,
+        int                n_predict,
+        int                ctx_size,
+        float              temperature,
+        float              top_p,
+        float              min_p,
+        uint64_t          *rng,
+        ds4_session_cancel_fn cancel,
+        void              *cancel_ud,
+        ds4_token_emit_fn  emit,
+        ds4_generation_done_fn done,
+        void              *emit_ud) {
+    if (!e || !e->glm_dsa) {
+        fprintf(stderr, "ds4: --glm-dsa-preview requires a GLM-DSA model\n");
+        return 1;
+    }
+    if (!prompt || prompt->len <= 0) {
+        fprintf(stderr, "ds4: GLM-DSA preview requires a non-empty prompt\n");
+        return 1;
+    }
+    if (n_predict <= 0) {
+        fprintf(stderr, "ds4: GLM-DSA preview requires -n greater than zero\n");
+        return 1;
+    }
+
+    uint32_t ctx_limit = ctx_size > 0 ? (uint32_t)ctx_size : 64u;
+    if (ctx_limit > DS4_N_INDEXER_TOP_K) {
+        fprintf(stderr,
+                "ds4: GLM-DSA preview context capped at %u tokens by indexer.top_k\n",
+                DS4_N_INDEXER_TOP_K);
+        ctx_limit = DS4_N_INDEXER_TOP_K;
+    }
+    if (ctx_limit < 2) ctx_limit = 2;
+    if ((uint32_t)prompt->len >= ctx_limit) {
+        fprintf(stderr,
+                "ds4: GLM-DSA preview prompt has %d tokens, leaving no room in --ctx %u\n",
+                prompt->len, ctx_limit);
+        return 1;
+    }
+
+    uint32_t steps = (uint32_t)n_predict;
+    const uint32_t room = ctx_limit - (uint32_t)prompt->len;
+    if (steps > room) {
+        fprintf(stderr,
+                "ds4: GLM-DSA preview capped at %u generated tokens by --ctx %u\n",
+                room, ctx_limit);
+        steps = room;
+    }
+
+    const ds4_model *model = &e->model;
+    const ds4_weights *weights = &e->weights;
+    const bool cache_check = glm_dsa_cache_check_enabled();
+    glm_dsa_decode_cache cache;
+    glm_dsa_decode_cache_init(&cache, (uint32_t)prompt->len + steps);
+    float *logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(logits[0]));
+    token_vec transcript = {0};
+    ds4_tokens_copy(&transcript, prompt);
+
+    fprintf(stderr,
+            "ds4: GLM-DSA preview uses the short-context GLM driver "
+            "with an incremental KV cache (ctx=%u, generated<=%u)\n",
+            ctx_limit, steps);
+    fprintf(stderr,
+            "ds4: GLM-DSA preview is experimental: no long-context DSA indexer, "
+            "server KV disk, MTP, or main-runtime graph integration yet\n");
+
+    if (!forward_glm_dsa_prompt_cached_cpu(logits, model, weights, prompt,
+                                           &cache, e->backend, true,
+                                           cancel, cancel_ud,
+                                           glm_dsa_decode_cache_gpu_scratch(&cache))) {
+        fprintf(stderr, "ds4: GLM-DSA preview interrupted\n");
+        free(logits);
+        token_vec_free(&transcript);
+        glm_dsa_decode_cache_free(&cache);
+        return 130;
+    }
+    if (cache_check &&
+        glm_dsa_cache_check_logits(model, weights, &transcript, logits, "prefill") != 0) {
+        fprintf(stderr, "ds4: GLM-DSA preview prefill cache check failed\n");
+        free(logits);
+        token_vec_free(&transcript);
+        glm_dsa_decode_cache_free(&cache);
+        return 1;
+    }
+
+    uint64_t local_rng = 0;
+    if (!rng) {
+        local_rng = UINT64_C(0x9e3779b97f4a7c15);
+        rng = &local_rng;
+    }
+
+    uint32_t pos = (uint32_t)prompt->len;
+    for (uint32_t i = 0; i < steps; i++) {
+        if (cancel && cancel(cancel_ud)) {
+            fprintf(stderr, "ds4: GLM-DSA preview interrupted\n");
+            free(logits);
+            token_vec_free(&transcript);
+            glm_dsa_decode_cache_free(&cache);
+            return 130;
+        }
+        const int token =
+            ds4_sample_logits(logits, (int)DS4_N_VOCAB, temperature, 0,
+                              top_p, min_p, rng);
+        if (token == ds4_token_eos(e) ||
+            token == ds4_token_user(e) ||
+            token == ds4_token_assistant(e)) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA preview stopped on special token %d at step %u\n",
+                    token, i + 1u);
+            break;
+        }
+        fprintf(stderr, "ds4: GLM-DSA preview token %u/%u: %d\n",
+                i + 1u, steps, token);
+        if (emit) emit(emit_ud, token);
+        token_vec_push(&transcript, token);
+
+        if (i + 1u < steps) {
+            if (!forward_glm_dsa_cached_token_cpu(logits, model, weights,
+                                                  &cache, token, pos,
+                                                  e->backend, true,
+                                                  cancel, cancel_ud,
+                                                  glm_dsa_decode_cache_gpu_scratch(&cache))) {
+                fprintf(stderr, "ds4: GLM-DSA preview interrupted\n");
+                if (done) done(emit_ud);
+                free(logits);
+                token_vec_free(&transcript);
+                glm_dsa_decode_cache_free(&cache);
+                return 130;
+            }
+            if (cache_check &&
+                glm_dsa_cache_check_logits(model, weights, &transcript, logits,
+                                           "decode") != 0) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA preview decode cache check failed at step %u\n",
+                        i + 1u);
+                free(logits);
+                token_vec_free(&transcript);
+                glm_dsa_decode_cache_free(&cache);
+                return 1;
+            }
+        }
+        pos++;
+    }
+    if (done) done(emit_ud);
 
     free(logits);
     token_vec_free(&transcript);
@@ -28945,13 +37435,35 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
 
     const bool graph_backend = ds4_backend_uses_graph(opt->backend);
     if (graph_backend) ds4_linux_graph_backend_set_oom_score(opt->backend);
+    if (!opt->inspect_only &&
+        glm_dsa_metal_full_graph_env_enabled() &&
+        opt->backend != DS4_BACKEND_METAL) {
+        fprintf(stderr,
+                "ds4: DS4_GLM_DSA_REQUIRE_METAL_FULL_GRAPH requires --metal; refusing to open a non-Metal generation backend\n");
+        ds4_engine_close(e);
+        *out = NULL;
+        return 1;
+    }
     model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only, opt->inspect_only);
     e->glm_dsa = model_arch_is(&e->model, "glm-dsa");
+    const bool glm_dsa_strict_session =
+        e->glm_dsa && glm_dsa_metal_full_graph_env_enabled();
+    if (!opt->inspect_only &&
+        glm_dsa_strict_session &&
+        opt->backend != DS4_BACKEND_METAL) {
+        fprintf(stderr,
+                "ds4: DS4_GLM_DSA_REQUIRE_METAL_FULL_GRAPH requires --metal for GLM-DSA generation\n");
+        ds4_engine_close(e);
+        *out = NULL;
+        return 1;
+    }
     if (!opt->inspect_only &&
         e->glm_dsa &&
         !opt->glm_dsa_single_token_test &&
         !opt->glm_dsa_prompt_test &&
-        !opt->glm_dsa_greedy_test) {
+        !opt->glm_dsa_greedy_test &&
+        !opt->glm_dsa_preview &&
+        !glm_dsa_strict_session) {
         config_reject_inspect_only_architecture(&e->model);
     }
     if (opt->warm_weights) model_warm_weights(&e->model);
@@ -28968,11 +37480,15 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             expert_profile_path = getenv("DS4_EXPERT_PROFILE");
         }
         const char *expert_hotlist_path = getenv("DS4_EXPERT_HOTLIST");
+        const char *expert_grouped_hotlist_path =
+            getenv("DS4_EXPERT_GROUPED_HOTLIST");
         if ((expert_profile_path && expert_profile_path[0]) ||
-            (expert_hotlist_path && expert_hotlist_path[0])) {
+            (expert_hotlist_path && expert_hotlist_path[0]) ||
+            (expert_grouped_hotlist_path && expert_grouped_hotlist_path[0])) {
             ds4_expert_profile_init(expert_profile_path,
                                     expert_hotlist_path,
-                                    "GLM-DSA diagnostic");
+                                    expert_grouped_hotlist_path,
+                                    "GLM-DSA session/diagnostic");
         }
 #ifndef DS4_NO_GPU
         if (graph_backend) {
@@ -29000,9 +37516,54 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                 *out = NULL;
                 return 1;
             }
+            const bool backend_q8_2d =
+                glm_dsa_backend_q8_2d_enabled(e->backend);
+            const bool metal_q_path =
+                glm_dsa_metal_q_path_enabled(e->backend);
+            const bool backend_moe =
+                glm_dsa_backend_moe_enabled(e->backend);
+            const bool backend_moe_full_map =
+                backend_moe &&
+                (e->backend != DS4_BACKEND_METAL ||
+                 glm_dsa_backend_moe_full_map_enabled());
+            const bool backend_moe_streaming =
+                glm_dsa_backend_moe_streaming_enabled(e->backend,
+                                                      backend_moe,
+                                                      backend_moe_full_map);
+            const bool backend_moe_pageable_cache =
+                backend_moe_streaming &&
+                glm_dsa_backend_moe_pageable_cache_enabled();
+            const uint32_t backend_moe_cache_experts =
+                backend_moe_streaming ?
+                glm_dsa_backend_moe_streaming_cache_experts(
+                        &e->weights,
+                        e->ssd_streaming_cache_experts,
+                        e->ssd_streaming_cache_bytes) : 0;
             ds4_gpu_set_quality(e->quality);
-            ds4_gpu_set_ssd_streaming(false);
-
+            ds4_gpu_set_streaming_expert_cache_pageable(
+                    backend_moe_pageable_cache);
+            ds4_gpu_set_ssd_streaming(backend_moe_streaming);
+            const bool backend_moe_split =
+                glm_dsa_strict_session && backend_moe_streaming;
+            ds4_gpu_set_streaming_expert_split(backend_moe_split);
+            const uint32_t backend_moe_layer_floor =
+                backend_moe_split && backend_moe_cache_experts >= 1536u ? 32u : 0u;
+            ds4_gpu_set_streaming_expert_cache_layer_floor(
+                    backend_moe_layer_floor);
+            ds4_gpu_set_streaming_expert_cache_budget(backend_moe_cache_experts);
+            if (backend_moe_split &&
+                getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_SPLIT") == NULL) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA strict enables Metal streaming expert split "
+                        "for cached decode\n");
+            }
+            if (backend_moe_layer_floor != 0 &&
+                getenv("DS4_METAL_STREAMING_EXPERT_LAYER_FLOOR") == NULL) {
+                fprintf(stderr,
+                        "ds4: GLM-DSA strict uses streaming expert layer floor "
+                        "%u for cache eviction\n",
+                        backend_moe_layer_floor);
+            }
 #if !defined(__APPLE__)
             const bool cuda_3d_q8_k =
                 e->backend == DS4_BACKEND_CUDA &&
@@ -29014,13 +37575,19 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             const bool cuda_3d_q8_k = false;
             const bool cuda_3d_q8_v = false;
 #endif
+            const bool metal_3d_q8_k =
+                glm_dsa_metal_3d_q8_k_enabled(e->backend);
+            const bool metal_3d_q8_v =
+                glm_dsa_metal_3d_q8_v_enabled(e->backend);
             ds4_model_map_span_vec spans = {0};
             if (!weights_model_map_glm_dsa_diagnostic_spans(&e->weights,
-                                                            cuda_3d_q8_k,
-                                                            cuda_3d_q8_v,
+                                                            backend_q8_2d || metal_q_path,
+                                                            cuda_3d_q8_k || metal_3d_q8_k,
+                                                            cuda_3d_q8_v || metal_3d_q8_v,
+                                                            backend_moe_full_map,
                                                             &spans)) {
                 fprintf(stderr,
-                        "ds4: %s failed to collect GLM-DSA diagnostic tensors\n",
+                        "ds4: %s failed to collect GLM-DSA session/diagnostic tensors\n",
                         ds4_backend_name(e->backend));
                 free(spans.v);
                 ds4_engine_close(e);
@@ -29040,7 +37607,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                                              spans.len,
                                              spans.max_tensor_bytes)) {
                 fprintf(stderr,
-                        "ds4: %s failed to map GLM-DSA diagnostic tensors\n",
+                        "ds4: %s failed to map GLM-DSA session/diagnostic tensors\n",
                         ds4_backend_name(e->backend));
                 free(offsets);
                 free(sizes);
@@ -29053,10 +37620,33 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             free(sizes);
             free(spans.v);
             (void)ds4_gpu_set_model_fd_for_map(e->model.fd, e->model.map);
+            if (backend_moe_streaming) {
+                uint64_t slab_expert_bytes = 0;
+                if (ds4_streaming_routed_expert_bytes(&e->weights,
+                                                      &slab_expert_bytes)) {
+                    ds4_gpu_set_streaming_expert_cache_expert_bytes(
+                            slab_expert_bytes);
+                }
+                if (!glm_dsa_seed_streaming_expert_cache_from_hotlist(
+                            &e->model,
+                            &e->weights,
+                            backend_moe_cache_experts,
+                            e->ssd_streaming_preload_experts)) {
+                    fprintf(stderr,
+                            "ds4: Metal failed to seed GLM-DSA streaming "
+                            "expert cache from hotlist\n");
+                    ds4_engine_close(e);
+                    *out = NULL;
+                    return 1;
+                }
+            }
 #if !defined(__APPLE__)
             const bool cuda_output_head =
                 e->backend == DS4_BACKEND_CUDA &&
                 !glm_dsa_cuda_output_head_disabled();
+            const char *output_head_desc =
+                cuda_output_head ? "CUDA output head enabled" :
+                                   "CPU output head for now";
             const char *cuda_3d_desc = "CPU GLM Q8_0 3D projections";
             if (cuda_3d_q8_k && cuda_3d_q8_v) {
                 cuda_3d_desc = "CUDA GLM Q8_0 3D K/V projections enabled";
@@ -29065,17 +37655,67 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             } else if (cuda_3d_q8_v) {
                 cuda_3d_desc = "CUDA GLM Q8_0 3D V projection enabled";
             }
+            const char *backend_q8_2d_desc =
+                backend_q8_2d ? "backend GLM Q8_0 2D projections enabled" :
+                                "CPU GLM Q8_0 2D projections";
 #else
-            const bool cuda_output_head = false;
-            const char *cuda_3d_desc = "CPU GLM Q8_0 3D projections";
+            const bool metal_output_head =
+                e->backend == DS4_BACKEND_METAL &&
+                !glm_dsa_metal_output_head_disabled();
+            const char *output_head_desc =
+                metal_output_head ? "Metal output head enabled" :
+                                    "CPU output head for now";
+            const char *cuda_3d_desc =
+                (metal_3d_q8_k && metal_3d_q8_v) ?
+                    "Metal GLM Q8_0 3D K/V projections enabled" :
+                metal_3d_q8_k ?
+                    "Metal GLM Q8_0 3D K projection enabled" :
+                metal_3d_q8_v ?
+                    "Metal GLM Q8_0 3D V projection enabled" :
+                    "CPU GLM Q8_0 3D projections";
+            const bool metal_cpu_q =
+                glm_dsa_backend_q8_2d_cpu_q_enabled(e->backend);
+            const char *backend_q8_2d_desc =
+                metal_q_path ?
+                    (backend_q8_2d ?
+                        "Metal fused Q path and backend GLM Q8_0 2D projections enabled" :
+                        "Metal fused Q path enabled") :
+                    (backend_q8_2d ?
+                        (metal_cpu_q ?
+                            "backend GLM Q8_0 2D projections enabled with CPU attention Q" :
+                            "backend GLM Q8_0 2D projections enabled") :
+                        "CPU GLM Q8_0 2D projections");
 #endif
-            fprintf(stderr,
-                    "ds4: %s backend initialized for GLM-DSA diagnostics "
-                    "(%s, %s)\n",
-                    ds4_backend_name(e->backend),
-                    cuda_output_head ? "CUDA output head enabled" :
-                                       "CPU output head for now",
-                    cuda_3d_desc);
+            const char *backend_moe_desc =
+                backend_moe ?
+                    (backend_moe_full_map ?
+                        "backend routed MoE full-map probe enabled" :
+                        (backend_moe_streaming ?
+                            (backend_moe_pageable_cache ?
+                                "backend routed MoE selected-expert pageable RAM streaming enabled" :
+                                "backend routed MoE selected-expert streaming enabled") :
+                            "backend routed MoE selected-expert path enabled")) :
+                    "CPU routed MoE";
+            if (backend_moe_streaming) {
+                fprintf(stderr,
+                        "ds4: %s backend initialized for GLM-DSA session/diagnostics "
+                        "(%s, %s, %s, %s, cache_experts=%u)\n",
+                        ds4_backend_name(e->backend),
+                        output_head_desc,
+                        cuda_3d_desc,
+                        backend_q8_2d_desc,
+                        backend_moe_desc,
+                        backend_moe_cache_experts);
+            } else {
+                fprintf(stderr,
+                        "ds4: %s backend initialized for GLM-DSA session/diagnostics "
+                        "(%s, %s, %s, %s)\n",
+                        ds4_backend_name(e->backend),
+                        output_head_desc,
+                        cuda_3d_desc,
+                        backend_q8_2d_desc,
+                        backend_moe_desc);
+            }
         }
 #else
         if (graph_backend) {
@@ -29101,11 +37741,15 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         expert_profile_path = getenv("DS4_EXPERT_PROFILE");
     }
     const char *expert_hotlist_path = getenv("DS4_EXPERT_HOTLIST");
+    const char *expert_grouped_hotlist_path =
+        getenv("DS4_EXPERT_GROUPED_HOTLIST");
     if ((expert_profile_path && expert_profile_path[0]) ||
-        (expert_hotlist_path && expert_hotlist_path[0])) {
+        (expert_hotlist_path && expert_hotlist_path[0]) ||
+        (expert_grouped_hotlist_path && expert_grouped_hotlist_path[0])) {
         if (e->backend == DS4_BACKEND_METAL) {
             ds4_expert_profile_init(expert_profile_path,
                                     expert_hotlist_path,
+                                    expert_grouped_hotlist_path,
                                     "Metal decode");
         } else {
             fprintf(stderr,
@@ -29474,7 +38118,7 @@ int ds4_engine_set_power(ds4_engine *e, int power_percent) {
 }
 
 const char *ds4_engine_model_name(ds4_engine *e) {
-    (void)e;
+    if (e && e->glm_dsa) return "GLM-DSA preview";
     return DS4_MODEL_SHAPE_NAME;
 }
 
@@ -29499,6 +38143,10 @@ int ds4_engine_model_id(ds4_engine *e) {
     return (int)DS4_MODEL_VARIANT;
 }
 
+bool ds4_engine_is_glm_dsa(ds4_engine *e) {
+    return e && e->glm_dsa;
+}
+
 void ds4_engine_close(ds4_engine *e) {
     if (!e) return;
     ds4_expert_profile_close();
@@ -29519,6 +38167,22 @@ void ds4_engine_close(ds4_engine *e) {
 
 int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     if (!out || !e || ctx_size <= 0) return 1;
+    if (e->glm_dsa) {
+        if ((uint32_t)ctx_size > DS4_N_INDEXER_TOP_K) {
+            fprintf(stderr,
+                    "ds4: GLM-DSA session context capped at %u tokens by indexer.top_k\n",
+                    DS4_N_INDEXER_TOP_K);
+            ctx_size = (int)DS4_N_INDEXER_TOP_K;
+        }
+        ds4_session *s = xcalloc(1, sizeof(*s));
+        s->engine = e;
+        s->ctx_size = ctx_size > 1 ? ctx_size : 2;
+        s->prefill_cap = (uint32_t)s->ctx_size;
+        glm_dsa_decode_cache_init(&s->glm_dsa_cache, (uint32_t)s->ctx_size);
+        s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
+        *out = s;
+        return 0;
+    }
     if (e->backend == DS4_BACKEND_CPU) {
         if (e->distributed.role == DS4_DISTRIBUTED_COORDINATOR) {
             fprintf(stderr, "ds4: distributed coordinator sessions require the graph backend\n");
@@ -29603,7 +38267,9 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
 void ds4_session_free(ds4_session *s) {
     if (!s) return;
     ds4_dist_session_free(s->distributed);
-    if (ds4_session_is_cpu(s)) {
+    if (ds4_session_is_glm_dsa(s)) {
+        glm_dsa_decode_cache_free(&s->glm_dsa_cache);
+    } else if (ds4_session_is_cpu(s)) {
         kv_cache_free(&s->cpu_cache);
         cpu_decode_scratch_free(&s->cpu_scratch);
     }
@@ -29639,7 +38305,9 @@ int ds4_session_set_power(ds4_session *s, int power_percent) {
     if (!s || !s->engine || power_percent < 1 || power_percent > 100) return 1;
     s->engine->power_percent = power_percent;
 #ifndef DS4_NO_GPU
-    if (!ds4_session_is_cpu(s)) s->graph.power_percent = (uint32_t)power_percent;
+    if (!ds4_session_is_cpu(s) && !ds4_session_is_glm_dsa(s)) {
+        s->graph.power_percent = (uint32_t)power_percent;
+    }
 #endif
     return 0;
 }
@@ -29681,6 +38349,10 @@ int ds4_session_layer_slice_reset(ds4_session *s, char *err, size_t errlen) {
         return 1;
     }
     ds4_session_invalidate(s);
+    if (ds4_session_is_glm_dsa(s)) {
+        session_glm_dsa_reset_cache(s);
+        return 0;
+    }
     if (ds4_session_is_cpu(s)) {
         session_cpu_reset_cache(s);
         return 0;
@@ -29713,6 +38385,11 @@ int ds4_session_eval_output_head_from_hc(ds4_session *s,
     ds4_engine *e = s->engine;
     if (!weights_have_output_head(&e->weights)) {
         if (errlen) snprintf(err, errlen, "output head is not loaded");
+        return 1;
+    }
+    if (ds4_session_is_glm_dsa(s)) {
+        if (errlen) snprintf(err, errlen,
+                             "GLM-DSA hidden-state output-head bridge is not supported yet");
         return 1;
     }
     const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
@@ -29806,6 +38483,10 @@ int ds4_session_eval_layer_slice(ds4_session *s,
                                  size_t errlen) {
     if (!s || !s->engine) {
         if (errlen) snprintf(err, errlen, "missing layer-slice session");
+        return 1;
+    }
+    if (ds4_session_is_glm_dsa(s)) {
+        if (errlen) snprintf(err, errlen, "GLM-DSA layer slices are not supported yet");
         return 1;
     }
     if (layer_start > layer_end || layer_end >= (uint32_t)DS4_N_LAYER) {
@@ -30161,6 +38842,9 @@ static void ds4_session_note_prefill_progress(void *ud, const char *event, int c
 }
 #endif
 
+static int ds4_session_sync_glm_dsa(ds4_session *s, const ds4_tokens *prompt,
+                                    char *err, size_t errlen);
+
 /* Bring the live backend state to exactly the supplied token prefix.
  *
  * ds4-server and the REPL are stateless at the text/API layer but stateful here:
@@ -30194,6 +38878,9 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
                                      s->logits,
                                      err,
                                      errlen);
+    }
+    if (ds4_session_is_glm_dsa(s)) {
+        return ds4_session_sync_glm_dsa(s, prompt, err, errlen);
     }
     if (ds4_session_is_cpu(s)) {
         ds4_engine *e = s->engine;
@@ -30443,6 +39130,100 @@ int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *prompt) {
     return i;
 }
 
+static int ds4_session_eval_glm_dsa(ds4_session *s, int token,
+                                    char *err, size_t errlen) {
+    if (!s || !s->engine || !ds4_session_is_glm_dsa(s)) {
+        if (errlen) snprintf(err, errlen, "invalid GLM-DSA session");
+        return 1;
+    }
+    if (!s->checkpoint_valid) {
+        if (errlen) snprintf(err, errlen, "GLM-DSA session has no valid checkpoint");
+        return 1;
+    }
+    if (s->checkpoint.len >= s->ctx_size) {
+        if (errlen) snprintf(err, errlen, "GLM-DSA session context is full");
+        return 1;
+    }
+    if (session_glm_dsa_cache_len(s) != (uint32_t)s->checkpoint.len) {
+        if (errlen) snprintf(err, errlen, "GLM-DSA session cache position mismatch");
+        s->checkpoint_valid = false;
+        return 1;
+    }
+
+    ds4_engine *e = s->engine;
+    if (!forward_glm_dsa_cached_token_cpu(s->logits,
+                                          &e->model,
+                                          &e->weights,
+                                          &s->glm_dsa_cache,
+                                          token,
+                                          (uint32_t)s->checkpoint.len,
+                                          e->backend,
+                                          true,
+                                          ds4_session_cancelled_cb,
+                                          s,
+                                          glm_dsa_decode_cache_gpu_scratch(&s->glm_dsa_cache))) {
+        if (errlen) snprintf(err, errlen, "interrupted");
+        s->mtp_draft_valid = false;
+        return DS4_SESSION_SYNC_INTERRUPTED;
+    }
+    token_vec_push(&s->checkpoint, token);
+    s->checkpoint_valid = true;
+    s->mtp_draft_valid = false;
+    return 0;
+}
+
+static int ds4_session_sync_glm_dsa(ds4_session *s, const ds4_tokens *prompt,
+                                    char *err, size_t errlen) {
+    ds4_engine *e = s->engine;
+    if (s->checkpoint_valid &&
+        prompt->len >= s->checkpoint.len &&
+        ds4_tokens_starts_with(prompt, &s->checkpoint))
+    {
+        if (session_glm_dsa_cache_len(s) != (uint32_t)s->checkpoint.len) {
+            if (errlen) snprintf(err, errlen, "GLM-DSA session cache position mismatch");
+            s->checkpoint_valid = false;
+            return 1;
+        }
+        for (int i = s->checkpoint.len; i < prompt->len; i++) {
+            if (ds4_session_cancelled(s)) {
+                if (errlen) snprintf(err, errlen, "interrupted");
+                s->mtp_draft_valid = false;
+                return DS4_SESSION_SYNC_INTERRUPTED;
+            }
+            int rc = ds4_session_eval_glm_dsa(s, prompt->v[i], err, errlen);
+            if (rc != 0) return rc;
+            if (s->progress) {
+                s->progress(s->progress_ud, "prefill_chunk", i + 1, prompt->len);
+            }
+        }
+        return 0;
+    }
+
+    session_glm_dsa_reset_cache(s);
+    s->checkpoint_valid = false;
+    s->checkpoint.len = 0;
+    s->mtp_draft_valid = false;
+    if (!forward_glm_dsa_prompt_cached_cpu(s->logits,
+                                           &e->model,
+                                           &e->weights,
+                                           prompt,
+                                           &s->glm_dsa_cache,
+                                           e->backend,
+                                           true,
+                                           ds4_session_cancelled_cb,
+                                           s,
+                                           glm_dsa_decode_cache_gpu_scratch(&s->glm_dsa_cache))) {
+        if (errlen) snprintf(err, errlen, "interrupted");
+        return DS4_SESSION_SYNC_INTERRUPTED;
+    }
+    ds4_tokens_copy(&s->checkpoint, prompt);
+    s->checkpoint_valid = true;
+    if (s->progress) {
+        s->progress(s->progress_ud, "prefill_chunk", prompt->len, prompt->len);
+    }
+    return 0;
+}
+
 int ds4_session_argmax(ds4_session *s) {
     return sample_argmax(s->logits, DS4_N_VOCAB);
 }
@@ -30559,6 +39340,10 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
                                      s->logits,
                                      err,
                                      errlen);
+    }
+    if (ds4_session_is_glm_dsa(s)) {
+        (void)probe_mtp;
+        return ds4_session_eval_glm_dsa(s, token, err, errlen);
     }
     if (ds4_session_is_cpu(s)) {
         ds4_engine *e = s->engine;
@@ -31250,11 +40035,16 @@ void ds4_session_invalidate(ds4_session *s) {
     s->checkpoint_valid = false;
     s->checkpoint.len = 0;
     s->mtp_draft_valid = false;
+    if (ds4_session_is_glm_dsa(s)) session_glm_dsa_reset_cache(s);
 }
 
 void ds4_session_rewind(ds4_session *s, int pos) {
     if (pos < 0) pos = 0;
     if (pos > s->checkpoint.len) pos = s->checkpoint.len;
+    if (ds4_session_is_glm_dsa(s) && pos != s->checkpoint.len) {
+        ds4_session_invalidate(s);
+        return;
+    }
     s->checkpoint.len = pos;
     s->mtp_draft_valid = false;
 }

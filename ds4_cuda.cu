@@ -2477,6 +2477,7 @@ extern "C" int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
 }
 
 extern "C" int ds4_gpu_begin_commands(void) { return 1; }
+extern "C" int ds4_gpu_commands_active(void) { return 0; }
 extern "C" int ds4_gpu_flush_commands(void) { return cuda_ok(cudaDeviceSynchronize(), "flush"); }
 extern "C" int ds4_gpu_signal_selected_readback_ready(uint64_t *event_value) {
     if (event_value) *event_value = 1;
@@ -2776,6 +2777,14 @@ extern "C" void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts) {
     cuda_stream_expert_cache_release_all();
 }
 
+extern "C" void ds4_gpu_set_streaming_expert_split(bool enabled) {
+    (void)enabled;
+}
+
+extern "C" void ds4_gpu_set_streaming_expert_cache_layer_floor(uint32_t experts) {
+    (void)experts;
+}
+
 extern "C" void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) {
     (void)bytes;
 }
@@ -2791,6 +2800,15 @@ extern "C" uint32_t ds4_gpu_stream_expert_cache_configured_count(void) {
 
 extern "C" uint32_t ds4_gpu_stream_expert_cache_current_count(void) {
     return g_stream_expert_cache.count;
+}
+
+extern "C" int ds4_gpu_stream_expert_cache_get_stats(
+        ds4_gpu_stream_expert_cache_stats *stats) {
+    if (!stats) return 0;
+    memset(stats, 0, sizeof(*stats));
+    stats->configured_count = ds4_gpu_stream_expert_cache_configured_count();
+    stats->current_count = ds4_gpu_stream_expert_cache_current_count();
+    return 1;
 }
 
 extern "C" void ds4_gpu_stream_expert_cache_reset_route_hotness(void) {
@@ -7914,6 +7932,80 @@ extern "C" int ds4_gpu_glm_matmul_q8_0_3d_heads_tensor(
             blocks,
             use_dp4a);
     return cuda_ok(cudaGetLastError(), "glm q8_0 3d launch");
+}
+
+extern "C" int ds4_gpu_glm_attention_prefill_heads_tensor(
+        ds4_gpu_tensor       *heads,
+        const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *k_nope_cache,
+        const ds4_gpu_tensor *k_rot_cache,
+        const ds4_gpu_tensor *v_cache,
+        uint32_t              n_ctx,
+        uint32_t              cap,
+        uint32_t              n_head,
+        uint32_t              head_dim,
+        uint32_t              n_rot,
+        uint32_t              value_dim) {
+    (void)heads;
+    (void)q;
+    (void)k_nope_cache;
+    (void)k_rot_cache;
+    (void)v_cache;
+    (void)n_ctx;
+    (void)cap;
+    (void)n_head;
+    (void)head_dim;
+    (void)n_rot;
+    (void)value_dim;
+    return 0;
+}
+
+extern "C" int ds4_gpu_glm_matmul_q8_0_3d_heads_batch_tensor(
+        ds4_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        uint64_t                n_head,
+        const ds4_gpu_tensor *x,
+        uint64_t                n_tok,
+        bool                    transposed) {
+    (void)out;
+    (void)model_map;
+    (void)model_size;
+    (void)weight_offset;
+    (void)in_dim;
+    (void)out_dim;
+    (void)n_head;
+    (void)x;
+    (void)n_tok;
+    (void)transposed;
+    return 0;
+}
+
+extern "C" int ds4_gpu_glm_kv_norm_copy_tail_rows_tensor(
+        ds4_gpu_tensor       *kv_norm_out,
+        ds4_gpu_tensor       *k_rot_out,
+        const ds4_gpu_tensor *kv,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint32_t                kv_lora_rank,
+        uint32_t                n_rot,
+        uint32_t                rows,
+        float                   eps) {
+    (void)kv_norm_out;
+    (void)k_rot_out;
+    (void)kv;
+    (void)model_map;
+    (void)model_size;
+    (void)weight_offset;
+    (void)kv_lora_rank;
+    (void)n_rot;
+    (void)rows;
+    (void)eps;
+    return 0;
 }
 
 extern "C" int ds4_gpu_matmul_q8_0_pair_tensor(
@@ -13046,6 +13138,22 @@ static int routed_moe_launch(
         ok = cuda_ok(cudaGetLastError(), "routed_moe sum launch");
     }
     return ok;
+}
+
+extern "C" int ds4_gpu_glm_router_select_batch_tensor(ds4_gpu_tensor *selected, ds4_gpu_tensor *weights, ds4_gpu_tensor *probs, const void *model_map, uint64_t model_size, uint64_t bias_offset, uint32_t n_expert, uint32_t n_expert_used, float expert_weight_scale, bool has_bias, const ds4_gpu_tensor *logits, uint32_t n_tokens) {
+    (void)selected;
+    (void)weights;
+    (void)probs;
+    (void)model_map;
+    (void)model_size;
+    (void)bias_offset;
+    (void)n_expert;
+    (void)n_expert_used;
+    (void)expert_weight_scale;
+    (void)has_bias;
+    (void)logits;
+    (void)n_tokens;
+    return 0;
 }
 
 extern "C" int ds4_gpu_routed_moe_set_selected_override(const int32_t *selected, uint32_t n_selected) {

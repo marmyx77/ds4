@@ -694,6 +694,281 @@ path; it is useful only for greedy decoding, currently uses a confidence gate
 (`--mtp-margin`) to avoid slow partial accepts, and should be treated as an
 experimental slight-speedup path.
 
+Experimental GLM-DSA GGUFs do not enter the normal DeepSeek long-context graph
+yet.  For short local GLM-5.2 generations, strict mode now opens the regular
+`ds4_session` CLI path while refusing CPU fallback:
+
+```sh
+env \
+  DS4_GLM_DSA_QUIET_PROGRESS=1 \
+  DS4_GLM_DSA_REQUIRE_METAL_FULL_GRAPH=1 \
+  ./ds4 --metal \
+    -m misc/glm52-model/glm52-ds4-native-64g.gguf \
+    -p "The capital of France is" \
+    --temp 0 -n 8 --ctx 64
+```
+
+The explicit preview command is still available for the GLM-specific short
+interactive prompt and extra preview logging:
+
+```sh
+env \
+  DS4_GLM_DSA_QUIET_PROGRESS=1 \
+  DS4_GLM_DSA_REQUIRE_METAL_FULL_GRAPH=1 \
+  ./ds4 --metal --glm-dsa-preview \
+    -m misc/glm52-model/glm52-ds4-native-64g.gguf \
+    -p "The capital of France is" \
+    --temp 0 -n 8 --ctx 64
+```
+
+Strict mode implies the Metal Q path, Metal attention, prompt resident chain
+graph, prompt and decode embedding tensor paths, sparse-layer graph, Metal GLM
+router, backend routed MoE selected-expert pageable RAM cache, and tensor output
+head.  It also requires the Metal backend at startup and treats the corresponding
+disable flags as hard failure probes instead of silently falling back to CPU.
+Strict GLM mode also enables the Metal streaming expert split path for cached
+decode and, when the cache budget is large enough, a conservative 32-expert
+per-layer eviction floor.  Set `DS4_METAL_DISABLE_STREAMING_EXPERT_SPLIT=1` to
+turn off the split path or `DS4_METAL_STREAMING_EXPERT_LAYER_FLOOR=<N>` to
+override the layer floor.  `DS4_METAL_ENABLE_STREAMING_EXPERT_DECODE_WINDOW_EVICT=1`
+is available as an experimental token-window eviction probe that first tries the
+current token's layer prefix before stealing cache slots from future layers.
+`DS4_METAL_ENABLE_STREAMING_EXPERT_LAYER_BIASED_FLOOR=1` is a profiling probe
+that spends more of the floor on the high-churn early/late GLM layers and less
+on the middle layers.
+`DS4_METAL_STREAMING_EXPERT_DECODE_HOTNESS_BOOST=<N>` is another profiling knob
+for making decode-selected experts harder to evict.
+`DS4_METAL_ENABLE_STREAMING_EXPERT_RECENT_PROTECT=1` is a stricter recent-route
+eviction probe.  It protects experts selected in the last
+`DS4_METAL_STREAMING_EXPERT_RECENT_PROTECT_TOKENS=<N>` decode tokens while a
+cache victim is chosen, relaxing the rule only when no victim remains.  Safe
+`n=8` GLM strict smokes with the 30 GiB pageable cache stayed token-compatible
+and at zero swaps/block I/O, but did not beat the simpler selected speculative
+address path: a two-token window measured about `1.90 t/s`, and a one-token
+window about `1.74 t/s`, versus `2.14 t/s` for the selected speculative address
+baseline.  Keep this as a cache-locality diagnostic, not a default.
+`DS4_GLM_DSA_STREAMING_EXPERT_HOTLIST=<path>` or
+`DS4_METAL_STREAMING_EXPERT_HOTLIST=<path>` seeds the GLM strict selected-expert
+cache from a selected-id hotlist during backend startup.  The file format is the
+same `layer expert hits ...` text emitted by `DS4_MOE_RECORD_SELECTED_HOTLIST`.
+There is no built-in GLM hotlist yet, so this is opt-in and can add startup
+pread/copy work before the first token; set
+`DS4_METAL_STREAMING_EXPERT_HOTLIST_PROFILE=1` or
+`DS4_GLM_DSA_STREAMING_EXPERT_HOTLIST_PROFILE=1` to log how many entries were
+loaded and seeded.  Set `DS4_GLM_DSA_STREAMING_EXPERT_HOTLIST_PRELOAD=<N>` or
+`DS4_METAL_STREAMING_EXPERT_HOTLIST_PRELOAD=<N>` to cap the hotlist seed without
+needing a CLI preload flag.  The usual safe 64 GiB cache clamp still applies.
+In paired local `n=32` smokes with selected speculative address enabled, the
+full 2600-entry hotlist-seeded run improved generation from `1.70 t/s` to
+`1.98 t/s`, increased hit rate from `0.585` to `0.631`, and stayed at zero
+swaps/block I/O.  A 1536-entry cap cut seed time to about `1.7s` and was the
+best local `n=8` probe at `2.27 t/s`, but measured `1.91 t/s` on the paired
+`n=32` run.  Treat this as promising but still experimental: full preload is
+better for longer sessions, while a capped preload is better for short smokes.
+`DS4_METAL_ENABLE_STREAMING_EXPERT_HOTLIST_EVICTION_BIAS=1` or
+`DS4_GLM_DSA_ENABLE_STREAMING_EXPERT_HOTLIST_EVICTION_BIAS=1` is a cache-policy
+probe that keeps a static per-layer/expert priority from the loaded flat hotlist
+and adds it to the eviction score.  The optional
+`DS4_METAL_STREAMING_EXPERT_HOTLIST_EVICTION_BIAS_SCALE=<N>` or
+`DS4_GLM_DSA_STREAMING_EXPERT_HOTLIST_EVICTION_BIAS_SCALE=<N>` controls the
+priority multiplier.  Local GLM strict smokes showed that this can improve
+hit-rate and reduce mixed layers, but it did not beat the flat strict baseline:
+scale `8` measured `1.94 t/s` on `n=32` and `1.62 t/s` on `n=64`, versus
+`1.98 t/s` and `1.79 t/s` for the same flat hotlist without eviction bias.
+Keep it as a locality diagnostic, not as the current recipe.
+The profiler can also write experimental grouped hotlists with
+`DS4_EXPERT_GROUPED_HOTLIST=<path>`.  `DS4_EXPERT_GROUPED_HOTLIST_NEIGHBORS=<N>`
+caps the number of co-selected neighbors emitted after each anchor, and
+`DS4_EXPERT_PROFILE_MIN_POS=<N>` skips early prompt positions when collecting a
+decode-only hotlist.  This is diagnostic only for now: preview-generated flat
+and grouped hotlists did not beat the strict selected-id hotlist in local n=32
+smokes.
+For strict full-graph route data, prefer the Metal selected-id recorder instead:
+`DS4_MOE_RECORD_SELECTED_HOTLIST=<path>` writes the flat strict decode hotlist
+without enabling the C profiler, and
+`DS4_MOE_RECORD_SELECTED_GROUPED_HOTLIST=<path>` writes an experimental grouped
+variant from the same strict source.  In local n=32 smokes the flat strict
+hotlist remains best; the grouped strict-source variant is useful diagnostic
+data, not the default recipe.
+Use `DS4_GLM_DSA_STREAM_CACHE_PROFILE=1` on the same command to print a
+per-token selected-expert cache delta (`hits`, `misses`, `pread`, evictions,
+and live cache bytes) while debugging decode speed.
+
+Without `-p`, the same flag starts a short-context interactive prompt:
+
+```sh
+env \
+  DS4_GLM_DSA_REQUIRE_METAL_FULL_GRAPH=1 \
+  ./ds4 --metal --glm-dsa-preview \
+    -m misc/glm52-model/glm52-ds4-native-64g.gguf \
+    --ctx 64
+```
+
+The preview defaults to direct no-thinking replies unless `--think` or
+`--think-max` is passed.  It streams generated text, stops before the next chat
+role marker, and supports `--ctx`, `--temp`, `--top-p`, `--min-p`, and `--seed`,
+but it is still a short-context experimental path.  In interactive mode, Ctrl-C
+interrupts the active preview turn between GLM layers and returns to the prompt.
+Think Max follows the normal CLI rule and downgrades to normal thinking when
+`--ctx` is below 393216 tokens.  The preview now runs through a local
+`ds4_session`, and strict mode can use the same session sync/eval path from
+normal one-shot CLI generation.  The GLM session driver is still short-context:
+it does not provide session snapshot payloads, MTP, the long-context DSA indexer,
+or the full backend graph used by the main DeepSeek runtime.
+`DS4_GLM_DSA_ENABLE_BACKEND_Q8_2D=1` enables an experimental mixed tranche that
+runs resident GLM Q8_0 2D projections through the active backend.  By itself it
+is a bring-up aid, not the full GLM graph; combine it with the Metal attention,
+router, prompt-resident, sparse-layer, and strict graph flags above to reject CPU
+fallback in the short-context path.  Use
+`DS4_GLM_DSA_BACKEND_Q8_2D_CHECK=1` to compare the backend result against the CPU
+reference for those projections, and `DS4_GLM_DSA_STAGE_PROFILE=1` to print a
+small GLM stage timing report.  Current local measurements show routed MoE, not
+Q8_0 projections, dominates the short-context preview runtime.
+
+`DS4_GLM_DSA_ENABLE_BACKEND_MOE=1` is a narrower diagnostic probe for the same
+preview path.  By itself it can use the CPU router, write the selected expert ids
+and weights to the backend, and call the existing routed MoE backend entry point.
+With `DS4_GLM_DSA_ENABLE_METAL_GLM_ROUTER=1`, the short-context Metal graph keeps
+the GLM sigmoid/bias top-k router resident too.  This is deliberately off by
+default.  On Metal, the generic routed
+tensor path can validate arithmetic but is not a usable 64 GiB path: a local M5
+Pro / 64 GiB first-token probe mapped `227767.77 MiB` of routed tensor spans with
+`DS4_METAL_NO_RESIDENCY=1` and spent `77.74s` of `92.53s` inside routed MoE.  The
+Metal probe therefore defaults to a compact selected-expert path: startup avoids
+mapping the full routed tensor set, and each routed layer copies only the CPU
+router's selected top-8 gate/up/down experts into reusable backend buffers before
+running the existing ID-based kernels.  The older broad routed-tensor binding is
+still available for validation with `DS4_GLM_DSA_BACKEND_MOE_FULL_MAP=1`.
+On Metal, the selected-expert streaming cache is now the default when
+`DS4_GLM_DSA_ENABLE_BACKEND_MOE=1` is set and full-map validation is not
+requested.  Disable it with `DS4_GLM_DSA_DISABLE_BACKEND_MOE_STREAMING=1`;
+override the cache size with `DS4_GLM_DSA_BACKEND_MOE_CACHE_EXPERTS=<N>` or
+`DS4_GLM_DSA_BACKEND_MOE_CACHE_EXPERTS=<N>GB`.  When no cache size is supplied,
+the GLM preview now derives an automatic Metal working-set budget and caps it at
+26 GiB on 64 GiB Macs to stay below the observed lockable-buffer ceiling; on a
+local M5 Pro / 64 GiB this resolves to 2253 cached routed experts.
+Set `DS4_GLM_DSA_BACKEND_MOE_PAGEABLE_CACHE=1` to favor a larger unified-memory
+expert cache instead: the automatic GLM budget uses about 60% of Metal's
+recommended working set for cached experts, caps that automatic budget at
+30 GiB on 64 GiB Macs, and disables the lockable-cache cap.  This reduces SSD
+misses when the machine has RAM available, but macOS may page unlocked buffers
+under pressure.  Local M5 Pro / 64 GiB probes showed 32 GiB and 40 GiB crossing
+into slower pageable behavior on short prompts.  A fresh short GLM-DSA preview
+probe with the 30 GiB pageable cache generated at `0.46 t/s` end-to-end for
+`-n 8`; warmed cached decode tokens were roughly `0.66s` to `0.83s` each
+(`1.2` to `1.5 t/s`) with no swaps and about `33.1 GiB` peak footprint.  Forcing
+`DS4_GLM_DSA_BACKEND_MOE_CACHE_EXPERTS=40GB` on the same 64 GiB machine pushed
+the system into memory pressure, made the first cached token take about `51s`,
+and a later strict-session `--ssd-streaming-cache-experts 40GB` probe crashed
+the Mac during startup/cache allocation.  The GLM strict Metal pageable path now
+clamps manual cache overrides above 30 GiB on 64 GiB Macs unless
+`DS4_GLM_DSA_ALLOW_UNSAFE_CACHE_EXPERTS=1` is set.  Treat that escape hatch as a
+crash-risk experiment, not a normal tuning knob.
+`DS4_METAL_ENABLE_STREAMING_EXPERT_HIT_VALIDATOR=1` runs a GPU address-table
+validator for selected experts; `DS4_METAL_ENABLE_STREAMING_EXPERT_VALIDATOR_GPU_ADDR=1`
+then lets all-cached validator hits use the GPU selected tensor plus the layer
+address table directly, without building per-selected CPU slot bindings.  This is
+an opt-in full-graph probe and still reads a compact validator status word back
+to CPU.
+`DS4_METAL_ENABLE_SELECTED_SPECULATIVE_ADDR=1` overlaps selected-id readback with
+an address-table pair/SwiGLU stage for currently resident streamed experts.
+`DS4_METAL_ENABLE_STREAMING_EXPERT_RESIDENT_PARTIAL_DOWN=1` extends that probe by
+also encoding the Q2 down/sum stage before the CPU finishes selected-expert cache
+orchestration.  Missing address-table entries are treated as zero contribution in
+the address-table pair kernels, so a mixed resident/missing layer can write a
+resident partial output and later accumulate only the missing experts.  This is
+still opt-in: the first safe-budget `n=8` smoke matched the previous greedy
+output and stayed at zero swaps/block I/O, but measured slower than the
+pair-only speculative path, so it is a diagnostic probe rather than a default
+strict path candidate.
+`DS4_METAL_ENABLE_STREAMING_EXPERT_VALIDATOR_SPECULATIVE_ADDR=1` applies the
+same overlap idea to the selected-expert cache validator: it signals after the
+validator status write, then encodes address-table pair/SwiGLU while the CPU
+waits only for that status event.  A safe-budget `n=8` smoke encoded speculative
+pair work for all selected-expert layers and stayed token-compatible, but did
+not beat the simpler selected-id speculative path.  Keep it as an opt-in
+measurement/probe while the remaining per-layer CPU miss orchestration is
+removed or reduced.
+`DS4_GLM_DSA_ENABLE_METAL_ATTENTION=1` additionally forces a GLM decode-attention
+kernel with a Metal KV mirror.  When this path is active, cached decode keeps
+the Q/K/V projections, attention heads, and output projection tensor-resident
+through Metal before reading back the attention output.  The attention kernel is
+otherwise enabled automatically only for larger short contexts
+(`256 <= ctx <= 512` by default); for tiny contexts the CPU softmax loop is
+measured faster than the extra Metal dispatch and KV mirror sync.
+Cached decode also chains GLM layers as Metal tensors when the Metal Q path and
+Metal decode attention are active.  Without the sparse resident path this covers
+the initial dense prefix; with `DS4_GLM_DSA_ENABLE_METAL_SPARSE_LAYER=1` and
+`DS4_GLM_DSA_ENABLE_METAL_GLM_ROUTER=1`, local short probes now keep the hidden
+state resident across the dense+sparse cached layer chain.  When the chain
+reaches the final layer and the Metal output head is enabled, the final hidden
+tensor feeds the output head directly and only logits are read back for CPU
+sampling; otherwise the preview falls back to a hidden-state readback before the
+output head.  Tensor-only cached decode also leaves the Metal K/V mirror GPU-only
+by default after each attention step; set
+`DS4_GLM_DSA_KEEP_CPU_KV_SYNC=1` to keep the older CPU K/V mirror for diagnostic
+fallback experiments.  If a later CPU fallback would need stale K/V rows, the
+preview aborts instead of using stale cache data.  Disable the full layer-chain
+probe with
+`DS4_GLM_DSA_DISABLE_METAL_LAYER_CHAIN=1`; the older
+`DS4_GLM_DSA_DISABLE_METAL_DENSE_CHAIN=1` kill switch still disables the dense
+prefix chain as well.  `DS4_GLM_DSA_REQUIRE_METAL_FULL_GRAPH=1` (or
+`DS4_GLM_DSA_STRICT_GPU=1`) makes the short-context session abort if prompt or
+decode embedding, prompt resident chain graph, sparse GPU router, cached decode
+graph, or tensor output head would fall back to CPU.  This is a correctness
+guard, not a throughput fix by itself, because command-boundary overhead and
+selected-expert routed MoE still dominate cached-token runtime.
+`DS4_GLM_DSA_ENABLE_METAL_GLM_ROUTER=1` enables the GLM-specific Metal router
+inside the experimental cached sparse-layer path.  It computes sigmoid
+probabilities, applies the GLM expert bias before top-k, and normalizes selected
+weights on Metal.  `DS4_GLM_DSA_GLM_ROUTER_CHECK=1` compares the selected ids and
+weights against the CPU router.  The resident sparse path previously drifted
+because Q/KV projection received the raw hidden state instead of the attention
+normed hidden state; after fixing that, local `Ciao, chi sei?`, `-n 8`,
+`--temp 0`, `--ctx 64` probes matched the stable greedy token sequence
+`34,22457,0,142429,650,7789,6817,12757`.  After wiring the Metal router's
+selected-id and selected-weight tensors directly into routed MoE and skipping
+the tensor-chain K/V CPU readback, recent local `Ciao, chi sei?` probes measured
+`0.48` to `0.49 t/s` for `-n 8` and `0.65 t/s` for `-n 16`, about `33.1 GiB` peak
+footprint, and zero swaps.  A cached-token `DS4_GLM_DSA_STAGE_PROFILE=1` probe
+showed the first cached decode token at about `1.09s`, then warmed cached tokens
+around `0.60s` to `0.62s`; routed MoE still took most of that time.  Timings are
+noisy, but selected-expert MoE/cache behavior remains the next real speed lever
+rather than hidden-state readback.
+`DS4_GLM_DSA_SPARSE_BACKEND_CHECK=1` compares that resident sparse layer against
+a backend-equivalent fallback reconstruction using the same GPU `after_attn`,
+the CPU GLM router, backend shared FFN, and backend routed MoE.  It is a
+diagnostic only and perturbs timing.
+In streaming mode, Metal now requests queue residency for the non-routed dense
+model spans when the mapped span set is under
+`DS4_METAL_STREAMING_MODEL_RESIDENCY_MAX_GIB` (default 32 GiB).  This keeps
+short decode from paying repeated mmap/driver validation costs on the first Q8
+projection in every layer.  Disable it with
+`DS4_METAL_DISABLE_STREAMING_MODEL_RESIDENCY=1` or the queue attachment with
+`DS4_METAL_DISABLE_STREAMING_QUEUE_RESIDENCY_SET=1`.
+`DS4_GLM_DSA_BACKEND_MOE_CHECK=1` compares the backend output against the CPU MoE
+reference; `DS4_GLM_DSA_BACKEND_MOE_CHECK_TOL` overrides the default tolerance
+(1.5 for the current Metal Q2_K compact path).
+`DS4_GLM_DSA_BACKEND_MOE_COMPACT_PROFILE=1` prints the selected compact-copy
+profile.
+
+`ds4-server` can expose the same strict short-context GLM session path without
+the preview flag:
+
+```sh
+env DS4_GLM_DSA_REQUIRE_METAL_FULL_GRAPH=1 \
+  ./ds4-server --metal --ctx 64 --tokens 8 \
+    -m misc/glm52-model/glm52-ds4-native-64g.gguf
+```
+
+The explicit `--glm-dsa-preview` flag remains available as an alias for the same
+short-context server restrictions.  This server mode is deliberately narrow:
+OpenAI/Anthropic-compatible request parsing, sampling, streaming, and the single
+in-memory `ds4_session` are used, and GLM chat marker strings are installed as
+default server stop sequences.  Disk KV checkpoints, MTP, distributed inference,
+SSD streaming, and the full DeepSeek graph/session payload path remain disabled
+for GLM-DSA.
+
 ## Server
 
 Start a local OpenAI/Anthropic-compatible server:
