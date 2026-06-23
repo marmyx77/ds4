@@ -246,9 +246,10 @@ q3k-dot-test: tests/test_q3k_dot.c
 	$(CC) -O2 -Wall -Wextra -std=c99 -o tests/test_q3k_dot tests/test_q3k_dot.c -lm -pthread
 	./tests/test_q3k_dot
 
-glm-dsa-inspect-test: ds4 tests/test_glm_dsa_inspect.py tests/test_glm_dsa_plan.py tests/test_glm_dsa_quantize.py
+glm-dsa-inspect-test: ds4 tests/test_glm_dsa_inspect.py tests/test_glm_dsa_plan.py tests/test_glm_dsa_hotlist_locality.py tests/test_glm_dsa_quantize.py
 	python3 tests/test_glm_dsa_inspect.py
 	python3 tests/test_glm_dsa_plan.py
+	python3 tests/test_glm_dsa_hotlist_locality.py
 	$(MAKE) -C gguf-tools
 	python3 tests/test_glm_dsa_quantize.py
 

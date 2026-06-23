@@ -539,6 +539,23 @@ The TSV contains tensor name, classified family, quant type, dimensions, logical
 elements, described bytes, relative GGUF tensor offset, and absolute file offset.
 This is enough to audit routed-expert slicing without loading tensor payloads.
 
+`glm_dsa_hotlist_locality.py` performs the same offset audit for a strict
+selected-id hotlist and can write a compact sidecar expert pack without changing
+the source GGUF:
+
+```sh
+python3 gguf-tools/glm_dsa_hotlist_locality.py \
+  --gguf misc/glm52-model/glm52-ds4-native-64g.gguf \
+  --hotlist misc/glm52-metal64-logs/2026-06-22-glm52-selected-hotlist-n32.txt \
+  --limit 2600 \
+  --write-pack-data misc/glm52-expert-pack/selected-hotlist-pack.bin \
+  --write-pack-index misc/glm52-expert-pack/selected-hotlist-pack.index
+```
+
+The report compares current GGUF physical span, task-to-task distance, and
+per-expert gate/up/down triplet span against the ideal packed sidecar span.  The
+pack is a runtime locality probe, not a quantizer output format.
+
 The public Unsloth GLM-5.2 split GGUFs are useful for this audit, but they are
 not automatically ds4-runtime-ready.  Current ds4 routed-expert streaming kernels
 handle the routed role combinations needed by the existing DS4 recipes plus

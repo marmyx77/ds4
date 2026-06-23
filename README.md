@@ -765,6 +765,19 @@ swaps/block I/O.  A 1536-entry cap cut seed time to about `1.7s` and was the
 best local `n=8` probe at `2.27 t/s`, but measured `1.91 t/s` on the paired
 `n=32` run.  Treat this as promising but still experimental: full preload is
 better for longer sessions, while a capped preload is better for short smokes.
+`gguf-tools/glm_dsa_hotlist_locality.py` analyzes the physical location of a
+selected-id hotlist in a ds4-native GLM GGUF and can write an opt-in sidecar
+expert pack.  The `n=32` selected hotlist touches `29.99 GiB` of expert slices
+spread across a `240.42 GiB` source-file span; median gate/up/down triplet span
+is about `2.00 GiB`.  The pack keeps the GGUF unchanged and is enabled with
+`DS4_GLM_DSA_STREAMING_EXPERT_PACK_INDEX=<path>` plus
+`DS4_GLM_DSA_STREAMING_EXPERT_PACK_DATA=<path>` (or the `DS4_METAL_*` aliases).
+Final local `n=32` smokes with the sidecar measured `2.28 t/s` versus `2.18 t/s`
+for the same current binary without the sidecar, with zero swaps/block I/O.  A
+one-read-per-packed-triplet variant exists behind
+`DS4_GLM_DSA_ENABLE_STREAMING_EXPERT_PACK_TRIPLET_READ=1`, but it lost (`2.10
+t/s` on `n=32`) and should stay diagnostic-only.  This is a useful physical
+locality probe, not the default recipe.
 `DS4_METAL_ENABLE_STREAMING_EXPERT_HOTLIST_EVICTION_BIAS=1` or
 `DS4_GLM_DSA_ENABLE_STREAMING_EXPERT_HOTLIST_EVICTION_BIAS=1` is a cache-policy
 probe that keeps a static per-layer/expert priority from the loaded flat hotlist

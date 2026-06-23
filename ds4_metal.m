@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
+#include <sys/stat.h>
 #include <mach/mach.h>
 
 #include "ds4.h"
@@ -434,6 +435,16 @@ typedef struct {
     uint64_t hits;
 } ds4_gpu_moe_selected_neighbor_entry;
 
+typedef struct {
+    uint64_t gate_offset;
+    uint64_t gate_bytes;
+    uint64_t up_offset;
+    uint64_t up_bytes;
+    uint64_t down_offset;
+    uint64_t down_bytes;
+    uint8_t valid;
+} ds4_gpu_stream_expert_pack_entry;
+
 static int g_moe_selected_hotlist_initialized;
 static uint64_t
     g_moe_selected_hotlist_counts[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER][DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
@@ -494,6 +505,17 @@ static uint32_t
     g_stream_expert_cache_hotlist_priority[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER][DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
 static uint64_t
     g_stream_expert_cache_route_last_selected[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER][DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
+static ds4_gpu_stream_expert_pack_entry
+    g_stream_expert_pack[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER][DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
+static int g_stream_expert_pack_initialized;
+static int g_stream_expert_pack_fd = -1;
+static char *g_stream_expert_pack_data_path;
+static uint32_t g_stream_expert_pack_entries;
+static uint64_t g_stream_expert_pack_bytes;
+static uint64_t g_stream_expert_pack_hits;
+static uint64_t g_stream_expert_pack_fallbacks;
+static uint64_t g_stream_expert_pack_triplet_reads;
+static int g_stream_expert_pack_warned_size_mismatch;
 static id<MTLBuffer> g_stream_expert_cache_gate_addr_buffers[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
 static id<MTLBuffer> g_stream_expert_cache_up_addr_buffers[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
 static id<MTLBuffer> g_stream_expert_cache_down_addr_buffers[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
@@ -3163,6 +3185,20 @@ void ds4_gpu_print_memory_report(const char *label) {
                     (unsigned long long)g_stream_expert_cache_evictions,
                     (unsigned long long)g_stream_expert_cache_buffer_allocs,
                     (unsigned long long)g_stream_expert_cache_buffer_reuses);
+        }
+        if (g_stream_expert_pack_fd >= 0 ||
+            g_stream_expert_pack_entries != 0 ||
+            g_stream_expert_pack_hits != 0 ||
+            g_stream_expert_pack_fallbacks != 0) {
+            fprintf(stderr,
+                    "ds4:   streaming expert pack entries=%u bytes=%.2f GiB hits=%llu fallbacks=%llu triplet_reads=%llu data=%s\n",
+                    g_stream_expert_pack_entries,
+                    ds4_gpu_gib(g_stream_expert_pack_bytes),
+                    (unsigned long long)g_stream_expert_pack_hits,
+                    (unsigned long long)g_stream_expert_pack_fallbacks,
+                    (unsigned long long)g_stream_expert_pack_triplet_reads,
+                    g_stream_expert_pack_data_path ?
+                        g_stream_expert_pack_data_path : "(disabled)");
         }
         if (g_stream_expert_cache_mlock_bytes != 0 ||
             g_stream_expert_cache_mlock_failures != 0) {
@@ -8406,13 +8442,316 @@ static void ds4_gpu_stream_expert_timing_note_cache_class(
     g_stream_expert_timing_cache_missing_experts += missing;
 }
 
+static const char *ds4_gpu_env_first(const char *a, const char *b) {
+    const char *v = getenv(a);
+    if (v && v[0]) return v;
+    v = getenv(b);
+    return (v && v[0]) ? v : NULL;
+}
+
+static char *ds4_gpu_strdup_c(const char *s) {
+    if (!s) return NULL;
+    const size_t n = strlen(s);
+    char *out = (char *)malloc(n + 1);
+    if (!out) return NULL;
+    memcpy(out, s, n + 1);
+    return out;
+}
+
+static char *ds4_gpu_pack_path_from_index_dir(const char *index_path,
+                                              const char *data_path) {
+    if (!data_path || !data_path[0]) return NULL;
+    if (data_path[0] == '/') return ds4_gpu_strdup_c(data_path);
+    if (!index_path || !index_path[0]) return ds4_gpu_strdup_c(data_path);
+    const char *slash = strrchr(index_path, '/');
+    if (!slash) return ds4_gpu_strdup_c(data_path);
+    const size_t dir_len = (size_t)(slash - index_path + 1);
+    const size_t data_len = strlen(data_path);
+    char *out = (char *)malloc(dir_len + data_len + 1);
+    if (!out) return NULL;
+    memcpy(out, index_path, dir_len);
+    memcpy(out + dir_len, data_path, data_len + 1);
+    return out;
+}
+
+static void ds4_gpu_stream_expert_pack_close(void) {
+    if (g_stream_expert_pack_fd >= 0) {
+        close(g_stream_expert_pack_fd);
+        g_stream_expert_pack_fd = -1;
+    }
+    free(g_stream_expert_pack_data_path);
+    g_stream_expert_pack_data_path = NULL;
+}
+
+static int ds4_gpu_stream_expert_pack_load_index(const char *index_path,
+                                                 const char *data_env_path) {
+    FILE *fp = fopen(index_path, "rb");
+    if (!fp) {
+        fprintf(stderr, "ds4: failed to open streaming expert pack index %s\n",
+                index_path);
+        return 0;
+    }
+
+    char data_from_index[PATH_MAX];
+    data_from_index[0] = '\0';
+    char line[512];
+    uint64_t lineno = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        lineno++;
+        char *p = line;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) continue;
+        if (*p == '#') {
+            p++;
+            while (*p && isspace((unsigned char)*p)) p++;
+            const char key[] = "data_file";
+            const size_t key_len = sizeof(key) - 1;
+            if (strncmp(p, key, key_len) == 0 &&
+                isspace((unsigned char)p[key_len])) {
+                p += key_len;
+                while (*p && isspace((unsigned char)*p)) p++;
+                char *end = p + strlen(p);
+                while (end > p && isspace((unsigned char)end[-1])) end--;
+                *end = '\0';
+                snprintf(data_from_index, sizeof(data_from_index), "%s", p);
+            }
+            continue;
+        }
+
+        unsigned long layer = 0;
+        unsigned long expert = 0;
+        unsigned long long gate_offset = 0;
+        unsigned long long gate_bytes = 0;
+        unsigned long long up_offset = 0;
+        unsigned long long up_bytes = 0;
+        unsigned long long down_offset = 0;
+        unsigned long long down_bytes = 0;
+        const int n = sscanf(p,
+                             "%lu %lu %llu %llu %llu %llu %llu %llu",
+                             &layer,
+                             &expert,
+                             &gate_offset,
+                             &gate_bytes,
+                             &up_offset,
+                             &up_bytes,
+                             &down_offset,
+                             &down_bytes);
+        if (n != 8 ||
+            layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
+            expert >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT ||
+            gate_bytes == 0 ||
+            up_bytes == 0 ||
+            down_bytes == 0) {
+            fprintf(stderr,
+                    "ds4: invalid streaming expert pack index line %" PRIu64
+                    " in %s\n",
+                    lineno,
+                    index_path);
+            fclose(fp);
+            return 0;
+        }
+        ds4_gpu_stream_expert_pack_entry *e =
+            &g_stream_expert_pack[layer][expert];
+        e->gate_offset = (uint64_t)gate_offset;
+        e->gate_bytes = (uint64_t)gate_bytes;
+        e->up_offset = (uint64_t)up_offset;
+        e->up_bytes = (uint64_t)up_bytes;
+        e->down_offset = (uint64_t)down_offset;
+        e->down_bytes = (uint64_t)down_bytes;
+        if (!e->valid) {
+            g_stream_expert_pack_entries++;
+            g_stream_expert_pack_bytes +=
+                e->gate_bytes + e->up_bytes + e->down_bytes;
+        }
+        e->valid = 1;
+    }
+    if (ferror(fp)) {
+        fprintf(stderr, "ds4: failed to read streaming expert pack index %s\n",
+                index_path);
+        fclose(fp);
+        return 0;
+    }
+    fclose(fp);
+
+    char *resolved = NULL;
+    if (data_env_path && data_env_path[0]) {
+        resolved = ds4_gpu_strdup_c(data_env_path);
+    } else {
+        resolved = ds4_gpu_pack_path_from_index_dir(index_path, data_from_index);
+    }
+    if (!resolved) {
+        fprintf(stderr, "ds4: streaming expert pack index has no data_file\n");
+        return 0;
+    }
+    int fd = open(resolved, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "ds4: failed to open streaming expert pack data %s\n",
+                resolved);
+        free(resolved);
+        return 0;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+        fprintf(stderr, "ds4: failed to stat streaming expert pack data %s\n",
+                resolved);
+        close(fd);
+        free(resolved);
+        return 0;
+    }
+    for (uint32_t layer = 0;
+         layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER;
+         layer++) {
+        for (uint32_t expert = 0;
+             expert < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
+             expert++) {
+            ds4_gpu_stream_expert_pack_entry *e =
+                &g_stream_expert_pack[layer][expert];
+            if (!e->valid) continue;
+            if (e->gate_offset > (uint64_t)st.st_size ||
+                e->gate_bytes > (uint64_t)st.st_size - e->gate_offset ||
+                e->up_offset > (uint64_t)st.st_size ||
+                e->up_bytes > (uint64_t)st.st_size - e->up_offset ||
+                e->down_offset > (uint64_t)st.st_size ||
+                e->down_bytes > (uint64_t)st.st_size - e->down_offset) {
+                fprintf(stderr,
+                        "ds4: streaming expert pack entry out of range "
+                        "layer=%u expert=%u\n",
+                        layer,
+                        expert);
+                close(fd);
+                free(resolved);
+                return 0;
+            }
+        }
+    }
+
+    g_stream_expert_pack_fd = fd;
+    g_stream_expert_pack_data_path = resolved;
+    atexit(ds4_gpu_stream_expert_pack_close);
+    fprintf(stderr,
+            "ds4: loaded streaming expert pack index=%s data=%s entries=%u "
+            "bytes=%.2f GiB\n",
+            index_path,
+            g_stream_expert_pack_data_path,
+            g_stream_expert_pack_entries,
+            ds4_gpu_gib(g_stream_expert_pack_bytes));
+    return 1;
+}
+
+static int ds4_gpu_stream_expert_pack_init(void) {
+    if (g_stream_expert_pack_initialized) {
+        return g_stream_expert_pack_fd >= 0;
+    }
+    g_stream_expert_pack_initialized = 1;
+    const char *index_path =
+        ds4_gpu_env_first("DS4_METAL_STREAMING_EXPERT_PACK_INDEX",
+                          "DS4_GLM_DSA_STREAMING_EXPERT_PACK_INDEX");
+    if (!index_path) return 0;
+    const char *data_path =
+        ds4_gpu_env_first("DS4_METAL_STREAMING_EXPERT_PACK_DATA",
+                          "DS4_GLM_DSA_STREAMING_EXPERT_PACK_DATA");
+    return ds4_gpu_stream_expert_pack_load_index(index_path, data_path);
+}
+
+static int ds4_gpu_stream_expert_pack_lookup(
+        uint32_t layer,
+        uint32_t expert,
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes,
+        uint64_t *gate_offset,
+        uint64_t *up_offset,
+        uint64_t *down_offset) {
+    if (!ds4_gpu_stream_expert_pack_init() ||
+        layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
+        expert >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) {
+        return 0;
+    }
+    ds4_gpu_stream_expert_pack_entry *e =
+        &g_stream_expert_pack[layer][expert];
+    if (!e->valid) {
+        g_stream_expert_pack_fallbacks++;
+        return 0;
+    }
+    if (e->gate_bytes != gate_expert_bytes ||
+        e->up_bytes != gate_expert_bytes ||
+        e->down_bytes != down_expert_bytes) {
+        if (!g_stream_expert_pack_warned_size_mismatch) {
+            fprintf(stderr,
+                    "ds4: streaming expert pack size mismatch; falling back "
+                    "to GGUF for mismatched entries\n");
+            g_stream_expert_pack_warned_size_mismatch = 1;
+        }
+        g_stream_expert_pack_fallbacks++;
+        return 0;
+    }
+    *gate_offset = e->gate_offset;
+    *up_offset = e->up_offset;
+    *down_offset = e->down_offset;
+    g_stream_expert_pack_hits++;
+    return 1;
+}
+
+static int ds4_gpu_stream_expert_pack_can_read_triplet(
+        uint64_t      gate_read_offset,
+        uint64_t      up_read_offset,
+        uint64_t      down_read_offset,
+        uint64_t      gate_expert_bytes,
+        uint64_t      down_expert_bytes,
+        id<MTLBuffer> gate_buf,
+        id<MTLBuffer> up_buf,
+        id<MTLBuffer> down_buf,
+        NSUInteger    gate_inner,
+        NSUInteger    up_inner,
+        NSUInteger    down_inner,
+        uint64_t     *triplet_bytes) {
+    if (!triplet_bytes ||
+        gate_expert_bytes == 0 ||
+        down_expert_bytes == 0 ||
+        gate_expert_bytes > (UINT64_MAX - down_expert_bytes) / 2ull) {
+        return 0;
+    }
+    const uint64_t total = gate_expert_bytes * 2ull + down_expert_bytes;
+    if (up_read_offset != gate_read_offset + gate_expert_bytes ||
+        down_read_offset != up_read_offset + gate_expert_bytes) {
+        return 0;
+    }
+    if (!gate_buf || gate_buf != up_buf || gate_buf != down_buf) {
+        return 0;
+    }
+    if ((uint64_t)up_inner != (uint64_t)gate_inner + gate_expert_bytes ||
+        (uint64_t)down_inner != (uint64_t)up_inner + gate_expert_bytes) {
+        return 0;
+    }
+    if ((uint64_t)[gate_buf length] < (uint64_t)gate_inner + total) {
+        return 0;
+    }
+    *triplet_bytes = total;
+    return 1;
+}
+
+static int ds4_gpu_stream_expert_pack_triplet_read_enabled(void) {
+    static int checked = 0;
+    static int enabled = 0;
+    if (!checked) {
+        enabled =
+            (getenv("DS4_METAL_ENABLE_STREAMING_EXPERT_PACK_TRIPLET_READ") != NULL ||
+             getenv("DS4_GLM_DSA_ENABLE_STREAMING_EXPERT_PACK_TRIPLET_READ") != NULL) &&
+            getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_PACK_TRIPLET_READ") == NULL &&
+            getenv("DS4_GLM_DSA_DISABLE_STREAMING_EXPERT_PACK_TRIPLET_READ") == NULL;
+        checked = 1;
+    }
+    return enabled;
+}
+
 static int ds4_gpu_stream_expert_readahead_enabled(void) {
     return g_ssd_streaming_mode &&
            getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_READAHEAD") == NULL;
 }
 
-static void ds4_gpu_stream_expert_readahead_range(uint64_t offset, uint64_t len) {
-    if (!ds4_gpu_stream_expert_readahead_enabled() || g_model_fd < 0 || len == 0) {
+static void ds4_gpu_stream_expert_readahead_range_fd(int fd,
+                                                     uint64_t offset,
+                                                     uint64_t len) {
+    if (!ds4_gpu_stream_expert_readahead_enabled() || fd < 0 || len == 0) {
         return;
     }
 
@@ -8427,7 +8766,7 @@ static void ds4_gpu_stream_expert_readahead_range(uint64_t offset, uint64_t len)
         struct radvisory ra;
         ra.ra_offset = (off_t)pos;
         ra.ra_count = (int)chunk64;
-        (void)fcntl(g_model_fd, F_RDADVISE, &ra);
+        (void)fcntl(fd, F_RDADVISE, &ra);
 
         pos += chunk64;
         rem -= chunk64;
@@ -8445,6 +8784,7 @@ typedef struct {
     uint64_t read_bytes;
     double ms;
     int ok;
+    uint8_t use_pack_fd;
 } ds4_gpu_stream_expert_pread_task;
 
 typedef struct {
@@ -8527,6 +8867,7 @@ static uint32_t ds4_gpu_stream_expert_pread_thread_count(uint32_t n_tasks) {
 }
 
 static int ds4_gpu_stream_expert_pread_into(
+        uint8_t   use_pack_fd,
         uint64_t  offset,
         uint64_t  len,
         uint8_t  *dst,
@@ -8534,7 +8875,8 @@ static int ds4_gpu_stream_expert_pread_into(
         double   *ms_out) {
     if (read_bytes) *read_bytes = 0;
     if (ms_out) *ms_out = 0.0;
-    if (g_model_fd < 0 ||
+    const int fd = use_pack_fd ? g_stream_expert_pack_fd : g_model_fd;
+    if (fd < 0 ||
         !dst ||
         len == 0 ||
         offset > (uint64_t)LLONG_MAX ||
@@ -8550,7 +8892,7 @@ static int ds4_gpu_stream_expert_pread_into(
         const size_t want = rem > (uint64_t)SSIZE_MAX ? (size_t)SSIZE_MAX : (size_t)rem;
         ssize_t nread;
         do {
-            nread = pread(g_model_fd, dst + pos, want, (off_t)(offset + pos));
+            nread = pread(fd, dst + pos, want, (off_t)(offset + pos));
         } while (nread < 0 && errno == EINTR);
         if (nread <= 0) {
             ok = 0;
@@ -8563,7 +8905,8 @@ static int ds4_gpu_stream_expert_pread_into(
     if (ms_out) *ms_out = dt;
     if (!ok || pos != len) {
         fprintf(stderr,
-                "ds4: Metal streaming expert explicit pread failed offset=%.2f GiB len=%.2f MiB read=%.2f MiB\n",
+                "ds4: Metal streaming expert explicit pread failed source=%s offset=%.2f GiB len=%.2f MiB read=%.2f MiB\n",
+                use_pack_fd ? "pack" : "gguf",
                 ds4_gpu_gib(offset),
                 ds4_gpu_mib(len),
                 ds4_gpu_mib(pos));
@@ -8577,7 +8920,8 @@ static void *ds4_gpu_stream_expert_pread_worker(void *arg) {
         (ds4_gpu_stream_expert_pread_worker_args *)arg;
     for (uint32_t i = wa->worker_index; i < wa->n_tasks; i += wa->n_workers) {
         ds4_gpu_stream_expert_pread_task *task = &wa->tasks[i];
-        task->ok = ds4_gpu_stream_expert_pread_into(task->offset,
+        task->ok = ds4_gpu_stream_expert_pread_into(task->use_pack_fd,
+                                                    task->offset,
                                                     task->len,
                                                     task->dst,
                                                     &task->read_bytes,
@@ -8636,7 +8980,8 @@ static void *ds4_gpu_stream_expert_pread_pool_worker(void *arg) {
                 &g_stream_expert_pread_pool_tasks[task_index];
             pthread_mutex_unlock(&g_stream_expert_pread_pool_mutex);
 
-            task->ok = ds4_gpu_stream_expert_pread_into(task->offset,
+            task->ok = ds4_gpu_stream_expert_pread_into(task->use_pack_fd,
+                                                        task->offset,
                                                         task->len,
                                                         task->dst,
                                                         &task->read_bytes,
@@ -11460,9 +11805,27 @@ static ds4_gpu_stream_expert_cache_entry *ds4_gpu_stream_expert_cache_get_protec
         return e;
     }
 
-    ds4_gpu_stream_expert_readahead_range(gate_abs_offset, gate_expert_bytes);
-    ds4_gpu_stream_expert_readahead_range(up_abs_offset, gate_expert_bytes);
-    ds4_gpu_stream_expert_readahead_range(down_abs_offset, down_expert_bytes);
+    uint64_t gate_read_offset = gate_abs_offset;
+    uint64_t up_read_offset = up_abs_offset;
+    uint64_t down_read_offset = down_abs_offset;
+    const uint8_t use_pack_fd =
+        ds4_gpu_stream_expert_pack_lookup(layer,
+                                          expert,
+                                          gate_expert_bytes,
+                                          down_expert_bytes,
+                                          &gate_read_offset,
+                                          &up_read_offset,
+                                          &down_read_offset) ? 1 : 0;
+    const int read_fd = use_pack_fd ? g_stream_expert_pack_fd : g_model_fd;
+    ds4_gpu_stream_expert_readahead_range_fd(read_fd,
+                                             gate_read_offset,
+                                             gate_expert_bytes);
+    ds4_gpu_stream_expert_readahead_range_fd(read_fd,
+                                             up_read_offset,
+                                             gate_expert_bytes);
+    ds4_gpu_stream_expert_readahead_range_fd(read_fd,
+                                             down_read_offset,
+                                             down_expert_bytes);
 
     id<MTLBuffer> gate_buf = nil;
     id<MTLBuffer> up_buf = nil;
@@ -11502,26 +11865,53 @@ static ds4_gpu_stream_expert_cache_entry *ds4_gpu_stream_expert_cache_get_protec
     uint8_t *down_dst = (uint8_t *)[down_buf contents] + down_inner;
     if (!gate_dst || !up_dst || !down_dst) return NULL;
 
-    ds4_gpu_stream_expert_pread_task tasks[3] = {
-        {
-            .offset = gate_abs_offset,
+    ds4_gpu_stream_expert_pread_task tasks[3];
+    uint32_t n_tasks = 0;
+    uint64_t triplet_bytes = 0;
+    if (use_pack_fd &&
+        ds4_gpu_stream_expert_pack_triplet_read_enabled() &&
+        ds4_gpu_stream_expert_pack_can_read_triplet(gate_read_offset,
+                                                    up_read_offset,
+                                                    down_read_offset,
+                                                    gate_expert_bytes,
+                                                    down_expert_bytes,
+                                                    gate_buf,
+                                                    up_buf,
+                                                    down_buf,
+                                                    gate_inner,
+                                                    up_inner,
+                                                    down_inner,
+                                                    &triplet_bytes)) {
+        tasks[n_tasks++] = (ds4_gpu_stream_expert_pread_task) {
+            .offset = gate_read_offset,
+            .len = triplet_bytes,
+            .dst = gate_dst,
+            .use_pack_fd = 1,
+        };
+        g_stream_expert_pack_triplet_reads++;
+    } else {
+        tasks[n_tasks++] = (ds4_gpu_stream_expert_pread_task) {
+            .offset = gate_read_offset,
             .len = gate_expert_bytes,
             .dst = gate_dst,
-        },
-        {
-            .offset = up_abs_offset,
+            .use_pack_fd = use_pack_fd,
+        };
+        tasks[n_tasks++] = (ds4_gpu_stream_expert_pread_task) {
+            .offset = up_read_offset,
             .len = gate_expert_bytes,
             .dst = up_dst,
-        },
-        {
-            .offset = down_abs_offset,
+            .use_pack_fd = use_pack_fd,
+        };
+        tasks[n_tasks++] = (ds4_gpu_stream_expert_pread_task) {
+            .offset = down_read_offset,
             .len = down_expert_bytes,
             .dst = down_dst,
-        },
-    };
+            .use_pack_fd = use_pack_fd,
+        };
+    }
     uint64_t read_bytes = 0;
     double read_ms = 0.0;
-    if (!ds4_gpu_stream_expert_pread_tasks(tasks, 3, &read_bytes, &read_ms)) {
+    if (!ds4_gpu_stream_expert_pread_tasks(tasks, n_tasks, &read_bytes, &read_ms)) {
         return NULL;
     }
     ds4_gpu_stream_expert_cache_note_pread(layer, read_bytes, read_ms);
@@ -11874,12 +12264,27 @@ int ds4_gpu_stream_expert_cache_begin_selected_load(
         const int force_reuse =
             cache_budget != 0 && reserved_entries >= cache_budget;
 
-        ds4_gpu_stream_expert_readahead_range(p->gate_abs_offsets[slot],
-                                              gate_expert_bytes);
-        ds4_gpu_stream_expert_readahead_range(p->up_abs_offsets[slot],
-                                              gate_expert_bytes);
-        ds4_gpu_stream_expert_readahead_range(p->down_abs_offsets[slot],
-                                              down_expert_bytes);
+        uint64_t gate_read_offset = p->gate_abs_offsets[slot];
+        uint64_t up_read_offset = p->up_abs_offsets[slot];
+        uint64_t down_read_offset = p->down_abs_offsets[slot];
+        const uint8_t use_pack_fd =
+            ds4_gpu_stream_expert_pack_lookup(layer,
+                                              expert,
+                                              gate_expert_bytes,
+                                              down_expert_bytes,
+                                              &gate_read_offset,
+                                              &up_read_offset,
+                                              &down_read_offset) ? 1 : 0;
+        const int read_fd = use_pack_fd ? g_stream_expert_pack_fd : g_model_fd;
+        ds4_gpu_stream_expert_readahead_range_fd(read_fd,
+                                                 gate_read_offset,
+                                                 gate_expert_bytes);
+        ds4_gpu_stream_expert_readahead_range_fd(read_fd,
+                                                 up_read_offset,
+                                                 gate_expert_bytes);
+        ds4_gpu_stream_expert_readahead_range_fd(read_fd,
+                                                 down_read_offset,
+                                                 down_expert_bytes);
 
         if (!ds4_gpu_stream_expert_cache_prepare_load_buffers(layer,
                                                               expert,
@@ -11911,21 +12316,49 @@ int ds4_gpu_stream_expert_cache_begin_selected_load(
             ds4_gpu_stream_expert_pending_load_release_buffers(p);
             return 0;
         }
-        p->tasks[p->n_tasks++] = (ds4_gpu_stream_expert_pread_task) {
-            .offset = p->gate_abs_offsets[slot],
-            .len = gate_expert_bytes,
-            .dst = gate_dst,
-        };
-        p->tasks[p->n_tasks++] = (ds4_gpu_stream_expert_pread_task) {
-            .offset = p->up_abs_offsets[slot],
-            .len = gate_expert_bytes,
-            .dst = up_dst,
-        };
-        p->tasks[p->n_tasks++] = (ds4_gpu_stream_expert_pread_task) {
-            .offset = p->down_abs_offsets[slot],
-            .len = down_expert_bytes,
-            .dst = down_dst,
-        };
+        uint64_t triplet_bytes = 0;
+        if (use_pack_fd &&
+            ds4_gpu_stream_expert_pack_triplet_read_enabled() &&
+            ds4_gpu_stream_expert_pack_can_read_triplet(
+                    gate_read_offset,
+                    up_read_offset,
+                    down_read_offset,
+                    gate_expert_bytes,
+                    down_expert_bytes,
+                    p->gate_bufs[load_i],
+                    p->up_bufs[load_i],
+                    p->down_bufs[load_i],
+                    p->gate_inners[load_i],
+                    p->up_inners[load_i],
+                    p->down_inners[load_i],
+                    &triplet_bytes)) {
+            p->tasks[p->n_tasks++] = (ds4_gpu_stream_expert_pread_task) {
+                .offset = gate_read_offset,
+                .len = triplet_bytes,
+                .dst = gate_dst,
+                .use_pack_fd = 1,
+            };
+            g_stream_expert_pack_triplet_reads++;
+        } else {
+            p->tasks[p->n_tasks++] = (ds4_gpu_stream_expert_pread_task) {
+                .offset = gate_read_offset,
+                .len = gate_expert_bytes,
+                .dst = gate_dst,
+                .use_pack_fd = use_pack_fd,
+            };
+            p->tasks[p->n_tasks++] = (ds4_gpu_stream_expert_pread_task) {
+                .offset = up_read_offset,
+                .len = gate_expert_bytes,
+                .dst = up_dst,
+                .use_pack_fd = use_pack_fd,
+            };
+            p->tasks[p->n_tasks++] = (ds4_gpu_stream_expert_pread_task) {
+                .offset = down_read_offset,
+                .len = down_expert_bytes,
+                .dst = down_dst,
+                .use_pack_fd = use_pack_fd,
+            };
+        }
     }
 
     const uint32_t n_workers =
@@ -12116,12 +12549,27 @@ static int ds4_gpu_stream_expert_cache_load_selected_missing(
         const int force_reuse =
             cache_budget != 0 && reserved_entries >= cache_budget;
 
-        ds4_gpu_stream_expert_readahead_range(gate_abs_offsets[slot],
-                                              gate_expert_bytes);
-        ds4_gpu_stream_expert_readahead_range(up_abs_offsets[slot],
-                                              gate_expert_bytes);
-        ds4_gpu_stream_expert_readahead_range(down_abs_offsets[slot],
-                                              down_expert_bytes);
+        uint64_t gate_read_offset = gate_abs_offsets[slot];
+        uint64_t up_read_offset = up_abs_offsets[slot];
+        uint64_t down_read_offset = down_abs_offsets[slot];
+        const uint8_t use_pack_fd =
+            ds4_gpu_stream_expert_pack_lookup(layer,
+                                              expert,
+                                              gate_expert_bytes,
+                                              down_expert_bytes,
+                                              &gate_read_offset,
+                                              &up_read_offset,
+                                              &down_read_offset) ? 1 : 0;
+        const int read_fd = use_pack_fd ? g_stream_expert_pack_fd : g_model_fd;
+        ds4_gpu_stream_expert_readahead_range_fd(read_fd,
+                                                 gate_read_offset,
+                                                 gate_expert_bytes);
+        ds4_gpu_stream_expert_readahead_range_fd(read_fd,
+                                                 up_read_offset,
+                                                 gate_expert_bytes);
+        ds4_gpu_stream_expert_readahead_range_fd(read_fd,
+                                                 down_read_offset,
+                                                 down_expert_bytes);
 
         if (!ds4_gpu_stream_expert_cache_prepare_load_buffers(layer,
                                                               expert,
@@ -12176,19 +12624,22 @@ static int ds4_gpu_stream_expert_cache_load_selected_missing(
         }
 
         tasks[n_tasks++] = (ds4_gpu_stream_expert_pread_task) {
-            .offset = gate_abs_offsets[slot],
+            .offset = gate_read_offset,
             .len = gate_expert_bytes,
             .dst = gate_dst,
+            .use_pack_fd = use_pack_fd,
         };
         tasks[n_tasks++] = (ds4_gpu_stream_expert_pread_task) {
-            .offset = up_abs_offsets[slot],
+            .offset = up_read_offset,
             .len = gate_expert_bytes,
             .dst = up_dst,
+            .use_pack_fd = use_pack_fd,
         };
         tasks[n_tasks++] = (ds4_gpu_stream_expert_pread_task) {
-            .offset = down_abs_offsets[slot],
+            .offset = down_read_offset,
             .len = down_expert_bytes,
             .dst = down_dst,
+            .use_pack_fd = use_pack_fd,
         };
     }
 
