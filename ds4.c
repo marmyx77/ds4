@@ -3965,6 +3965,13 @@ static bool weights_have_partial_output_head(const ds4_weights *w) {
             w->output);
 }
 
+/* GLM-5.2 stores full indexer tensors only on dense layers and then every
+ * fourth sparse layer. The intervening layers reuse the previous selection. */
+static bool glm_dsa_layer_has_indexer(uint32_t il) {
+    if (il < DS4_N_LEADING_DENSE) return true;
+    return il >= 6u && ((il - 6u) % 4u) == 0u;
+}
+
 static bool weights_glm_dsa_layer_has_required(const ds4_layer_weights *l, uint32_t il) {
     if (!l) return false;
     if (!l->attn_norm ||
@@ -3976,12 +3983,17 @@ static bool weights_glm_dsa_layer_has_required(const ds4_layer_weights *l, uint3
         !l->attn_k_b ||
         !l->attn_v_b ||
         !l->attn_output ||
-        !l->indexer_attn_q_b ||
-        !l->indexer_attn_k ||
-        !l->indexer_k_norm ||
-        !l->indexer_k_norm_b ||
-        !l->indexer_proj ||
         !l->ffn_norm)
+    {
+        return false;
+    }
+
+    if (glm_dsa_layer_has_indexer(il) &&
+        (!l->indexer_attn_q_b ||
+         !l->indexer_attn_k ||
+         !l->indexer_k_norm ||
+         !l->indexer_k_norm_b ||
+         !l->indexer_proj))
     {
         return false;
     }
@@ -4111,7 +4123,7 @@ static void weights_validate_glm_dsa_layout(
 
     if (require_token_embd && !w->token_embd) ds4_die("required token embedding tensor is missing");
     if (w->token_embd) {
-        tensor_expect_layout(w->token_embd, DS4_TENSOR_Q8_0, 2, DS4_N_EMBD, DS4_N_VOCAB, 0);
+        tensor_expect_layout(w->token_embd, DS4_TENSOR_F16, 2, DS4_N_EMBD, DS4_N_VOCAB, 0);
     }
 
     const bool have_output = weights_have_output_head(w);
@@ -4138,11 +4150,13 @@ static void weights_validate_glm_dsa_layout(
         tensor_expect_layout(l->attn_k_b,        DS4_TENSOR_Q8_0, 3, q_nope, DS4_N_KV_LORA, DS4_N_HEAD);
         tensor_expect_layout(l->attn_v_b,        DS4_TENSOR_Q8_0, 3, DS4_N_KV_LORA, DS4_N_VALUE_MLA, DS4_N_HEAD);
         tensor_expect_layout(l->attn_output,     DS4_TENSOR_Q8_0, 2, DS4_N_HEAD * DS4_N_VALUE_MLA, DS4_N_EMBD, 0);
-        tensor_expect_layout(l->indexer_attn_k,  DS4_TENSOR_Q8_0, 2, DS4_N_EMBD, DS4_N_INDEXER_HEAD_DIM, 0);
-        tensor_expect_layout(l->indexer_attn_q_b, DS4_TENSOR_Q8_0, 2, DS4_N_LORA_Q, index_q_dim, 0);
-        tensor_expect_layout(l->indexer_k_norm,  DS4_TENSOR_F32,  1, DS4_N_INDEXER_HEAD_DIM, 0, 0);
-        tensor_expect_layout(l->indexer_k_norm_b, DS4_TENSOR_F32, 1, DS4_N_INDEXER_HEAD_DIM, 0, 0);
-        tensor_expect_layout(l->indexer_proj,    DS4_TENSOR_F32,  2, DS4_N_EMBD, DS4_N_INDEXER_HEAD, 0);
+        if (glm_dsa_layer_has_indexer(il)) {
+            tensor_expect_layout(l->indexer_attn_k,  DS4_TENSOR_Q8_0, 2, DS4_N_EMBD, DS4_N_INDEXER_HEAD_DIM, 0);
+            tensor_expect_layout(l->indexer_attn_q_b, DS4_TENSOR_Q8_0, 2, DS4_N_LORA_Q, index_q_dim, 0);
+            tensor_expect_layout(l->indexer_k_norm,  DS4_TENSOR_F32,  1, DS4_N_INDEXER_HEAD_DIM, 0, 0);
+            tensor_expect_layout(l->indexer_k_norm_b, DS4_TENSOR_F32, 1, DS4_N_INDEXER_HEAD_DIM, 0, 0);
+            tensor_expect_layout(l->indexer_proj,    DS4_TENSOR_Q8_0, 2, DS4_N_EMBD, DS4_N_INDEXER_HEAD, 0);
+        }
         tensor_expect_layout(l->ffn_norm,        DS4_TENSOR_F32,  1, DS4_N_EMBD, 0, 0);
 
         if (il < DS4_N_LEADING_DENSE) {
@@ -4150,7 +4164,7 @@ static void weights_validate_glm_dsa_layout(
             tensor_expect_layout(l->ffn_up,   DS4_TENSOR_Q8_0, 2, DS4_N_EMBD, DS4_N_FF_DENSE, 0);
             tensor_expect_layout(l->ffn_down, DS4_TENSOR_Q8_0, 2, DS4_N_FF_DENSE, DS4_N_EMBD, 0);
         } else {
-            tensor_expect_layout(l->ffn_gate_inp, DS4_TENSOR_F32, 2, DS4_N_EMBD, DS4_N_EXPERT, 0);
+            tensor_expect_layout(l->ffn_gate_inp, DS4_TENSOR_F16, 2, DS4_N_EMBD, DS4_N_EXPERT, 0);
             tensor_expect_layout(l->ffn_exp_probs_b, DS4_TENSOR_F32, 1, DS4_N_EXPERT, 0, 0);
             tensor_expect_routed_expert(l->ffn_gate_exps, 3, DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
             tensor_expect_routed_expert(l->ffn_up_exps,   3, DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
@@ -4750,11 +4764,13 @@ static void weights_bind_glm_dsa_layer(ds4_layer_weights *l, const ds4_model *m,
     l->attn_k_b        = required_tensorf(m, "blk.%u.attn_k_b.weight", il);
     l->attn_v_b        = required_tensorf(m, "blk.%u.attn_v_b.weight", il);
     l->attn_output     = required_tensorf(m, "blk.%u.attn_output.weight", il);
-    l->indexer_attn_q_b = required_tensorf(m, "blk.%u.indexer.attn_q_b.weight", il);
-    l->indexer_attn_k  = required_tensorf(m, "blk.%u.indexer.attn_k.weight", il);
-    l->indexer_k_norm  = required_tensorf(m, "blk.%u.indexer.k_norm.weight", il);
-    l->indexer_k_norm_b = required_tensorf(m, "blk.%u.indexer.k_norm.bias", il);
-    l->indexer_proj    = required_tensorf(m, "blk.%u.indexer.proj.weight", il);
+    if (glm_dsa_layer_has_indexer(il)) {
+        l->indexer_attn_q_b = required_tensorf(m, "blk.%u.indexer.attn_q_b.weight", il);
+        l->indexer_attn_k  = required_tensorf(m, "blk.%u.indexer.attn_k.weight", il);
+        l->indexer_k_norm  = required_tensorf(m, "blk.%u.indexer.k_norm.weight", il);
+        l->indexer_k_norm_b = required_tensorf(m, "blk.%u.indexer.k_norm.bias", il);
+        l->indexer_proj    = required_tensorf(m, "blk.%u.indexer.proj.weight", il);
+    }
     l->ffn_norm        = required_tensorf(m, "blk.%u.ffn_norm.weight", il);
 
     if (il < DS4_N_LEADING_DENSE) {
@@ -23889,8 +23905,7 @@ static bool glm_graph_expanded_kv_cache_enabled(bool ssd_streaming) {
 }
 
 static bool glm_graph_layer_uses_full_indexer(uint32_t il) {
-    if (il < DS4_N_LEADING_DENSE) return true;
-    return il >= 6u && ((il - 6u) % 4u) == 0u;
+    return glm_dsa_layer_has_indexer(il);
 }
 
 static uint32_t glm_graph_normal_layer_count(void) {
@@ -27117,13 +27132,17 @@ static bool glm_graph_validate_layer_layout(
         !glm_graph_tensor_layout(l->attn_k_b, DS4_TENSOR_Q8_0, 3, q_nope, DS4_N_KV_LORA, DS4_N_HEAD) ||
         !glm_graph_tensor_layout(l->attn_v_b, DS4_TENSOR_Q8_0, 3, DS4_N_KV_LORA, DS4_N_VALUE_MLA, DS4_N_HEAD) ||
         !glm_graph_tensor_layout(l->attn_output, DS4_TENSOR_Q8_0, 2, heads_dim, DS4_N_EMBD, 0) ||
-        !glm_graph_tensor_layout(l->indexer_attn_q_b, DS4_TENSOR_Q8_0, 2, DS4_N_LORA_Q, indexer_q_dim, 0) ||
-        !glm_graph_tensor_layout(l->indexer_attn_k, DS4_TENSOR_Q8_0, 2, DS4_N_EMBD, DS4_N_INDEXER_HEAD_DIM, 0) ||
-        !glm_graph_tensor_layout(l->indexer_k_norm, DS4_TENSOR_F32, 1, DS4_N_INDEXER_HEAD_DIM, 0, 0) ||
-        !glm_graph_tensor_layout(l->indexer_k_norm_b, DS4_TENSOR_F32, 1, DS4_N_INDEXER_HEAD_DIM, 0, 0) ||
-        !glm_graph_tensor_layout(l->indexer_proj, DS4_TENSOR_F32, 2, DS4_N_EMBD, DS4_N_INDEXER_HEAD, 0) ||
         !glm_graph_tensor_layout(l->ffn_norm, DS4_TENSOR_F32, 1, DS4_N_EMBD, 0, 0)) {
         fprintf(stderr, "ds4: GLM Metal graph found unexpected attention layout in layer %u\n", il);
+        return false;
+    }
+    if (glm_dsa_layer_has_indexer(il) &&
+        (!glm_graph_tensor_layout(l->indexer_attn_q_b, DS4_TENSOR_Q8_0, 2, DS4_N_LORA_Q, indexer_q_dim, 0) ||
+         !glm_graph_tensor_layout(l->indexer_attn_k, DS4_TENSOR_Q8_0, 2, DS4_N_EMBD, DS4_N_INDEXER_HEAD_DIM, 0) ||
+         !glm_graph_tensor_layout(l->indexer_k_norm, DS4_TENSOR_F32, 1, DS4_N_INDEXER_HEAD_DIM, 0, 0) ||
+         !glm_graph_tensor_layout(l->indexer_k_norm_b, DS4_TENSOR_F32, 1, DS4_N_INDEXER_HEAD_DIM, 0, 0) ||
+         !glm_graph_tensor_layout(l->indexer_proj, DS4_TENSOR_Q8_0, 2, DS4_N_EMBD, DS4_N_INDEXER_HEAD, 0))) {
+        fprintf(stderr, "ds4: GLM Metal graph found unexpected indexer layout in layer %u\n", il);
         return false;
     }
     if (kv_raw_dim > *kv_raw_dim_out) *kv_raw_dim_out = kv_raw_dim;
@@ -27140,7 +27159,7 @@ static bool glm_graph_validate_layer_layout(
         if (hidden > *dense_hidden_max) *dense_hidden_max = hidden;
     } else {
         uint64_t gate_row_bytes = 0, up_row_bytes = 0, down_row_bytes = 0;
-        if (!glm_graph_tensor_layout(l->ffn_gate_inp, DS4_TENSOR_F32, 2, DS4_N_EMBD, DS4_N_EXPERT, 0) ||
+        if (!glm_graph_tensor_layout(l->ffn_gate_inp, DS4_TENSOR_F16, 2, DS4_N_EMBD, DS4_N_EXPERT, 0) ||
             !glm_graph_tensor_layout(l->ffn_exp_probs_b, DS4_TENSOR_F32, 1, DS4_N_EXPERT, 0, 0) ||
             !glm_graph_validate_expert_layout(model,
                                               l->ffn_gate_exps,
@@ -27160,6 +27179,70 @@ static bool glm_graph_validate_layer_layout(
         (void)down_row_bytes;
     }
     return true;
+}
+
+static bool glm_graph_token_embedding_layout(const ds4_tensor *t) {
+    return glm_graph_tensor_layout(t, DS4_TENSOR_Q8_0, 2, DS4_N_EMBD, DS4_N_VOCAB, 0) ||
+           glm_graph_tensor_layout(t, DS4_TENSOR_F16,  2, DS4_N_EMBD, DS4_N_VOCAB, 0);
+}
+
+static int glm_graph_embed_tokens_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *tokens,
+        const ds4_model      *model,
+        const ds4_tensor     *token_embd,
+        uint32_t              n_tokens) {
+    if (!out || !tokens || !model || !token_embd || n_tokens == 0) return 0;
+    if (token_embd->type == DS4_TENSOR_Q8_0) {
+        return ds4_gpu_embed_tokens_q8_0_tensor(out,
+                                                tokens,
+                                                model->map,
+                                                model->size,
+                                                token_embd->abs_offset,
+                                                DS4_N_VOCAB,
+                                                n_tokens,
+                                                DS4_N_EMBD);
+    }
+    if (token_embd->type == DS4_TENSOR_F16) {
+        return ds4_gpu_embed_tokens_hc_tensor(out,
+                                              tokens,
+                                              model->map,
+                                              model->size,
+                                              token_embd->abs_offset,
+                                              DS4_N_VOCAB,
+                                              n_tokens,
+                                              DS4_N_EMBD,
+                                              1);
+    }
+    return 0;
+}
+
+static int glm_graph_embed_token_tensor(
+        ds4_gpu_tensor   *out,
+        const ds4_model  *model,
+        const ds4_tensor *token_embd,
+        uint32_t          token) {
+    if (!out || !model || !token_embd) return 0;
+    if (token_embd->type == DS4_TENSOR_Q8_0) {
+        return ds4_gpu_embed_token_q8_0_tensor(out,
+                                               model->map,
+                                               model->size,
+                                               token_embd->abs_offset,
+                                               DS4_N_VOCAB,
+                                               token,
+                                               DS4_N_EMBD);
+    }
+    if (token_embd->type == DS4_TENSOR_F16) {
+        return ds4_gpu_embed_token_hc_tensor(out,
+                                             model->map,
+                                             model->size,
+                                             token_embd->abs_offset,
+                                             DS4_N_VOCAB,
+                                             token,
+                                             DS4_N_EMBD,
+                                             1);
+    }
+    return 0;
 }
 
 static bool glm_graph_validate_layout(
@@ -27193,8 +27276,7 @@ static bool glm_graph_validate_layout(
         return false;
     }
     if (g->has_token_embd &&
-        !glm_graph_tensor_layout(weights->token_embd, DS4_TENSOR_Q8_0, 2,
-                                 DS4_N_EMBD, DS4_N_VOCAB, 0)) {
+        !glm_graph_token_embedding_layout(weights->token_embd)) {
         fprintf(stderr, "ds4: GLM Metal graph found unexpected token embedding layout\n");
         return false;
     }
@@ -28273,14 +28355,13 @@ static bool glm_graph_encode_sparse_ffn_one(
     (void)ffn_gate;
     (void)ffn_up;
 
-    bool ok = ds4_gpu_matmul_f32_tensor(g->router_logits,
-                                        model->map,
-                                        model->size,
-                                        l->ffn_gate_inp->abs_offset,
-                                        DS4_N_EMBD,
-                                        DS4_N_EXPERT,
-                                        ffn_norm,
-                                        1) != 0;
+    bool ok = metal_graph_matmul_plain_tensor(g->router_logits,
+                                              model,
+                                              l->ffn_gate_inp,
+                                              DS4_N_EMBD,
+                                              DS4_N_EXPERT,
+                                              ffn_norm,
+                                              1);
     if (ok) ok = ds4_gpu_glm_router_select_tensor(g->router_selected,
                                                   g->router_weights,
                                                   g->router_probs,
@@ -29040,6 +29121,49 @@ static bool glm_graph_matmul_f32_rows_scalar(
     return true;
 }
 
+/* Row-scalar matmul against a weight tensor whose GGUF type varies across
+ * model exports (F32, F16 or Q8_0), e.g. the GLM router and indexer proj. */
+static bool glm_graph_matmul_plain_rows_scalar(
+        ds4_gpu_tensor       *out,
+        const ds4_model      *model,
+        const ds4_tensor     *w,
+        uint64_t              in_dim,
+        uint64_t              out_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t              n_tokens) {
+    if (!out || !model || !w || !x || n_tokens == 0) return false;
+    if (w->type == DS4_TENSOR_Q8_0) {
+        return glm_graph_matmul_q8_0_rows_scalar(out,
+                                                 model,
+                                                 w->abs_offset,
+                                                 in_dim,
+                                                 out_dim,
+                                                 x,
+                                                 n_tokens);
+    }
+    if (w->type == DS4_TENSOR_F32) {
+        return glm_graph_matmul_f32_rows_scalar(out,
+                                                model,
+                                                w->abs_offset,
+                                                in_dim,
+                                                out_dim,
+                                                x,
+                                                n_tokens);
+    }
+    if (w->type == DS4_TENSOR_F16) {
+        return metal_graph_matmul_plain_tensor(out,
+                                               model,
+                                               w,
+                                               in_dim,
+                                               out_dim,
+                                               x,
+                                               n_tokens);
+    }
+    fprintf(stderr, "ds4: GLM rows-scalar matmul does not support %s\n",
+            tensor_type_name(w->type));
+    return false;
+}
+
 static bool glm_graph_shared_gate_up_swiglu_q8_0_tensor(
         ds4_gpu_tensor       *gate,
         ds4_gpu_tensor       *up,
@@ -29175,13 +29299,13 @@ static bool glm_graph_encode_sparse_ffn_indexed_batch_routed_moe(
     (void)up_in;
     (void)down_in;
 
-    bool ok = glm_graph_matmul_f32_rows_scalar(g->batch_router_logits,
-                                               model,
-                                               l->ffn_gate_inp->abs_offset,
-                                               DS4_N_EMBD,
-                                               DS4_N_EXPERT,
-                                               g->batch_ffn_norm,
-                                               n_tokens);
+    bool ok = glm_graph_matmul_plain_rows_scalar(g->batch_router_logits,
+                                                 model,
+                                                 l->ffn_gate_inp,
+                                                 DS4_N_EMBD,
+                                                 DS4_N_EXPERT,
+                                                 g->batch_ffn_norm,
+                                                 n_tokens);
     const bool use_batch_router_select =
         glm_graph_indexed_prefill_batch_router_select();
     if (ok && use_batch_router_select) {
@@ -29622,14 +29746,13 @@ static bool glm_graph_encode_ffn_batch(
     (void)up_in;
     (void)down_in;
 
-    ok = ds4_gpu_matmul_f32_tensor(g->batch_router_logits,
-                                   model->map,
-                                   model->size,
-                                   l->ffn_gate_inp->abs_offset,
-                                   DS4_N_EMBD,
-                                   DS4_N_EXPERT,
-                                   g->batch_ffn_norm,
-                                   n_tokens) != 0;
+    ok = metal_graph_matmul_plain_tensor(g->batch_router_logits,
+                                         model,
+                                         l->ffn_gate_inp,
+                                         DS4_N_EMBD,
+                                         DS4_N_EXPERT,
+                                         g->batch_ffn_norm,
+                                         n_tokens);
     if (ok) ok = ds4_gpu_glm_router_select_batch_tensor(g->batch_router_selected,
                                                         g->batch_router_weights,
                                                         g->batch_router_probs,
@@ -30004,14 +30127,11 @@ static bool glm_graph_forward_tokens(
     }
     if (ok && !input_hc) {
         const double t0 = trace ? now_sec() : 0.0;
-        ok = ds4_gpu_embed_tokens_q8_0_tensor(cur,
-                                              g->prefill_tokens,
-                                              model->map,
-                                              model->size,
-                                              weights->token_embd->abs_offset,
-                                              DS4_N_VOCAB,
-                                              n_tokens,
-                                              DS4_N_EMBD) != 0;
+        ok = glm_graph_embed_tokens_tensor(cur,
+                                           g->prefill_tokens,
+                                           model,
+                                           weights->token_embd,
+                                           n_tokens) != 0;
         if (trace) {
             const double ms = (now_sec() - t0) * 1000.0;
             if (trace_all || ms >= trace_slow_ms || !ok) {
@@ -30764,14 +30884,11 @@ static bool glm_graph_forward_indexed_tokens(
     }
     if (ok && !input_hc) {
         const double t0 = trace ? now_sec() : 0.0;
-        ok = ds4_gpu_embed_tokens_q8_0_tensor(cur,
-                                              g->prefill_tokens,
-                                              model->map,
-                                              model->size,
-                                              weights->token_embd->abs_offset,
-                                              DS4_N_VOCAB,
-                                              n_tokens,
-                                              DS4_N_EMBD) != 0;
+        ok = glm_graph_embed_tokens_tensor(cur,
+                                           g->prefill_tokens,
+                                           model,
+                                           weights->token_embd,
+                                           n_tokens) != 0;
         if (trace) {
             const double ms = (now_sec() - t0) * 1000.0;
             if (trace_all || ms >= trace_slow_ms || !ok) {
@@ -31042,21 +31159,20 @@ static bool glm_graph_forward_indexed_tokens(
                 }
                 if (ok) {
                     ok = (use_batch_indexer_weights_proj ?
-                          ds4_gpu_matmul_f32_tensor(g->batch_indexer_weights,
-                                                    model->map,
-                                                    model->size,
-                                                    l->indexer_proj->abs_offset,
-                                                    DS4_N_EMBD,
-                                                    DS4_N_INDEXER_HEAD,
-                                                    cur,
-                                                    n_tokens) != 0 :
-                          glm_graph_matmul_f32_rows_scalar(g->batch_indexer_weights,
-                                                           model,
-                                                           l->indexer_proj->abs_offset,
-                                                           DS4_N_EMBD,
-                                                           DS4_N_INDEXER_HEAD,
-                                                           cur,
-                                                           n_tokens));
+                          metal_graph_matmul_plain_tensor(g->batch_indexer_weights,
+                                                          model,
+                                                          l->indexer_proj,
+                                                          DS4_N_EMBD,
+                                                          DS4_N_INDEXER_HEAD,
+                                                          cur,
+                                                          n_tokens) :
+                          glm_graph_matmul_plain_rows_scalar(g->batch_indexer_weights,
+                                                             model,
+                                                             l->indexer_proj,
+                                                             DS4_N_EMBD,
+                                                             DS4_N_INDEXER_HEAD,
+                                                             cur,
+                                                             n_tokens));
                 }
                 DS4_GLM_PROFILE_INDEXED_STAGE("glm_indexed_attn", "indexer_q_weights");
             }
@@ -32122,13 +32238,10 @@ static bool glm_graph_forward_token(
     }
     if (ok) ok = glm_graph_begin_commands_if_needed();
     if (ok && !input_hc) {
-        ok = ds4_gpu_embed_token_q8_0_tensor(g->cur,
-                                             model->map,
-                                             model->size,
-                                             weights->token_embd->abs_offset,
-                                             DS4_N_VOCAB,
-                                             (uint32_t)token,
-                                             DS4_N_EMBD) != 0;
+        ok = glm_graph_embed_token_tensor(g->cur,
+                                          model,
+                                          weights->token_embd,
+                                          (uint32_t)token) != 0;
     }
     if (ok && g->ssd_streaming && !static_decode_map) {
         ok = ds4_gpu_end_commands() != 0;
@@ -32386,14 +32499,13 @@ static bool glm_graph_forward_token(
                                                              DS4_N_INDEXER_HEAD_DIM) != 0;
                     }
                     DS4_GLM_PROFILE_DECODE_STAGE("glm_decode_attn", "indexer_q");
-                    if (ok) ok = ds4_gpu_matmul_f32_tensor(g->indexer_weights,
-                                                           model->map,
-                                                           model->size,
-                                                           l->indexer_proj->abs_offset,
-                                                           DS4_N_EMBD,
-                                                           DS4_N_INDEXER_HEAD,
-                                                           g->cur,
-                                                           1) != 0;
+                    if (ok) ok = metal_graph_matmul_plain_tensor(g->indexer_weights,
+                                                                 model,
+                                                                 l->indexer_proj,
+                                                                 DS4_N_EMBD,
+                                                                 DS4_N_INDEXER_HEAD,
+                                                                 g->cur,
+                                                                 1);
                     DS4_GLM_PROFILE_DECODE_STAGE("glm_decode_attn", "indexer_weights");
                     const float indexer_scale =
                         1.0f / sqrtf((float)(DS4_N_INDEXER_HEAD_DIM * DS4_N_INDEXER_HEAD));
@@ -32720,7 +32832,7 @@ static int glm_metal_first_token_logits(
         fprintf(stderr, "ds4: GLM token %d is outside vocab\n", token);
         return 1;
     }
-    if (!weights->token_embd || weights->token_embd->type != DS4_TENSOR_Q8_0 ||
+    if (!glm_graph_token_embedding_layout(weights->token_embd) ||
         !weights->output_norm || weights->output_norm->type != DS4_TENSOR_F32 ||
         !weights->output || weights->output->type != DS4_TENSOR_Q8_0 ||
         weights->output_norm->dim[0] != DS4_N_EMBD ||
@@ -32825,13 +32937,10 @@ static int glm_metal_first_token_logits(
 #undef DS4_GLM_FIRST_ALLOC_TENSOR
 
     if (ok) {
-        ok = ds4_gpu_embed_token_q8_0_tensor(cur,
-                                             model->map,
-                                             model->size,
-                                             weights->token_embd->abs_offset,
-                                             DS4_N_VOCAB,
-                                             (uint32_t)token,
-                                             DS4_N_EMBD);
+        ok = glm_graph_embed_token_tensor(cur,
+                                          model,
+                                          weights->token_embd,
+                                          (uint32_t)token);
     }
     for (uint32_t il = 0; ok && il < normal_layers; il++) {
         const ds4_layer_weights *gl = &weights->layer[il];
@@ -32961,7 +33070,8 @@ static int glm_metal_first_token_logits(
                 !gl->ffn_gate_shexp ||
                 !gl->ffn_up_shexp ||
                 !gl->ffn_down_shexp ||
-                gl->ffn_gate_inp->type != DS4_TENSOR_F32 ||
+                (gl->ffn_gate_inp->type != DS4_TENSOR_F32 &&
+                 gl->ffn_gate_inp->type != DS4_TENSOR_F16) ||
                 gl->ffn_gate_inp->dim[0] != DS4_N_EMBD ||
                 gl->ffn_gate_inp->dim[1] != DS4_N_EXPERT ||
                 gl->ffn_exp_probs_b->type != DS4_TENSOR_F32 ||
@@ -33004,14 +33114,13 @@ static int glm_metal_first_token_logits(
                 break;
             }
 
-            if (ok) ok = ds4_gpu_matmul_f32_tensor(router_logits,
-                                                   model->map,
-                                                   model->size,
-                                                   gl->ffn_gate_inp->abs_offset,
-                                                   DS4_N_EMBD,
-                                                   DS4_N_EXPERT,
-                                                   ffn_norm,
-                                                   1);
+            if (ok) ok = metal_graph_matmul_plain_tensor(router_logits,
+                                                          model,
+                                                          gl->ffn_gate_inp,
+                                                          DS4_N_EMBD,
+                                                          DS4_N_EXPERT,
+                                                          ffn_norm,
+                                                          1);
             if (ok) ok = ds4_gpu_glm_router_select_tensor(router_selected,
                                                           router_weights,
                                                           router_probs,
@@ -36775,7 +36884,8 @@ static int glm_metal_graph_test_multitok_attention(
         !layer->attn_k_b ||
         !layer->attn_v_b ||
         !layer->attn_output ||
-        weights->token_embd->type != DS4_TENSOR_Q8_0 ||
+        (weights->token_embd->type != DS4_TENSOR_Q8_0 &&
+         weights->token_embd->type != DS4_TENSOR_F16) ||
         layer->attn_q_a->type != DS4_TENSOR_Q8_0 ||
         layer->attn_q_b->type != DS4_TENSOR_Q8_0 ||
         layer->attn_kv_a_mqa->type != DS4_TENSOR_Q8_0 ||
@@ -36882,14 +36992,11 @@ static int glm_metal_graph_test_multitok_attention(
     const float rope_attn = 1.0f;
 
     if (ok) ok = ds4_gpu_tensor_write(tok, 0, tok_host, token_bytes) != 0;
-    if (ok) ok = ds4_gpu_embed_tokens_q8_0_tensor(cur,
-                                                  tok,
-                                                  model->map,
-                                                  model->size,
-                                                  weights->token_embd->abs_offset,
-                                                  DS4_N_VOCAB,
-                                                  n_tok,
-                                                  DS4_N_EMBD);
+    if (ok) ok = glm_graph_embed_tokens_tensor(cur,
+                                               tok,
+                                               model,
+                                               weights->token_embd,
+                                               n_tok);
     if (ok) ok = ds4_gpu_rms_norm_weight_rows_tensor(attn_norm,
                                                      cur,
                                                      model->map,
@@ -37070,8 +37177,8 @@ static int glm_metal_graph_test(ds4_engine *e, const ds4_tokens *prompt) {
         fprintf(stderr, "ds4: GLM Metal graph test token %d is outside vocab\n", token);
         return 1;
     }
-    if (!e->weights.token_embd || e->weights.token_embd->type != DS4_TENSOR_Q8_0) {
-        fprintf(stderr, "ds4: GLM Metal graph test requires Q8_0 token embeddings\n");
+    if (!glm_graph_token_embedding_layout(e->weights.token_embd)) {
+        fprintf(stderr, "ds4: GLM Metal graph test requires Q8_0 or F16 token embeddings\n");
         return 1;
     }
     if (DS4_N_LAYER <= DS4_N_NEXTN_PREDICT) {
@@ -37127,7 +37234,8 @@ static int glm_metal_graph_test(ds4_engine *e, const ds4_tokens *prompt) {
     if (!sparse_layer->ffn_gate_inp ||
         !sparse_layer->ffn_exp_probs_b ||
         !sparse_layer->ffn_norm ||
-        sparse_layer->ffn_gate_inp->type != DS4_TENSOR_F32 ||
+        (sparse_layer->ffn_gate_inp->type != DS4_TENSOR_F32 &&
+         sparse_layer->ffn_gate_inp->type != DS4_TENSOR_F16) ||
         sparse_layer->ffn_gate_inp->dim[0] != DS4_N_EMBD ||
         sparse_layer->ffn_gate_inp->dim[1] != DS4_N_EXPERT ||
         sparse_layer->ffn_exp_probs_b->type != DS4_TENSOR_F32 ||
@@ -37282,13 +37390,10 @@ static int glm_metal_graph_test(ds4_engine *e, const ds4_tokens *prompt) {
         embed_token_any(model, weights, token, cpu_emb);
         layer_glm_first_token_one(cpu_layer, model, layer, cpu_emb, 0);
 
-        ok = ds4_gpu_embed_token_q8_0_tensor(cur,
-                                             model->map,
-                                             model->size,
-                                             weights->token_embd->abs_offset,
-                                             DS4_N_VOCAB,
-                                             (uint32_t)token,
-                                             DS4_N_EMBD);
+        ok = glm_graph_embed_token_tensor(cur,
+                                          model,
+                                          weights->token_embd,
+                                          (uint32_t)token);
     }
     if (ok) ok = ds4_gpu_tensor_read(cur, 0, gpu_read, emb_bytes);
     if (ok) {
@@ -37371,14 +37476,13 @@ static int glm_metal_graph_test(ds4_engine *e, const ds4_tokens *prompt) {
 
         ok = ds4_gpu_tensor_write(ffn_norm, 0, cpu_sparse_norm, emb_bytes) != 0;
     }
-    if (ok) ok = ds4_gpu_matmul_f32_tensor(router_logits,
-                                           model->map,
-                                           model->size,
-                                           sparse_layer->ffn_gate_inp->abs_offset,
-                                           DS4_N_EMBD,
-                                           DS4_N_EXPERT,
-                                           ffn_norm,
-                                           1);
+    if (ok) ok = metal_graph_matmul_plain_tensor(router_logits,
+                                                 model,
+                                                 sparse_layer->ffn_gate_inp,
+                                                 DS4_N_EMBD,
+                                                 DS4_N_EXPERT,
+                                                 ffn_norm,
+                                                 1);
     if (ok) ok = ds4_gpu_tensor_read(router_logits,
                                      0,
                                      gpu_router_logits,
@@ -37532,13 +37636,10 @@ static int glm_metal_graph_test(ds4_engine *e, const ds4_tokens *prompt) {
         fflush(stdout);
         forward_glm_first_token_cpu_f32_ref(cpu_full_hidden, model, weights, token);
         output_logits_glm_one_f32_ref(cpu_logits, model, weights, cpu_full_hidden);
-        ok = ds4_gpu_embed_token_q8_0_tensor(cur,
-                                             model->map,
-                                             model->size,
-                                             weights->token_embd->abs_offset,
-                                             DS4_N_VOCAB,
-                                             (uint32_t)token,
-                                             DS4_N_EMBD);
+        ok = glm_graph_embed_token_tensor(cur,
+                                          model,
+                                          weights->token_embd,
+                                          (uint32_t)token);
     }
     for (uint32_t il = 0; ok && il < normal_layers; il++) {
         const ds4_layer_weights *gl = &weights->layer[il];
@@ -37665,7 +37766,8 @@ static int glm_metal_graph_test(ds4_engine *e, const ds4_tokens *prompt) {
                 !gl->ffn_gate_shexp ||
                 !gl->ffn_up_shexp ||
                 !gl->ffn_down_shexp ||
-                gl->ffn_gate_inp->type != DS4_TENSOR_F32 ||
+                (gl->ffn_gate_inp->type != DS4_TENSOR_F32 &&
+                 gl->ffn_gate_inp->type != DS4_TENSOR_F16) ||
                 gl->ffn_gate_inp->dim[0] != DS4_N_EMBD ||
                 gl->ffn_gate_inp->dim[1] != DS4_N_EXPERT ||
                 gl->ffn_exp_probs_b->type != DS4_TENSOR_F32 ||
@@ -37708,14 +37810,13 @@ static int glm_metal_graph_test(ds4_engine *e, const ds4_tokens *prompt) {
                 break;
             }
 
-            if (ok) ok = ds4_gpu_matmul_f32_tensor(router_logits,
-                                                   model->map,
-                                                   model->size,
-                                                   gl->ffn_gate_inp->abs_offset,
-                                                   DS4_N_EMBD,
-                                                   DS4_N_EXPERT,
-                                                   ffn_norm,
-                                                   1);
+            if (ok) ok = metal_graph_matmul_plain_tensor(router_logits,
+                                                          model,
+                                                          gl->ffn_gate_inp,
+                                                          DS4_N_EMBD,
+                                                          DS4_N_EXPERT,
+                                                          ffn_norm,
+                                                          1);
             if (ok) ok = ds4_gpu_glm_router_select_tensor(router_selected,
                                                           router_weights,
                                                           router_probs,
