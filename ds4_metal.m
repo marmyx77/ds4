@@ -7145,10 +7145,37 @@ int ds4_gpu_embed_tokens_hc_tensor(
     return 1;
 }
 
+/* Refuse to make more model bytes resident than the machine can hold.
+ * Wrapping a model larger than physical RAM as shared Metal buffers and then
+ * warming it drives macOS into compression/swap thrash that can freeze the
+ * whole system, which is strictly worse than failing the load.  SSD
+ * streaming maps small spans on purpose and is exempt.  Escape hatch:
+ * DS4_ALLOW_MODEL_OVERCOMMIT=1. */
+static int ds4_gpu_resident_budget_ok(uint64_t map_size, const char *what) {
+    if (g_ssd_streaming_mode) return 1;
+    if (getenv("DS4_ALLOW_MODEL_OVERCOMMIT") != NULL) return 1;
+    const uint64_t ram = ds4_gpu_system_memory_bytes();
+    if (ram == 0) return 1;
+    const uint64_t budget = ram - ram / 10u; /* 90% of physical RAM */
+    if (map_size <= budget) return 1;
+    fprintf(stderr,
+            "ds4: refusing to make %.2f GiB of %s resident on a %.2f GiB "
+            "machine (limit %.2f GiB): this would thrash or freeze the "
+            "system.\n"
+            "ds4: use --ssd-streaming for models larger than RAM, or set "
+            "DS4_ALLOW_MODEL_OVERCOMMIT=1 to override.\n",
+            ds4_gpu_gib(map_size),
+            what,
+            ds4_gpu_gib(ram),
+            ds4_gpu_gib(budget));
+    return 0;
+}
+
 int ds4_gpu_set_model_map_range(const void *model_map, uint64_t model_size, uint64_t map_offset, uint64_t map_size, uint64_t max_tensor_bytes) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!model_map || model_size == 0) return 0;
     if (map_offset > model_size || map_size == 0 || map_size > model_size - map_offset) return 0;
+    if (!ds4_gpu_resident_budget_ok(map_size, "the model map")) return 0;
     max_tensor_bytes = ds4_gpu_effective_model_max_tensor_bytes(map_size, max_tensor_bytes);
 
     @autoreleasepool {
@@ -7213,6 +7240,13 @@ int ds4_gpu_set_model_map_spans(
     }
     if (ds4_gpu_model_views_cover_spans(model_map, model_size, offsets, sizes, count)) {
         return 1;
+    }
+    {
+        uint64_t total = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            total = total > UINT64_MAX - sizes[i] ? UINT64_MAX : total + sizes[i];
+        }
+        if (!ds4_gpu_resident_budget_ok(total, "the model span set")) return 0;
     }
 
     @autoreleasepool {
