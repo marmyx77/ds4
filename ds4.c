@@ -28927,6 +28927,24 @@ static bool glm_graph_encode_sparse_ffn_one(
          * the async worker, which would race the decode-thread-only harvest. */
         glm_router_ahead_prefetch_install_poll(model, il);
     }
+    if (ok && resident_decode_layer &&
+        getenv("DS4_GLM_STREAMING_FULL_LAYERS_VIRTUAL") != NULL) {
+        /* Virtual resident layers bind whole expert tensors per layer; cap
+         * the per-command-batch residency requirement at a few layers by
+         * submitting (without waiting) periodically.  One layer is ~3 GiB of
+         * tracked references; the interval keeps batches well under RAM. */
+        static uint32_t flush_every = 0;
+        if (flush_every == 0) {
+            const char *env = getenv("DS4_GLM_VIRTUAL_RESIDENT_FLUSH_LAYERS");
+            long v = env ? strtol(env, NULL, 10) : 1;
+            if (v < 1) v = 1;
+            if (v > 8) v = 8;
+            flush_every = (uint32_t)v;
+        }
+        if (((il - DS4_N_LEADING_DENSE) % flush_every) == flush_every - 1u) {
+            ok = ds4_gpu_flush_commands() != 0;
+        }
+    }
     if (async_profile) {
         const double now_ms = glm_graph_streaming_async_profile_ms();
         if (async_path_profiled) {
