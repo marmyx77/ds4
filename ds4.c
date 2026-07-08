@@ -38880,6 +38880,14 @@ static bool ds4_engine_configure_streaming_cache_budget(ds4_engine *e) {
         }
     }
 
+    /* Resident decode layers are served straight from mmap-backed model
+     * views: no preload and no wired buffers, only OS page-cache pressure.
+     * DS4_GLM_STREAMING_FULL_LAYERS_VIRTUAL opts out of charging them to the
+     * wired expert budget, so every routed layer can run the resident
+     * (no-readback, no-fetch) decode path with the page cache as the only
+     * expert cache. */
+    const bool full_layers_virtual =
+        getenv("DS4_GLM_STREAMING_FULL_LAYERS_VIRTUAL") != NULL;
     if (e->ssd_streaming_full_layers != 0) {
         const uint32_t requested = e->ssd_streaming_full_layers;
         const uint32_t supported =
@@ -38893,7 +38901,8 @@ static bool ds4_engine_configure_streaming_cache_budget(ds4_engine *e) {
                     full_layers);
         }
 
-        if (total_cache_bytes != 0 && per_expert_bytes != 0) {
+        if (!full_layers_virtual &&
+            total_cache_bytes != 0 && per_expert_bytes != 0) {
             /*
              * The dynamic cache must be large enough for batch prefill too:
              * selected-address prefill can see many unique experts for a
@@ -38946,7 +38955,7 @@ static bool ds4_engine_configure_streaming_cache_budget(ds4_engine *e) {
 
     if (total_cache_bytes != 0) {
         uint64_t dynamic_cache_bytes = budget_after_prefill_headroom;
-        if (full_layers_bytes != 0) {
+        if (full_layers_bytes != 0 && !full_layers_virtual) {
             if (full_layers_bytes >= dynamic_cache_bytes) {
                 fprintf(stderr,
                         "ds4: SSD streaming full-layer budget leaves no dynamic expert cache\n");
