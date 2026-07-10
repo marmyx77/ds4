@@ -4793,11 +4793,21 @@ static void weights_bind_glm_dsa_layer(ds4_layer_weights *l, const ds4_model *m,
 
     if (DS4_N_NEXTN_PREDICT != 0 &&
         il + DS4_N_NEXTN_PREDICT >= DS4_N_LAYER) {
-        l->nextn_eh_proj = required_tensorf(m, "blk.%u.nextn.eh_proj.weight", il);
-        l->nextn_enorm = required_tensorf(m, "blk.%u.nextn.enorm.weight", il);
-        l->nextn_hnorm = required_tensorf(m, "blk.%u.nextn.hnorm.weight", il);
-        l->nextn_shared_head_norm =
-            required_tensorf(m, "blk.%u.nextn.shared_head_norm.weight", il);
+        /* The ds4-native GLM layout names the MTP glue without the nextn
+         * prefix; fall back to the upstream names otherwise. */
+        l->nextn_eh_proj = tensor_by_namef(m, "blk.%u.eh_proj.weight", il);
+        if (l->nextn_eh_proj) {
+            l->nextn_enorm = required_tensorf(m, "blk.%u.enorm.weight", il);
+            l->nextn_hnorm = required_tensorf(m, "blk.%u.hnorm.weight", il);
+            l->nextn_shared_head_norm =
+                required_tensorf(m, "blk.%u.shared_head.norm.weight", il);
+        } else {
+            l->nextn_eh_proj = required_tensorf(m, "blk.%u.nextn.eh_proj.weight", il);
+            l->nextn_enorm = required_tensorf(m, "blk.%u.nextn.enorm.weight", il);
+            l->nextn_hnorm = required_tensorf(m, "blk.%u.nextn.hnorm.weight", il);
+            l->nextn_shared_head_norm =
+                required_tensorf(m, "blk.%u.nextn.shared_head_norm.weight", il);
+        }
     }
 }
 
@@ -4889,7 +4899,15 @@ static void weights_bind(
     }
     weights_bind_output(w, m, require_output);
 
-    for (uint32_t il = start; il <= end; il++) {
+    uint32_t bind_end = end;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA &&
+        getenv("DS4_GLM_NEXTN_PROBE") != NULL &&
+        DS4_N_NEXTN_PREDICT != 0 &&
+        end == DS4_N_LAYER - DS4_N_NEXTN_PREDICT - 1u) {
+        /* Nextn acceptance probe: also bind the nextn layer (blk.78). */
+        bind_end = end + 1u;
+    }
+    for (uint32_t il = start; il <= bind_end; il++) {
         weights_bind_layer(&w->layer[il], m, il);
     }
 
@@ -5230,6 +5248,13 @@ static void model_map_span_vec_include_layer_decode(
         model_map_span_vec_include_one(spans, l->ffn_gate_exps);
         model_map_span_vec_include_one(spans, l->ffn_up_exps);
         model_map_span_vec_include_one(spans, l->ffn_down_exps);
+    }
+    if (l->nextn_eh_proj && getenv("DS4_GLM_NEXTN_PROBE") != NULL) {
+        /* Nextn acceptance probe reads the MTP glue tensors of this layer. */
+        model_map_span_vec_include_one(spans, l->nextn_eh_proj);
+        model_map_span_vec_include_one(spans, l->nextn_enorm);
+        model_map_span_vec_include_one(spans, l->nextn_hnorm);
+        model_map_span_vec_include_one(spans, l->nextn_shared_head_norm);
     }
 }
 
@@ -27787,7 +27812,11 @@ static bool glm_graph_alloc_slice(
     }
     DS4_GLM_GRAPH_ALLOC_TENSOR(g->batch_ffn_out, batch_rows * emb_bytes);
 
-    for (uint32_t il = g->layer_start; ok && il <= g->layer_end; il++) {
+    const uint32_t cache_layer_last =
+        (getenv("DS4_GLM_NEXTN_PROBE") != NULL &&
+         g->layer_end + 1u < DS4_N_LAYER) ?
+            g->layer_end + 1u : g->layer_end;
+    for (uint32_t il = g->layer_start; ok && il <= cache_layer_last; il++) {
         if (g->full_kv_cache) {
             DS4_GLM_GRAPH_ALLOC_TENSOR(g->layer_key_cache[il], key_cache_bytes);
             DS4_GLM_GRAPH_ALLOC_TENSOR(g->layer_value_cache[il], value_cache_bytes);
@@ -32611,6 +32640,59 @@ static bool glm_graph_end_commands_if_active(void) {
     return !ds4_gpu_commands_active() || ds4_gpu_end_commands() != 0;
 }
 
+/* GLM nextn (blk.78) acceptance probe: measures the teacher-forced draft
+ * accuracy of the MTP layer during normal decode.  Enable with
+ * DS4_GLM_NEXTN_PROBE=1; DS4_GLM_NEXTN_PROBE_SWAP=1 swaps the eh_proj concat
+ * halves (wiring diagnostic).  Process-global state: this is a measurement
+ * tool, not a serving feature. */
+static int glm_nextn_probe_enabled(void) {
+    return getenv("DS4_GLM_NEXTN_PROBE") != NULL;
+}
+
+static ds4_gpu_tensor *g_nextn_cat;      /* 2*EMBD eh_proj input */
+static ds4_gpu_tensor *g_nextn_cat_lo;   /* view: first half (enorm(emb)) */
+static ds4_gpu_tensor *g_nextn_cat_hi;   /* view: second half (hnorm(h)) */
+static ds4_gpu_tensor *g_nextn_h_prev;   /* hidden after last normal layer, prev step */
+static ds4_gpu_tensor *g_nextn_h_stash;  /* swap target for the nextn iteration */
+static ds4_gpu_tensor *g_nextn_zero;     /* zeros: tensor copy via add */
+static ds4_gpu_tensor *g_nextn_logits;
+static float *g_nextn_logits_host;
+static int32_t *g_nextn_indexer_saved;
+static uint32_t g_nextn_indexer_saved_count;
+static int g_nextn_h_prev_valid;
+static int g_nextn_prev_draft = -1;
+static int g_nextn_draft_hist[3] = {-1, -1, -1};
+static uint64_t g_nextn_hits, g_nextn_total;
+static uint64_t g_nextn_hits2, g_nextn_hits3;
+static uint64_t g_nextn_main_hits, g_nextn_main_total;
+
+static bool glm_nextn_probe_init(void) {
+    if (g_nextn_cat) return true;
+    const uint64_t e_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+    g_nextn_cat = ds4_gpu_tensor_alloc(2u * e_bytes);
+    g_nextn_h_prev = ds4_gpu_tensor_alloc(e_bytes);
+    g_nextn_h_stash = ds4_gpu_tensor_alloc(e_bytes);
+    g_nextn_zero = ds4_gpu_tensor_alloc(e_bytes);
+    g_nextn_logits = ds4_gpu_tensor_alloc((uint64_t)DS4_N_VOCAB * sizeof(float));
+    g_nextn_logits_host = xmalloc((size_t)DS4_N_VOCAB * sizeof(float));
+    g_nextn_indexer_saved =
+        xmalloc((size_t)glm_graph_indexer_top_k_limit() * sizeof(int32_t));
+    if (!g_nextn_cat || !g_nextn_h_prev || !g_nextn_h_stash ||
+        !g_nextn_zero || !g_nextn_logits || !g_nextn_logits_host ||
+        !g_nextn_indexer_saved) {
+        return false;
+    }
+    const int swap = getenv("DS4_GLM_NEXTN_PROBE_SWAP") != NULL;
+    g_nextn_cat_lo = ds4_gpu_tensor_view(g_nextn_cat, swap ? e_bytes : 0, e_bytes);
+    g_nextn_cat_hi = ds4_gpu_tensor_view(g_nextn_cat, swap ? 0 : e_bytes, e_bytes);
+    if (!g_nextn_cat_lo || !g_nextn_cat_hi) return false;
+    float *zeros = xmalloc((size_t)e_bytes);
+    memset(zeros, 0, (size_t)e_bytes);
+    const bool zok = ds4_gpu_tensor_write(g_nextn_zero, 0, zeros, e_bytes) != 0;
+    free(zeros);
+    return zok;
+}
+
 static bool glm_graph_forward_token(
         ds4_glm_gpu_graph *g,
         const ds4_model   *model,
@@ -32683,24 +32765,144 @@ static bool glm_graph_forward_token(
                                           weights->token_embd,
                                           (uint32_t)token) != 0;
     }
+    const bool nextn_probe =
+        glm_nextn_probe_enabled() &&
+        !input_hc &&
+        logits_out != NULL &&
+        DS4_N_NEXTN_PREDICT != 0 &&
+        g->layer_end + 1u < DS4_N_LAYER;
+    const ds4_layer_weights *nextn_l =
+        nextn_probe ? &weights->layer[g->layer_end + 1u] : NULL;
+    bool nextn_active = false;
+    if (ok && nextn_probe && nextn_l->nextn_eh_proj && nextn_l->nextn_enorm &&
+        nextn_l->nextn_hnorm && nextn_l->nextn_shared_head_norm) {
+        if (!glm_nextn_probe_init()) {
+            fprintf(stderr, "ds4: glm nextn probe allocation failed\n");
+            return false;
+        }
+        if (getenv("DS4_GLM_NEXTN_PROBE_DEBUG") != NULL) {
+            fprintf(stderr, "ds4: nextn dbg entry ok=%d h_prev_valid=%d tok=%d\n",
+                    (int)ok, g_nextn_h_prev_valid, token);
+            static int types_printed;
+            if (!types_printed) {
+                types_printed = 1;
+                fprintf(stderr,
+                        "ds4: nextn dbg tensors eh_proj type=%u dims=%llux%llu "
+                        "enorm type=%u hnorm type=%u shn type=%u (q8_0=%u f32=%u)\n",
+                        nextn_l->nextn_eh_proj->type,
+                        (unsigned long long)nextn_l->nextn_eh_proj->dim[0],
+                        (unsigned long long)nextn_l->nextn_eh_proj->dim[1],
+                        nextn_l->nextn_enorm->type,
+                        nextn_l->nextn_hnorm->type,
+                        nextn_l->nextn_shared_head_norm->type,
+                        (unsigned)DS4_TENSOR_Q8_0,
+                        (unsigned)DS4_TENSOR_F32);
+            }
+        }
+        /* Score the previous drafts (offsets +1/+2/+3) against the token
+         * actually consumed now: diagnoses frame off-by-one errors. */
+        if (g_nextn_draft_hist[0] >= 0) {
+            g_nextn_total++;
+            if (token == g_nextn_draft_hist[0]) g_nextn_hits++;
+            if (token == g_nextn_draft_hist[1]) g_nextn_hits2++;
+            if (token == g_nextn_draft_hist[2]) g_nextn_hits3++;
+            if ((g_nextn_total % 64u) == 0u) {
+                fprintf(stderr,
+                        "ds4: glm nextn probe acc+1=%.4f acc+2=%.4f acc+3=%.4f (n=%llu)\n",
+                        (double)g_nextn_hits / (double)g_nextn_total,
+                        (double)g_nextn_hits2 / (double)g_nextn_total,
+                        (double)g_nextn_hits3 / (double)g_nextn_total,
+                        (unsigned long long)g_nextn_total);
+            }
+        }
+        g_nextn_prev_draft = -1;
+        g_nextn_draft_hist[2] = g_nextn_draft_hist[1];
+        g_nextn_draft_hist[1] = g_nextn_draft_hist[0];
+        g_nextn_draft_hist[0] = -1;
+        if (g_nextn_h_prev_valid) {
+            /* g->cur holds emb(token): build both eh_proj halves now.
+             * NORMSWAP diagnoses a swapped enorm/hnorm assignment. */
+            const int normswap =
+                getenv("DS4_GLM_NEXTN_PROBE_NORMSWAP") != NULL;
+            const uint64_t e_off = normswap ?
+                nextn_l->nextn_hnorm->abs_offset :
+                nextn_l->nextn_enorm->abs_offset;
+            const uint64_t h_off = normswap ?
+                nextn_l->nextn_enorm->abs_offset :
+                nextn_l->nextn_hnorm->abs_offset;
+            ok = ds4_gpu_rms_norm_weight_tensor(g_nextn_cat_lo, g->cur,
+                                                model->map, model->size,
+                                                e_off,
+                                                DS4_N_EMBD, DS4_RMS_EPS) != 0;
+            if (ok) {
+                ok = ds4_gpu_rms_norm_weight_tensor(g_nextn_cat_hi, g_nextn_h_prev,
+                                                    model->map, model->size,
+                                                    h_off,
+                                                    DS4_N_EMBD, DS4_RMS_EPS) != 0;
+            }
+            nextn_active = ok && getenv("DS4_GLM_NEXTN_PROBE_SKIP78") == NULL;
+        }
+    }
     if (ok && g->ssd_streaming && !static_decode_map) {
         ok = ds4_gpu_end_commands() != 0;
     }
     const uint32_t indexer_top_k = glm_graph_indexer_top_k_limit();
     ds4_gpu_tensor *last_indexer_selected = NULL;
     uint32_t last_indexer_selected_count = 0;
+    ds4_gpu_tensor *nextn_saved_indexer_selected = NULL;
+    uint32_t nextn_saved_indexer_selected_count = 0;
 #define DS4_GLM_PROFILE_DECODE_STAGE(part_, name_) do { \
         if (ok && decode_stage_profile) { \
             ok = metal_graph_layer_stage_profile_boundary((part_), (name_), il, pos, 1, &decode_stage_t0); \
         } \
     } while (0)
-    for (uint32_t il = g->layer_start; ok && il <= g->layer_end; il++) {
+    const uint32_t decode_layer_last =
+        nextn_active ? g->layer_end + 1u : g->layer_end;
+    for (uint32_t il = g->layer_start; ok && il <= decode_layer_last; il++) {
         const uint32_t slice_layer_done = il - g->layer_start + 1u;
         if (g->ssd_streaming) {
             if (!static_decode_map) {
                 ok = glm_graph_stream_map_decode_layer(g, model, weights, il);
             }
             if (ok) ok = glm_graph_begin_commands_if_needed();
+        }
+        if (nextn_active && il == g->layer_end + 1u) {
+            /* Nextn iteration: stash the main hidden and replace the stream
+             * with the projected nextn input built at the top of the step.
+             * The indexer selection of the last NORMAL layer lives in the
+             * SHARED g->indexer_selected tensor this iteration overwrites,
+             * and the indexed output path consumes it after the loop:
+             * round-trip its content through the host (few KB). */
+            nextn_saved_indexer_selected = last_indexer_selected;
+            nextn_saved_indexer_selected_count = last_indexer_selected_count;
+            g_nextn_indexer_saved_count = 0;
+            if (last_indexer_selected &&
+                last_indexer_selected_count != 0 &&
+                last_indexer_selected_count <= glm_graph_indexer_top_k_limit()) {
+                ok = glm_graph_end_commands_if_active();
+                if (ok) {
+                    ok = ds4_gpu_tensor_read(
+                            last_indexer_selected, 0, g_nextn_indexer_saved,
+                            (uint64_t)last_indexer_selected_count *
+                                sizeof(int32_t)) != 0;
+                }
+                if (ok) ok = glm_graph_begin_commands_if_needed();
+                if (!ok) break;
+                g_nextn_indexer_saved_count = last_indexer_selected_count;
+            }
+            ds4_gpu_tensor *stash_tmp = g->cur;
+            g->cur = g_nextn_h_stash;
+            g_nextn_h_stash = stash_tmp;
+            /* eh_proj is stored F16 in the ds4-native GLM layout. */
+            ok = ds4_gpu_matmul_f16_tensor(g->cur,
+                                           model->map,
+                                           model->size,
+                                           weights->layer[il].nextn_eh_proj->abs_offset,
+                                           2u * DS4_N_EMBD,
+                                           DS4_N_EMBD,
+                                           g_nextn_cat,
+                                           1) != 0;
+            if (!ok) break;
         }
         const ds4_layer_weights *l = &weights->layer[il];
         const uint32_t kv_raw_dim = (uint32_t)l->attn_kv_a_mqa->dim[1];
@@ -33172,6 +33374,101 @@ static bool glm_graph_forward_token(
         }
     }
 #undef DS4_GLM_PROFILE_DECODE_STAGE
+    /* Nextn probe wind-down MUST run before the merged output head below:
+     * the head encodes from g->cur, which still holds the nextn hidden. */
+    if (nextn_active && getenv("DS4_GLM_NEXTN_PROBE_SKIPHEAD") != NULL) {
+        /* Bisect knob: restore the main hidden without scoring the head. */
+        ds4_gpu_tensor *skip_tmp = g->cur;
+        g->cur = g_nextn_h_stash;
+        g_nextn_h_stash = skip_tmp;
+        last_indexer_selected = nextn_saved_indexer_selected;
+        last_indexer_selected_count = nextn_saved_indexer_selected_count;
+        if (ok && g_nextn_indexer_saved_count != 0 && last_indexer_selected) {
+            if (ok) ok = glm_graph_end_commands_if_active();
+            if (ok) {
+                ok = ds4_gpu_tensor_write(
+                        last_indexer_selected, 0, g_nextn_indexer_saved,
+                        (uint64_t)g_nextn_indexer_saved_count *
+                            sizeof(int32_t)) != 0;
+            }
+            if (ok) ok = glm_graph_begin_commands_if_needed();
+        }
+    } else if (nextn_active) {
+        /* g->cur holds the nextn hidden: score its head, then restore the
+         * main hidden for the normal output path below. */
+        if (ok && g->ssd_streaming && !static_decode_map) {
+            ok = glm_graph_stream_map_output(g, model, weights);
+        }
+        if (ok) ok = glm_graph_begin_commands_if_needed();
+        if (ok) {
+            ok = ds4_gpu_rms_norm_weight_tensor(
+                    g_nextn_cat_lo, g->cur,
+                    model->map, model->size,
+                    nextn_l->nextn_shared_head_norm->abs_offset,
+                    DS4_N_EMBD, DS4_RMS_EPS) != 0;
+        }
+        if (ok) {
+            ok = ds4_gpu_matmul_q8_0_tensor(g_nextn_logits,
+                                            model->map, model->size,
+                                            weights->output->abs_offset,
+                                            DS4_N_EMBD, DS4_N_VOCAB,
+                                            g_nextn_cat_lo, 1) != 0;
+        }
+        if (ok) ok = glm_graph_end_commands_if_active();
+        if (ok) {
+            ok = ds4_gpu_tensor_read(g_nextn_logits, 0, g_nextn_logits_host,
+                                     (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
+        }
+        if (ok) {
+            int best = 0;
+            for (uint32_t v = 1; v < DS4_N_VOCAB; v++) {
+                if (g_nextn_logits_host[v] > g_nextn_logits_host[best]) {
+                    best = (int)v;
+                }
+            }
+            g_nextn_prev_draft = best;
+            g_nextn_draft_hist[0] = best;
+            if (getenv("DS4_GLM_NEXTN_PROBE_DEBUG") != NULL) {
+                float mn = g_nextn_logits_host[0];
+                for (uint32_t v = 1; v < DS4_N_VOCAB; v++) {
+                    if (g_nextn_logits_host[v] < mn) mn = g_nextn_logits_host[v];
+                }
+                fprintf(stderr,
+                        "ds4: nextn dbg logits max=%.3f min=%.3f draft=%d\n",
+                        g_nextn_logits_host[best], mn, best);
+            }
+        }
+        ds4_gpu_tensor *stash_tmp = g->cur;
+        g->cur = g_nextn_h_stash;
+        g_nextn_h_stash = stash_tmp;
+        /* Restore the last normal layer's indexer selection (pointer and
+         * shared-tensor content) for the indexed output path.  The nextn
+         * head block above already drained the command stream, so the
+         * host write cannot race the nextn iteration's kernels. */
+        last_indexer_selected = nextn_saved_indexer_selected;
+        last_indexer_selected_count = nextn_saved_indexer_selected_count;
+        if (ok && g_nextn_indexer_saved_count != 0 && last_indexer_selected) {
+            ok = ds4_gpu_tensor_write(
+                    last_indexer_selected, 0, g_nextn_indexer_saved,
+                    (uint64_t)g_nextn_indexer_saved_count *
+                        sizeof(int32_t)) != 0;
+        }
+    }
+    if (ok && nextn_probe && g_nextn_cat) {
+        /* Persist this step's hidden for the next step's nextn input. */
+        ok = glm_graph_begin_commands_if_needed();
+        if (getenv("DS4_GLM_NEXTN_PROBE_DEBUG") != NULL) {
+            fprintf(stderr, "ds4: nextn dbg persist begin ok=%d\n", (int)ok);
+        }
+        if (ok) {
+            ok = ds4_gpu_add_tensor(g_nextn_h_prev, g->cur, g_nextn_zero,
+                                    DS4_N_EMBD) != 0;
+        }
+        if (getenv("DS4_GLM_NEXTN_PROBE_DEBUG") != NULL) {
+            fprintf(stderr, "ds4: nextn dbg persist add ok=%d\n", (int)ok);
+        }
+        if (ok) g_nextn_h_prev_valid = 1;
+    }
     if (ok && merge_indexed_output) {
         if (g->ssd_streaming) {
             if (!static_decode_map) {
@@ -33258,6 +33555,23 @@ static bool glm_graph_forward_token(
         ok = glm_graph_end_commands_if_active();
     } else if (!ok) {
         (void)ds4_gpu_synchronize();
+    }
+    if (ok && logits_out && nextn_probe && g_nextn_draft_hist[0] >= 0) {
+        /* True speculative-acceptance proxy: this step's draft against the
+         * main model's own greedy pick for the same next position. */
+        int mbest = 0;
+        for (uint32_t v = 1; v < DS4_N_VOCAB; v++) {
+            if (logits_out[v] > logits_out[mbest]) mbest = (int)v;
+        }
+        g_nextn_main_total++;
+        if (mbest == g_nextn_draft_hist[0]) g_nextn_main_hits++;
+        if ((g_nextn_main_total % 64u) == 0u) {
+            fprintf(stderr,
+                    "ds4: glm nextn probe acc_vs_main=%.4f (%llu/%llu)\n",
+                    (double)g_nextn_main_hits / (double)g_nextn_main_total,
+                    (unsigned long long)g_nextn_main_hits,
+                    (unsigned long long)g_nextn_main_total);
+        }
     }
     return ok;
 }
