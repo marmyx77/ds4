@@ -24587,6 +24587,10 @@ struct ds4_engine {
     uint64_t ssd_streaming_full_layer_bytes;
     uint32_t ssd_streaming_full_layers;
     uint32_t ssd_streaming_preload_experts;
+    ds4_residency_mode residency_requested;
+    ds4_residency_mode residency;
+    ds4_residency_plan residency_plan;
+    ds4_metal_ssd_profile metal_ssd_profile;
     uint64_t startup_model_span_bytes;
     ds4_ssd_memory_lock simulated_memory;
     bool quality;
@@ -26424,6 +26428,9 @@ typedef struct {
     bool quality;
     bool ssd_streaming;
     bool ssd_streaming_cold;
+    bool glm_indexed_prefill_prepare;
+    ds4_glm_router_ahead_mode glm_router_ahead;
+    uint32_t glm_router_ahead_lookahead;
     bool generic_routed_moe;
     bool streaming_static_decode_map_current;
 } ds4_glm_gpu_graph;
@@ -28385,12 +28392,13 @@ static double glm_graph_streaming_async_profile_ms(void) {
  * residual-stream similarity of consecutive gating inputs makes this a good
  * proxy) and issues advisory OS readahead for the predicted experts.  The
  * prediction never touches cache or compute state: mispredicted hints only
- * waste SSD bandwidth, and the real load path is unchanged.
- * Enable with DS4_GLM_ROUTER_AHEAD_PREFETCH=1. */
+ * waste SSD bandwidth, and the real load path is unchanged.  The effective
+ * engine profile selects advisory/off/install once at startup. */
 typedef struct {
     const ds4_model   *model;
     const ds4_weights *weights;
     uint32_t           il;
+    ds4_glm_router_ahead_mode mode;
     float              x[DS4_MAX_EMBD];
 } glm_router_ahead_job;
 
@@ -28408,19 +28416,11 @@ static bool g_glm_router_ahead_job_pending;
 static bool g_glm_router_ahead_worker_started;
 static const ds4_weights *g_glm_router_ahead_weights;
 
-/* 0 = off, 1 = advisory OS readahead for the predicted next-layer experts,
- * 2 = additionally stream them into the expert cache (install mode). */
-static int glm_router_ahead_prefetch_level(void) {
-    static int cached = -1;
-    if (cached < 0) {
-        const char *v = getenv("DS4_GLM_ROUTER_AHEAD_PREFETCH");
-        cached = !v ? 0 : (atoi(v) >= 2 ? 2 : 1);
-    }
-    return cached;
-}
-
-static bool glm_router_ahead_prefetch_enabled(void) {
-    return glm_router_ahead_prefetch_level() != 0;
+static bool glm_router_ahead_prefetch_enabled(
+        const ds4_glm_gpu_graph *g) {
+    return g &&
+           (g->glm_router_ahead == DS4_GLM_ROUTER_AHEAD_ADVISORY ||
+            g->glm_router_ahead == DS4_GLM_ROUTER_AHEAD_INSTALL);
 }
 
 /* CPU router selection from GPU logits with the prune mask applied.  Mirrors
@@ -28509,16 +28509,11 @@ static bool glm_graph_cpu_masked_router_select_batch(
 /* Advisory mode: how many layers ahead the worker predicts and warms.
  * 1 gives the OS ~one layer of readahead runway, 2 doubles it at a small
  * prediction-accuracy cost (the gating-input proxy drifts with distance). */
-static uint32_t glm_router_ahead_prefetch_lookahead(void) {
-    static int cached = -1;
-    if (cached < 0) {
-        const char *v = getenv("DS4_GLM_ROUTER_AHEAD_LOOKAHEAD");
-        int parsed = v ? atoi(v) : 1;
-        if (parsed < 1) parsed = 1;
-        if (parsed > 4) parsed = 4;
-        cached = parsed;
-    }
-    return (uint32_t)cached;
+static uint32_t glm_router_ahead_prefetch_lookahead(
+        const ds4_glm_gpu_graph *g) {
+    if (!g || g->glm_router_ahead_lookahead < 1) return 1;
+    return g->glm_router_ahead_lookahead > 4 ? 4 :
+        g->glm_router_ahead_lookahead;
 }
 
 static void *glm_router_ahead_worker(void *arg) {
@@ -28552,7 +28547,7 @@ static void *glm_router_ahead_worker(void *arg) {
         for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
             ids[i] = (int32_t)selected[i];
         }
-        if (glm_router_ahead_prefetch_level() >= 2) {
+        if (job.mode == DS4_GLM_ROUTER_AHEAD_INSTALL) {
             /* Install mode: publish the prediction immediately so the decode
              * thread's poll can start the cache load; the real preads make
              * advisory hints redundant. */
@@ -28587,9 +28582,10 @@ static void *glm_router_ahead_worker(void *arg) {
  * prediction for layer il+1 is ready, start streaming those experts into the
  * cache so the next layer's selected load mostly hits. */
 static void glm_router_ahead_prefetch_install_poll(
+        const ds4_glm_gpu_graph *g,
         const ds4_model *model,
         uint32_t         il) {
-    if (glm_router_ahead_prefetch_level() < 2) return;
+    if (!g || g->glm_router_ahead != DS4_GLM_ROUTER_AHEAD_INSTALL) return;
     const ds4_weights *weights = g_glm_router_ahead_weights;
     if (!model || !weights) return;
     const uint32_t il_next = il + 1u;
@@ -28646,9 +28642,11 @@ static bool glm_router_ahead_ensure_worker(void) {
 }
 
 static void glm_router_ahead_prefetch_submit(
+        const ds4_glm_gpu_graph *g,
         const ds4_model      *model,
         uint32_t              il_next,
         const ds4_gpu_tensor *ffn_norm) {
+    if (!glm_router_ahead_prefetch_enabled(g)) return;
     const ds4_weights *weights = g_glm_router_ahead_weights;
     if (!model || !weights || !ffn_norm) return;
     if (il_next < DS4_N_LEADING_DENSE) return;
@@ -28676,6 +28674,7 @@ static void glm_router_ahead_prefetch_submit(
         g_glm_router_ahead_job.model = model;
         g_glm_router_ahead_job.weights = weights;
         g_glm_router_ahead_job.il = il_next;
+        g_glm_router_ahead_job.mode = g->glm_router_ahead;
         g_glm_router_ahead_job_pending = true;
         pthread_cond_signal(&g_glm_router_ahead_cond);
     }
@@ -28824,15 +28823,16 @@ static bool glm_graph_encode_sparse_ffn_one(
                     &table,
                     g->router_selected,
                     DS4_N_EXPERT_USED) != 0;
-            if (ok && glm_router_ahead_prefetch_enabled()) {
+            if (ok && glm_router_ahead_prefetch_enabled(g)) {
                 /* Commands were just synced by the early-load readback, so
                  * this ffn_norm read is cheap; predict ahead off-thread.
                  * Install mode consumes the prediction at il+1, so its
                  * lookahead is pinned to 1. */
                 const uint32_t lookahead =
-                    glm_router_ahead_prefetch_level() >= 2 ?
-                        1u : glm_router_ahead_prefetch_lookahead();
-                glm_router_ahead_prefetch_submit(model,
+                    g->glm_router_ahead == DS4_GLM_ROUTER_AHEAD_INSTALL ?
+                        1u : glm_router_ahead_prefetch_lookahead(g);
+                glm_router_ahead_prefetch_submit(g,
+                                                 model,
                                                  il + lookahead,
                                                  ffn_norm);
             }
@@ -28925,7 +28925,7 @@ static bool glm_graph_encode_sparse_ffn_one(
     if (ok && uniform_streaming_selected_cache && !resident_decode_layer) {
         /* Uniform (sync) path only: the generic path's selected load runs on
          * the async worker, which would race the decode-thread-only harvest. */
-        glm_router_ahead_prefetch_install_poll(model, il);
+        glm_router_ahead_prefetch_install_poll(g, model, il);
     }
     if (ok && resident_decode_layer &&
         getenv("DS4_GLM_STREAMING_FULL_LAYERS_VIRTUAL") != NULL) {
@@ -31371,13 +31371,14 @@ static bool glm_graph_forward_indexed_tokens(
      * against ~7 GB/s the SSD can sustain).  Reuse the full-attention layer
      * prepare (pread pool warming the next layer while this one computes):
      * measured 3.5 -> 8.5 t/s prefill on a 271-token prompt, decode
-     * unaffected, identical greedy output.  Opt-in while it soaks. */
+     * unaffected, identical greedy output.  The engine profile resolves this
+     * once; GLM Metal+SSD enables it by default. */
     metal_graph_stream_prepare_slot idx_prepare_slots[DS4_STREAM_PREFILL_MAX_PREPARE_AHEAD];
     memset(idx_prepare_slots, 0, sizeof(idx_prepare_slots));
     const bool idx_prepare =
         g->ssd_streaming &&
         full_layer_prefill &&
-        getenv("DS4_METAL_ENABLE_GLM_INDEXED_PREFILL_PREPARE") != NULL;
+        g->glm_indexed_prefill_prepare;
     for (uint32_t il = g->layer_start; ok && il <= g->layer_end; il++) {
         const uint32_t slice_layer_done = il - g->layer_start + 1u;
         if (g->ssd_streaming) {
@@ -33775,6 +33776,7 @@ static int generate_glm_metal_argmax(
         bool                ssd_streaming,
         bool                ssd_streaming_cold,
         uint32_t            ssd_streaming_preload_experts,
+        const ds4_metal_ssd_profile *profile,
         ds4_token_emit_fn   emit,
         ds4_generation_done_fn done,
         void              * emit_ud,
@@ -33802,6 +33804,13 @@ static int generate_glm_metal_argmax(
         return 1;
     }
     g.quality = quality;
+    if (profile) {
+        g.glm_indexed_prefill_prepare =
+            profile->glm_indexed_prefill_prepare;
+        g.glm_router_ahead = profile->glm_router_ahead;
+        g.glm_router_ahead_lookahead =
+            profile->glm_router_ahead_lookahead;
+    }
     if ((uint32_t)prompt->len >= g.ctx_size) {
         fprintf(stderr,
                 "ds4: prompt length %d leaves no GLM Metal context room (ctx %u)\n",
@@ -33924,6 +33933,7 @@ static int generate_metal_graph_raw_swa(
         bool                ssd_streaming,
         bool                ssd_streaming_cold,
         uint32_t            ssd_streaming_preload_experts,
+        const ds4_metal_ssd_profile *profile,
         int                 power_percent,
         uint32_t            prefill_chunk,
         const char        * directional_steering_file,
@@ -33968,6 +33978,7 @@ static int generate_metal_graph_raw_swa(
                                          ssd_streaming,
                                          ssd_streaming_cold,
                                          ssd_streaming_preload_experts,
+                                         profile,
                                          emit,
                                          done,
                                          emit_ud,
@@ -37089,6 +37100,7 @@ int ds4_engine_generate_argmax(
                                             e->ssd_streaming,
                                             e->ssd_streaming_cold,
                                             e->ssd_streaming_preload_experts,
+                                            &e->metal_ssd_profile,
                                             e->power_percent,
                                             e->prefill_chunk,
                                             e->directional_steering_file,
@@ -38688,7 +38700,39 @@ static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e) {
     if (recommended == 0) {
         fprintf(stderr,
                 "ds4: SSD streaming auto cache: recommended working set unavailable; "
-                "set --ssd-streaming-cache-experts N or NGB explicitly\n");
+                "cannot choose a safe cache automatically; set "
+                "--ssd-streaming-cache-experts N or NGB explicitly\n");
+        return false;
+    }
+
+    uint64_t headroom_bytes = e->residency_plan.headroom_bytes;
+    if (headroom_bytes == 0) {
+        headroom_bytes = recommended / 5u;
+        const uint64_t min_headroom = 2ull * 1024ull * 1024ull * 1024ull;
+        if (headroom_bytes < min_headroom) headroom_bytes = min_headroom;
+    }
+    uint64_t external_and_headroom =
+        e->residency_plan.external_reserved_bytes;
+    if (external_and_headroom > UINT64_MAX - headroom_bytes) {
+        external_and_headroom = UINT64_MAX;
+    } else {
+        external_and_headroom += headroom_bytes;
+    }
+    uint64_t reserved_bytes = 0;
+    uint64_t model_target_bytes = 0;
+    if (!ds4_ssd_working_set_after_reserve(
+            recommended,
+            e->residency_plan.runtime_bytes,
+            external_and_headroom,
+            &model_target_bytes,
+            &reserved_bytes)) {
+        fprintf(stderr,
+                "ds4: SSD streaming auto cache: context/runtime, external "
+                "reserve, and Metal headroom (%.2f GiB total) consume the "
+                "%.2f GiB recommended working set; reduce context or set an "
+                "explicit cache budget\n",
+                (double)reserved_bytes / 1073741824.0,
+                (double)recommended / 1073741824.0);
         return false;
     }
 
@@ -38706,13 +38750,25 @@ static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e) {
         return false;
     }
 
+    if (model_target_bytes <= non_routed_bytes ||
+        model_target_bytes - non_routed_bytes < per_expert_bytes) {
+        fprintf(stderr,
+                "ds4: SSD streaming auto cache: safe %.2f GiB model target "
+                "cannot fit %.2f GiB non-routed weights plus one %.2f MiB "
+                "expert\n",
+                (double)model_target_bytes / 1073741824.0,
+                (double)non_routed_bytes / 1073741824.0,
+                (double)per_expert_bytes / 1048576.0);
+        return false;
+    }
+
     const uint64_t max_model_experts = (uint64_t)DS4_N_LAYER * (uint64_t)DS4_N_EXPERT;
     ds4_ssd_cache_plan plan;
-    if (!ds4_ssd_auto_cache_plan(recommended,
-                                 non_routed_bytes,
-                                 per_expert_bytes,
-                                 max_model_experts,
-                                 &plan)) {
+    if (!ds4_ssd_cache_plan_for_model_target(model_target_bytes,
+                                              non_routed_bytes,
+                                              per_expert_bytes,
+                                              max_model_experts,
+                                              &plan)) {
         fprintf(stderr,
                 "ds4: SSD streaming auto cache could not compute a valid cache budget\n");
         return false;
@@ -38726,7 +38782,13 @@ static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e) {
     const uint64_t glm_auto_cap_bytes = 12ull * 1024ull * 1024ull * 1024ull;
     if (glm_auto_cap && effective_cache_bytes > glm_auto_cap_bytes) {
         uint64_t capped_experts = glm_auto_cap_bytes / per_expert_bytes;
-        if (capped_experts == 0) capped_experts = 1;
+        if (capped_experts == 0) {
+            fprintf(stderr,
+                    "ds4: GLM Metal auto cache cap cannot fit one %.2f MiB "
+                    "expert; set an explicit cache budget\n",
+                    (double)per_expert_bytes / 1048576.0);
+            return false;
+        }
         if (capped_experts > max_model_experts) capped_experts = max_model_experts;
         cache_experts = capped_experts > UINT32_MAX ?
             UINT32_MAX : (uint32_t)capped_experts;
@@ -38742,7 +38804,20 @@ static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e) {
             ds4_backend_name(e->backend),
             (double)recommended / 1073741824.0);
     fprintf(stderr,
-            "ds4:   using 80%% total for model + cached experts: %.2f GiB\n",
+            "ds4:   context/KV/scratch %.2f GiB + external pressure %.2f "
+            "GiB + Metal headroom %.2f GiB = %.2f GiB reserved\n",
+            (double)e->residency_plan.runtime_bytes / 1073741824.0,
+            (double)e->residency_plan.external_reserved_bytes / 1073741824.0,
+            (double)headroom_bytes / 1073741824.0,
+            (double)reserved_bytes / 1073741824.0);
+    fprintf(stderr,
+            "ds4:   safe model + cached expert target after reserves: %.2f "
+            "GiB\n",
+            (double)model_target_bytes / 1073741824.0);
+    fprintf(stderr,
+            "ds4:   target arithmetic: %.2f - %.2f = %.2f GiB\n",
+            (double)recommended / 1073741824.0,
+            (double)reserved_bytes / 1073741824.0,
             (double)plan.model_target_bytes / 1073741824.0);
     fprintf(stderr,
             "ds4:   non-routed weights: %.2f GiB\n",
@@ -38767,10 +38842,6 @@ static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e) {
                 "ds4:   GLM Metal auto cache capped at %.2f GiB; pass "
                 "--ssd-streaming-cache-experts NGB to override\n",
                 (double)glm_auto_cap_bytes / 1073741824.0);
-    }
-    if (plan.model_target_bytes <= non_routed_bytes) {
-        fprintf(stderr,
-                "ds4:   note: non-routed weights already fill the 80%% target; keeping a one-expert cache\n");
     }
     return true;
 #endif
@@ -39179,13 +39250,210 @@ static bool ds4_engine_preload_pro_q4_expert_tables(
 #endif
 }
 
+static bool ds4_engine_normalize_residency_request(
+        const ds4_engine_options *opt,
+        ds4_residency_mode       *mode_out) {
+    if (!opt || !mode_out) {
+        fprintf(stderr, "ds4: invalid residency mode\n");
+        return false;
+    }
+
+    ds4_residency_mode mode = opt->residency;
+    const bool has_ssd_options =
+        opt->ssd_streaming_cold ||
+        opt->ssd_streaming_cache_experts != 0 ||
+        opt->ssd_streaming_cache_bytes != 0 ||
+        opt->ssd_streaming_full_layers_set ||
+        opt->ssd_streaming_full_layers != 0 ||
+        opt->ssd_streaming_preload_experts != 0;
+    if (!ds4_residency_request_normalize(mode,
+                                         opt->ssd_streaming || has_ssd_options,
+                                         &mode)) {
+        fprintf(stderr,
+                "ds4: invalid residency mode or resident mode conflicts "
+                "with SSD streaming options\n");
+        return false;
+    }
+    *mode_out = mode;
+    return true;
+}
+
+static uint64_t ds4_model_tensor_bytes(const ds4_model *model) {
+    if (!model) return 0;
+    uint64_t bytes = 0;
+    for (uint64_t i = 0; i < model->n_tensors; i++) {
+        const uint64_t tensor_bytes = model->tensors[i].bytes;
+        if (bytes > UINT64_MAX - tensor_bytes) return UINT64_MAX;
+        bytes += tensor_bytes;
+    }
+    return bytes;
+}
+
+static bool ds4_file_size_bytes(const char *path, uint64_t *bytes_out) {
+    if (bytes_out) *bytes_out = 0;
+    if (!path || !path[0] || !bytes_out) return false;
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size < 0) return false;
+    *bytes_out = (uint64_t)st.st_size;
+    return true;
+}
+
+static bool ds4_engine_resolve_residency(
+        ds4_engine               *e,
+        const ds4_engine_options *opt,
+        bool                      load_slice,
+        uint32_t                  load_layer_start,
+        uint32_t                  load_layer_end,
+        bool                      load_output) {
+    if (!e || !opt) return false;
+
+    uint64_t model_bytes = 0;
+    if (load_slice) {
+        ds4_model_map_span_vec spans;
+        if (!weights_model_map_spans(&e->weights,
+                                     load_layer_start,
+                                     load_layer_end,
+                                     load_output,
+                                     &spans)) {
+            fprintf(stderr,
+                    "ds4: could not measure resident model slice %u:%u\n",
+                    load_layer_start,
+                    load_layer_end);
+            return false;
+        }
+        model_bytes = model_map_span_vec_total_bytes(&spans);
+        free(spans.v);
+    } else {
+        model_bytes = ds4_model_tensor_bytes(&e->model);
+    }
+    if (opt->mtp_path && opt->mtp_path[0]) {
+        uint64_t mtp_bytes = 0;
+        if (!ds4_file_size_bytes(opt->mtp_path, &mtp_bytes)) {
+            fprintf(stderr,
+                    "ds4: cannot stat MTP model while planning residency: %s\n",
+                    opt->mtp_path);
+            return false;
+        }
+        model_bytes = model_bytes > UINT64_MAX - mtp_bytes ?
+            UINT64_MAX : model_bytes + mtp_bytes;
+    }
+
+    const uint32_t context_size = opt->context_size != 0 ?
+        (uint32_t)opt->context_size : 32768u;
+    const ds4_context_memory context =
+        ds4_context_memory_estimate_with_prefill_mode(e->backend,
+                                                      (int)context_size,
+                                                      opt->prefill_chunk,
+                                                      false);
+    uint64_t recommended = 0;
+#ifndef DS4_NO_GPU
+    if (e->backend == DS4_BACKEND_METAL &&
+        e->residency_requested == DS4_RESIDENCY_AUTO) {
+        recommended = ds4_gpu_recommended_working_set_size();
+    }
+#endif
+
+    if (!ds4_residency_plan_make(e->backend == DS4_BACKEND_METAL,
+                                 e->residency_requested,
+                                 model_bytes,
+                                 context.total_bytes,
+                                 recommended,
+                                 opt->simulate_used_memory_bytes,
+                                 &e->residency_plan)) {
+        fprintf(stderr, "ds4: could not resolve residency plan\n");
+        return false;
+    }
+    e->residency = e->residency_plan.resolved;
+    e->ssd_streaming = e->residency == DS4_RESIDENCY_SSD;
+
+    fprintf(stderr,
+            "ds4: residency requested=%s resolved=%s: %s\n",
+            ds4_residency_mode_name(e->residency_requested),
+            ds4_residency_mode_name(e->residency),
+            ds4_residency_reason_name(e->residency_plan.reason));
+    if (e->residency_requested == DS4_RESIDENCY_AUTO &&
+        e->backend == DS4_BACKEND_METAL) {
+        fprintf(stderr,
+                "ds4:   model %.2f GiB + context/KV/scratch %.2f GiB + "
+                "headroom %.2f GiB = %.2f GiB required; budget %.2f GiB",
+                (double)e->residency_plan.model_bytes / 1073741824.0,
+                (double)e->residency_plan.runtime_bytes / 1073741824.0,
+                (double)e->residency_plan.headroom_bytes / 1073741824.0,
+                (double)e->residency_plan.required_bytes / 1073741824.0,
+                (double)e->residency_plan.budget_bytes / 1073741824.0);
+        if (e->residency_plan.external_reserved_bytes != 0) {
+            fprintf(stderr,
+                    " after %.2f GiB external reserve",
+                    (double)e->residency_plan.external_reserved_bytes /
+                        1073741824.0);
+        }
+        fputc('\n', stderr);
+    }
+    return true;
+}
+
+static const char *ds4_glm_router_ahead_mode_name(
+        ds4_glm_router_ahead_mode mode) {
+    switch (mode) {
+    case DS4_GLM_ROUTER_AHEAD_OFF: return "off";
+    case DS4_GLM_ROUTER_AHEAD_ADVISORY: return "advisory";
+    case DS4_GLM_ROUTER_AHEAD_INSTALL: return "install-experimental";
+    case DS4_GLM_ROUTER_AHEAD_AUTO: return "auto";
+    }
+    return "invalid";
+}
+
+static void ds4_engine_print_effective_metal_ssd_profile(
+        const ds4_engine *e) {
+    if (!e || e->backend != DS4_BACKEND_METAL || !e->ssd_streaming) return;
+    fprintf(stderr,
+            "ds4: effective profile=%s indexed-prefill-prepare=%s "
+            "router-ahead=%s lookahead=%u streaming-expert-readahead=%s\n",
+            e->metal_ssd_profile.name,
+            e->metal_ssd_profile.glm_indexed_prefill_prepare ? "on" : "off",
+            ds4_glm_router_ahead_mode_name(
+                    e->metal_ssd_profile.glm_router_ahead),
+            e->metal_ssd_profile.glm_router_ahead_lookahead,
+            e->metal_ssd_profile.streaming_expert_readahead ? "on" : "off");
+}
+
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
+    if (!out || !opt || !opt->model_path || !opt->model_path[0]) {
+        fprintf(stderr, "ds4: engine open needs a model path and output pointer\n");
+        if (out) *out = NULL;
+        return 1;
+    }
+    *out = NULL;
+    fprintf(stderr,
+            "ds4: build git=%s compiled=%s-%s runtime=%s\n",
+            ds4_build_git_sha(),
+            ds4_build_backend(),
+            ds4_build_arch(),
+            ds4_backend_name(opt->backend));
+    ds4_residency_mode residency_requested = DS4_RESIDENCY_AUTO;
+    if (!ds4_engine_normalize_residency_request(opt,
+                                                &residency_requested)) {
+        return 1;
+    }
+    if (residency_requested == DS4_RESIDENCY_SSD &&
+        !ds4_backend_supports_ssd_streaming(opt->backend)) {
+        fprintf(stderr,
+                "ds4: SSD residency is currently supported only with "
+                "Metal, CUDA, or ROCm\n");
+        return 1;
+    }
+    if (residency_requested == DS4_RESIDENCY_SSD &&
+        opt->mtp_path && opt->mtp_path[0]) {
+        fprintf(stderr, "ds4: SSD residency is not compatible with --mtp yet\n");
+        return 1;
+    }
+
     ds4_engine *e = xcalloc(1, sizeof(*e));
     e->model.fd = -1;
     e->mtp_model.fd = -1;
     e->backend = opt->backend;
     e->quality = opt->quality;
-    e->ssd_streaming = opt->ssd_streaming;
+    e->residency_requested = residency_requested;
     e->ssd_streaming_cold = opt->ssd_streaming_cold;
     e->ssd_streaming_full_layers_set = opt->ssd_streaming_full_layers_set;
     e->distributed = opt->distributed;
@@ -39227,6 +39495,10 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     uint32_t load_layer_start = opt->load_layer_start;
     uint32_t load_layer_end = opt->load_layer_end;
     bool load_output = opt->load_output;
+    const bool graph_backend = ds4_backend_uses_graph(opt->backend);
+    if (graph_backend) ds4_linux_graph_backend_set_oom_score(opt->backend);
+    model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only);
+    config_validate_model(&e->model);
     if (opt->distributed.role != DS4_DISTRIBUTED_NONE &&
         opt->distributed.layers.set)
     {
@@ -39239,12 +39511,42 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                 opt->distributed.layers.end;
         load_output = opt->distributed.layers.has_output;
     }
-
-    const bool graph_backend = ds4_backend_uses_graph(opt->backend);
-    if (graph_backend) ds4_linux_graph_backend_set_oom_score(opt->backend);
-    model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only);
-    if (opt->warm_weights) model_warm_weights(&e->model);
-    config_validate_model(&e->model);
+    weights_bind(&e->weights,
+                 &e->model,
+                 load_slice,
+                 load_layer_start,
+                 load_layer_end,
+                 load_output);
+    if (!ds4_engine_resolve_residency(e,
+                                      opt,
+                                      load_slice,
+                                      load_layer_start,
+                                      load_layer_end,
+                                      load_output)) {
+        ds4_engine_close(e);
+        return 1;
+    }
+    if (e->ssd_streaming && opt->mtp_path && opt->mtp_path[0]) {
+        fprintf(stderr,
+                "ds4: AUTO selected SSD residency, which is not compatible "
+                "with --mtp yet; use --resident only if the logged plan is safe\n");
+        ds4_engine_close(e);
+        return 1;
+    }
+    if (opt->warm_weights) {
+        if (e->ssd_streaming) {
+            fprintf(stderr,
+                    "ds4: --warm-weights ignored because residency resolved to SSD\n");
+        } else {
+            model_warm_weights(&e->model);
+        }
+    }
+    ds4_metal_ssd_profile_resolve(
+            opt,
+            DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA,
+            e->ssd_streaming,
+            &e->metal_ssd_profile);
+    ds4_engine_print_effective_metal_ssd_profile(e);
     if (e->ssd_streaming && !ds4_backend_supports_ssd_streaming(e->backend)) {
         fprintf(stderr, "ds4: --ssd-streaming is currently supported only with --metal/--cuda/--rocm\n");
         ds4_engine_close(e);
@@ -39266,12 +39568,6 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                     ds4_backend_name(e->backend));
         }
     }
-    weights_bind(&e->weights,
-                 &e->model,
-                 load_slice,
-                 load_layer_start,
-                 load_layer_end,
-                 load_output);
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
         if (opt->inspect_only) {
             *out = e;
@@ -39423,6 +39719,8 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         }
         ds4_gpu_set_quality(e->quality);
         ds4_gpu_set_glm_model(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA);
+        ds4_gpu_set_streaming_expert_readahead(
+                e->metal_ssd_profile.streaming_expert_readahead);
         ds4_gpu_set_ssd_streaming(e->ssd_streaming);
         if (!ds4_engine_configure_streaming_auto_cache(e)) {
             ds4_engine_close(e);
@@ -39720,6 +40018,10 @@ int ds4_engine_power(ds4_engine *e) {
     return e ? e->power_percent : 100;
 }
 
+ds4_residency_mode ds4_engine_residency(ds4_engine *e) {
+    return e ? e->residency : DS4_RESIDENCY_AUTO;
+}
+
 int ds4_engine_set_power(ds4_engine *e, int power_percent) {
     if (!e || power_percent < 1 || power_percent > 100) return 1;
     e->power_percent = power_percent;
@@ -39878,6 +40180,12 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         s->glm_graph.quality = e->quality;
         s->glm_graph.ssd_streaming = e->ssd_streaming;
         s->glm_graph.ssd_streaming_cold = e->ssd_streaming_cold;
+        s->glm_graph.glm_indexed_prefill_prepare =
+            e->metal_ssd_profile.glm_indexed_prefill_prepare;
+        s->glm_graph.glm_router_ahead =
+            e->metal_ssd_profile.glm_router_ahead;
+        s->glm_graph.glm_router_ahead_lookahead =
+            e->metal_ssd_profile.glm_router_ahead_lookahead;
         s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
         if (e->distributed.role == DS4_DISTRIBUTED_COORDINATOR) {
             char err[256];

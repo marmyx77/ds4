@@ -362,6 +362,7 @@ static uint64_t g_model_residency_count;
 static int g_model_residency_added_to_queue;
 static int g_glm_model_mode;
 static int g_ssd_streaming_mode;
+static int g_streaming_expert_readahead_mode = 1;
 static int g_glm_streaming_prefill_full_layer_runtime;
 static int g_metal4_runtime_available;
 static int g_metal4_family_supported;
@@ -3280,6 +3281,10 @@ void ds4_gpu_set_ssd_streaming(bool enabled) {
         fprintf(stderr,
                 "ds4: Metal SSD streaming mode enabled; full model residency and warmup are skipped\n");
     }
+}
+
+void ds4_gpu_set_streaming_expert_readahead(bool enabled) {
+    g_streaming_expert_readahead_mode = enabled ? 1 : 0;
 }
 
 void ds4_gpu_set_glm_streaming_prefill_full_layer(bool enabled) {
@@ -9090,7 +9095,7 @@ static void ds4_gpu_stream_expert_timing_note_cache_class(
 
 static int ds4_gpu_stream_expert_readahead_enabled(void) {
     return g_ssd_streaming_mode &&
-           getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_READAHEAD") == NULL;
+           g_streaming_expert_readahead_mode;
 }
 
 static void ds4_gpu_stream_expert_readahead_range(uint64_t offset, uint64_t len) {

@@ -32,6 +32,7 @@ typedef struct {
     const char *csv_path;
     const char *expert_profile_path;
     ds4_backend backend;
+    ds4_residency_mode residency;
     int threads;
     int ctx_start;
     int ctx_max;
@@ -45,6 +46,9 @@ typedef struct {
     uint32_t ssd_streaming_full_layers;
     uint32_t ssd_streaming_preload_experts;
     uint64_t simulate_used_memory_bytes;
+    ds4_toggle glm_indexed_prefill_prepare;
+    ds4_glm_router_ahead_mode glm_router_ahead;
+    ds4_toggle streaming_expert_readahead;
     double step_mul;
     const char *dump_frontier_logits_dir;
     ds4_dist_options dist;
@@ -272,8 +276,27 @@ static bench_config parse_options(int argc, char **argv) {
             c.backend = DS4_BACKEND_CPU;
         } else if (!strcmp(arg, "--quality")) {
             c.quality = true;
+        } else if (!strcmp(arg, "--glm-indexed-prefill-prepare")) {
+            c.glm_indexed_prefill_prepare = DS4_TOGGLE_ON;
+        } else if (!strcmp(arg, "--no-glm-indexed-prefill-prepare")) {
+            c.glm_indexed_prefill_prepare = DS4_TOGGLE_OFF;
+        } else if (!strcmp(arg, "--glm-router-ahead")) {
+            c.glm_router_ahead = DS4_GLM_ROUTER_AHEAD_ADVISORY;
+        } else if (!strcmp(arg, "--no-glm-router-ahead")) {
+            c.glm_router_ahead = DS4_GLM_ROUTER_AHEAD_OFF;
+        } else if (!strcmp(arg, "--glm-router-ahead-install")) {
+            c.glm_router_ahead = DS4_GLM_ROUTER_AHEAD_INSTALL;
+        } else if (!strcmp(arg, "--streaming-expert-readahead")) {
+            c.streaming_expert_readahead = DS4_TOGGLE_ON;
+        } else if (!strcmp(arg, "--no-streaming-expert-readahead")) {
+            c.streaming_expert_readahead = DS4_TOGGLE_OFF;
         } else if (!strcmp(arg, "--ssd-streaming")) {
+            c.residency = DS4_RESIDENCY_SSD;
             c.ssd_streaming = true;
+        } else if (!strcmp(arg, "--resident") ||
+                   !strcmp(arg, "--no-ssd-streaming")) {
+            c.residency = DS4_RESIDENCY_RESIDENT;
+            c.ssd_streaming = false;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
             c.ssd_streaming_cold = true;
         } else if (!strcmp(arg, "--ssd-streaming-cache-experts")) {
@@ -539,11 +562,16 @@ static void maybe_warn_distributed_step_shape(const bench_config *cfg, ds4_sessi
 }
 
 int main(int argc, char **argv) {
+    if (ds4_build_info_requested(argc, argv)) {
+        ds4_build_info_print(stdout);
+        return 0;
+    }
     bench_config cfg = parse_options(argc, argv);
 
     ds4_engine_options opt = {
         .model_path = cfg.model_path,
         .backend = cfg.backend,
+        .residency = cfg.residency,
         .n_threads = cfg.threads,
         .context_size = cfg.ctx_alloc,
         .prefill_chunk = cfg.prefill_chunk,
@@ -552,6 +580,9 @@ int main(int argc, char **argv) {
         .ssd_streaming_full_layers = cfg.ssd_streaming_full_layers,
         .ssd_streaming_preload_experts = cfg.ssd_streaming_preload_experts,
         .simulate_used_memory_bytes = cfg.simulate_used_memory_bytes,
+        .glm_indexed_prefill_prepare = cfg.glm_indexed_prefill_prepare,
+        .glm_router_ahead = cfg.glm_router_ahead,
+        .streaming_expert_readahead = cfg.streaming_expert_readahead,
         .power_percent = cfg.power_percent,
         .warm_weights = cfg.warm_weights,
         .quality = cfg.quality,
@@ -568,6 +599,8 @@ int main(int argc, char **argv) {
     }
     ds4_engine *engine = NULL;
     if (ds4_engine_open(&engine, &opt) != 0) return 1;
+    cfg.ssd_streaming =
+        ds4_engine_residency(engine) == DS4_RESIDENCY_SSD;
     log_context_memory(cfg.backend,
                        cfg.ctx_alloc,
                        cfg.prefill_chunk,

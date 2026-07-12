@@ -12150,8 +12150,27 @@ static server_config parse_options(int argc, char **argv) {
             c.tool_memory_max_ids = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
+        } else if (!strcmp(arg, "--glm-indexed-prefill-prepare")) {
+            c.engine.glm_indexed_prefill_prepare = DS4_TOGGLE_ON;
+        } else if (!strcmp(arg, "--no-glm-indexed-prefill-prepare")) {
+            c.engine.glm_indexed_prefill_prepare = DS4_TOGGLE_OFF;
+        } else if (!strcmp(arg, "--glm-router-ahead")) {
+            c.engine.glm_router_ahead = DS4_GLM_ROUTER_AHEAD_ADVISORY;
+        } else if (!strcmp(arg, "--no-glm-router-ahead")) {
+            c.engine.glm_router_ahead = DS4_GLM_ROUTER_AHEAD_OFF;
+        } else if (!strcmp(arg, "--glm-router-ahead-install")) {
+            c.engine.glm_router_ahead = DS4_GLM_ROUTER_AHEAD_INSTALL;
+        } else if (!strcmp(arg, "--streaming-expert-readahead")) {
+            c.engine.streaming_expert_readahead = DS4_TOGGLE_ON;
+        } else if (!strcmp(arg, "--no-streaming-expert-readahead")) {
+            c.engine.streaming_expert_readahead = DS4_TOGGLE_OFF;
         } else if (!strcmp(arg, "--ssd-streaming")) {
+            c.engine.residency = DS4_RESIDENCY_SSD;
             c.engine.ssd_streaming = true;
+        } else if (!strcmp(arg, "--resident") ||
+                   !strcmp(arg, "--no-ssd-streaming")) {
+            c.engine.residency = DS4_RESIDENCY_RESIDENT;
+            c.engine.ssd_streaming = false;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
             c.engine.ssd_streaming_cold = true;
         } else if (!strcmp(arg, "--ssd-streaming-cache-experts")) {
@@ -12250,6 +12269,10 @@ static server_config parse_options(int argc, char **argv) {
 
 #ifndef DS4_SERVER_TEST
 int main(int argc, char **argv) {
+    if (ds4_build_info_requested(argc, argv)) {
+        ds4_build_info_print(stdout);
+        return 0;
+    }
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));

@@ -170,6 +170,10 @@ extern "C" void ds4_gpu_set_ssd_streaming(bool enabled) {
     g_stream_batch_selected_cache.loaded = 0;
 }
 
+extern "C" void ds4_gpu_set_streaming_expert_readahead(bool enabled) {
+    (void)enabled;
+}
+
 extern "C" void ds4_gpu_set_glm_model(bool enabled) {
     (void)enabled;
 }

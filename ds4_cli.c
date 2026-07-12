@@ -1772,8 +1772,27 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
+        } else if (!strcmp(arg, "--glm-indexed-prefill-prepare")) {
+            c.engine.glm_indexed_prefill_prepare = DS4_TOGGLE_ON;
+        } else if (!strcmp(arg, "--no-glm-indexed-prefill-prepare")) {
+            c.engine.glm_indexed_prefill_prepare = DS4_TOGGLE_OFF;
+        } else if (!strcmp(arg, "--glm-router-ahead")) {
+            c.engine.glm_router_ahead = DS4_GLM_ROUTER_AHEAD_ADVISORY;
+        } else if (!strcmp(arg, "--no-glm-router-ahead")) {
+            c.engine.glm_router_ahead = DS4_GLM_ROUTER_AHEAD_OFF;
+        } else if (!strcmp(arg, "--glm-router-ahead-install")) {
+            c.engine.glm_router_ahead = DS4_GLM_ROUTER_AHEAD_INSTALL;
+        } else if (!strcmp(arg, "--streaming-expert-readahead")) {
+            c.engine.streaming_expert_readahead = DS4_TOGGLE_ON;
+        } else if (!strcmp(arg, "--no-streaming-expert-readahead")) {
+            c.engine.streaming_expert_readahead = DS4_TOGGLE_OFF;
         } else if (!strcmp(arg, "--ssd-streaming")) {
+            c.engine.residency = DS4_RESIDENCY_SSD;
             c.engine.ssd_streaming = true;
+        } else if (!strcmp(arg, "--resident") ||
+                   !strcmp(arg, "--no-ssd-streaming")) {
+            c.engine.residency = DS4_RESIDENCY_RESIDENT;
+            c.engine.ssd_streaming = false;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
             c.engine.ssd_streaming_cold = true;
         } else if (!strcmp(arg, "--ssd-streaming-cache-experts")) {
@@ -1937,6 +1956,10 @@ static cli_config parse_options(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+    if (ds4_build_info_requested(argc, argv)) {
+        ds4_build_info_print(stdout);
+        return 0;
+    }
     cli_config cfg = parse_options(argc, argv);
     if (cfg.gen.dump_tokens) {
         if (cfg.gen.prompt == NULL) {
@@ -1961,6 +1984,8 @@ int main(int argc, char **argv) {
         free(cfg.prompt_owned);
         return 1;
     }
+    cfg.engine.ssd_streaming =
+        ds4_engine_residency(engine) == DS4_RESIDENCY_SSD;
     cli_apply_model_sampling_defaults(engine, &cfg.gen);
     if (cfg.dist && cfg.dist->role == DS4_DISTRIBUTED_WORKER) {
         ds4_dist_generation_options dist_gen = {

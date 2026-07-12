@@ -162,13 +162,20 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     }
     opt(fp, c, "-t, --threads N", "CPU helper threads for host-side/reference work.");
     opt(fp, c, "--power N", "GPU duty-cycle target, 1..100. Default: 100");
-    opt(fp, c, "--ssd-streaming", "Metal/CUDA/ROCm: opt in to SSD-backed model streaming instead of full residency.");
+    para(fp, c, "Residency defaults to AUTO: Metal chooses full residency when the model plus context and safety headroom fit; otherwise it uses SSD streaming. Other backends remain resident unless explicitly overridden.");
+    opt(fp, c, "--ssd-streaming", "Force SSD-backed model streaming.");
+    opt(fp, c, "--resident, --no-ssd-streaming", "Force full model residency; fails if combined with SSD-only cache options.");
     opt(fp, c, "--ssd-streaming-cold", "SSD streaming: skip default popularity-based expert-cache preload.");
     opt(fp, c, "--ssd-streaming-cache-experts N|NGB", "SSD streaming: N is an exact dynamic expert count; NGB is a routed memory budget that also reserves two full prefill layers. Auto: 80% working set minus non-routed weights; GLM Metal caps lower.");
     opt(fp, c, "--ssd-streaming-full-layers N", "GLM Metal streaming: keep the first N routed layers fully resident. Default: auto from NGB expert budget; use 0 to disable.");
     opt(fp, c, "--ssd-streaming-preload-experts N", "SSD streaming: upfront popularity preload count. DeepSeek auto-seeds by default; GLM demand-fills unless N is explicit.");
+    opt(fp, c, "--glm-indexed-prefill-prepare | --no-glm-indexed-prefill-prepare", "Override GLM indexed-prefill layer preparation. GLM Metal+SSD default: on.");
+    opt(fp, c, "--glm-router-ahead | --no-glm-router-ahead", "Override GLM router-ahead advisory prefetch. GLM Metal+SSD default: advisory, one layer ahead.");
+    opt(fp, c, "--glm-router-ahead-install", "Experimental: allow predicted experts to enter the cache. Never selected by the default profile.");
+    opt(fp, c, "--streaming-expert-readahead | --no-streaming-expert-readahead", "Override OS expert readahead. GLM Metal+SSD default: off; other profiles: on.");
     opt(fp, c, "--simulate-used-memory NGB", "Diagnostic: lock N GiB before model load to simulate a smaller-memory machine.");
     opt(fp, c, "--prefill-chunk N", "Metal graph prefill chunk size. Default: auto (PRO long prompts use 8192; others use 4096).");
+    opt(fp, c, "--build-info", "Print git revision, compiled backend, and architecture, then exit.");
     if (full) {
         if (tool != DS4_HELP_BENCH) {
             opt(fp, c, "--mtp FILE", "Optional MTP support GGUF used for draft-token probes.");

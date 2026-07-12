@@ -91,6 +91,29 @@ typedef struct {
     bool debug;
 } ds4_distributed_options;
 
+/* Metal SSD tuning is resolved once when the engine opens.  Zero means AUTO
+ * so existing designated initializers keep source and behavior compatibility. */
+typedef enum {
+    DS4_TOGGLE_AUTO = 0,
+    DS4_TOGGLE_OFF,
+    DS4_TOGGLE_ON,
+} ds4_toggle;
+
+typedef enum {
+    DS4_GLM_ROUTER_AHEAD_AUTO = 0,
+    DS4_GLM_ROUTER_AHEAD_OFF,
+    DS4_GLM_ROUTER_AHEAD_ADVISORY,
+    DS4_GLM_ROUTER_AHEAD_INSTALL,
+} ds4_glm_router_ahead_mode;
+
+typedef struct {
+    const char *name;
+    bool glm_indexed_prefill_prepare;
+    ds4_glm_router_ahead_mode glm_router_ahead;
+    uint32_t glm_router_ahead_lookahead;
+    bool streaming_expert_readahead;
+} ds4_metal_ssd_profile;
+
 typedef struct {
     const char *model_path;
     const char *mtp_path;
@@ -110,8 +133,14 @@ typedef struct {
     uint32_t ssd_streaming_full_layers;
     uint32_t ssd_streaming_preload_experts;
     uint64_t simulate_used_memory_bytes;
+    ds4_toggle glm_indexed_prefill_prepare;
+    ds4_glm_router_ahead_mode glm_router_ahead;
+    uint32_t glm_router_ahead_lookahead;
+    ds4_toggle streaming_expert_readahead;
     bool warm_weights;
     bool quality;
+    ds4_residency_mode residency;
+    /* Legacy API opt-in. New callers should use residency. */
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
@@ -124,6 +153,16 @@ typedef struct {
     bool load_output;
     ds4_distributed_options distributed;
 } ds4_engine_options;
+
+bool ds4_toggle_parse(const char *value, ds4_toggle *out);
+bool ds4_glm_router_ahead_parse(
+        const char *value,
+        ds4_glm_router_ahead_mode *out);
+void ds4_metal_ssd_profile_resolve(
+        const ds4_engine_options *options,
+        bool is_glm,
+        bool ssd_streaming,
+        ds4_metal_ssd_profile *out);
 
 typedef void (*ds4_token_emit_fn)(void *ud, int token);
 typedef void (*ds4_generation_done_fn)(void *ud);
@@ -172,7 +211,13 @@ bool ds4_engine_glm_layer_payload_bytes(ds4_engine *e,
  * Pro and later shapes must use nonzero ids. */
 int ds4_engine_model_id(ds4_engine *e);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
+ds4_residency_mode ds4_engine_residency(ds4_engine *e);
 const char *ds4_backend_name(ds4_backend backend);
+const char *ds4_build_backend(void);
+const char *ds4_build_arch(void);
+const char *ds4_build_git_sha(void);
+void ds4_build_info_print(FILE *fp);
+bool ds4_build_info_requested(int argc, char **argv);
 bool ds4_think_mode_enabled(ds4_think_mode mode);
 const char *ds4_think_mode_name(ds4_think_mode mode);
 const char *ds4_think_max_prefix(void);

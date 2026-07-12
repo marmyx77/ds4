@@ -1197,6 +1197,7 @@ typedef struct {
     const char *regrade_trace_path;
     const char *case_sequence;
     ds4_backend backend;
+    ds4_residency_mode residency;
     int threads;
     int ctx_size;
     int max_tokens;
@@ -1213,6 +1214,9 @@ typedef struct {
     uint32_t ssd_streaming_full_layers;
     uint32_t ssd_streaming_preload_experts;
     uint64_t simulate_used_memory_bytes;
+    ds4_toggle glm_indexed_prefill_prepare;
+    ds4_glm_router_ahead_mode glm_router_ahead;
+    ds4_toggle streaming_expert_readahead;
     int soft_limit_reply_budget;
     int hard_limit_reply_budget;
     int soft_limit_think_close_rank;
@@ -1599,8 +1603,27 @@ static eval_config parse_options(int argc, char **argv) {
             c.backend = DS4_BACKEND_CPU;
         } else if (!strcmp(arg, "--quality")) {
             c.quality = true;
+        } else if (!strcmp(arg, "--glm-indexed-prefill-prepare")) {
+            c.glm_indexed_prefill_prepare = DS4_TOGGLE_ON;
+        } else if (!strcmp(arg, "--no-glm-indexed-prefill-prepare")) {
+            c.glm_indexed_prefill_prepare = DS4_TOGGLE_OFF;
+        } else if (!strcmp(arg, "--glm-router-ahead")) {
+            c.glm_router_ahead = DS4_GLM_ROUTER_AHEAD_ADVISORY;
+        } else if (!strcmp(arg, "--no-glm-router-ahead")) {
+            c.glm_router_ahead = DS4_GLM_ROUTER_AHEAD_OFF;
+        } else if (!strcmp(arg, "--glm-router-ahead-install")) {
+            c.glm_router_ahead = DS4_GLM_ROUTER_AHEAD_INSTALL;
+        } else if (!strcmp(arg, "--streaming-expert-readahead")) {
+            c.streaming_expert_readahead = DS4_TOGGLE_ON;
+        } else if (!strcmp(arg, "--no-streaming-expert-readahead")) {
+            c.streaming_expert_readahead = DS4_TOGGLE_OFF;
         } else if (!strcmp(arg, "--ssd-streaming")) {
+            c.residency = DS4_RESIDENCY_SSD;
             c.ssd_streaming = true;
+        } else if (!strcmp(arg, "--resident") ||
+                   !strcmp(arg, "--no-ssd-streaming")) {
+            c.residency = DS4_RESIDENCY_RESIDENT;
+            c.ssd_streaming = false;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
             c.ssd_streaming_cold = true;
         } else if (!strcmp(arg, "--ssd-streaming-cache-experts")) {
@@ -4116,7 +4139,28 @@ static void print_eval_report(const eval_ui *ui, int ncases, int passed, int fai
     }
 }
 
+static uint32_t eval_residency_context_hint(const eval_config *cfg) {
+    if (!cfg) return 32768u;
+    if (cfg->ctx_size > 0) return (uint32_t)cfg->ctx_size;
+
+    /* AUTO context is finalized only after tokenization. Do not let residency
+     * planning assume 32K when the requested generation or Think Max implies
+     * a much larger allocation. */
+    uint64_t hint = 32768u;
+    if (cfg->max_tokens > 0) hint += (uint32_t)cfg->max_tokens;
+    if (cfg->think_mode == DS4_THINK_MAX &&
+        hint < ds4_think_max_min_context()) {
+        hint = ds4_think_max_min_context();
+    }
+    if (hint > EVAL_MAX_CONTEXT) hint = EVAL_MAX_CONTEXT;
+    return (uint32_t)hint;
+}
+
 int main(int argc, char **argv) {
+    if (ds4_build_info_requested(argc, argv)) {
+        ds4_build_info_print(stdout);
+        return 0;
+    }
     eval_config cfg = parse_options(argc, argv);
     if (cfg.self_test_extractors) return run_extractor_self_tests();
     if (cfg.regrade_trace_path) return regrade_trace_file(cfg.regrade_trace_path);
@@ -4155,8 +4199,9 @@ int main(int argc, char **argv) {
         .model_path = cfg.model_path,
         .mtp_path = cfg.mtp_path,
         .backend = cfg.backend,
+        .residency = cfg.residency,
         .n_threads = cfg.threads,
-        .context_size = cfg.ctx_size > 0 ? cfg.ctx_size : 0,
+        .context_size = eval_residency_context_hint(&cfg),
         .mtp_draft_tokens = 1,
         .mtp_margin = 3.0f,
         .power_percent = cfg.power_percent,
@@ -4166,6 +4211,9 @@ int main(int argc, char **argv) {
         .ssd_streaming_full_layers = cfg.ssd_streaming_full_layers,
         .ssd_streaming_preload_experts = cfg.ssd_streaming_preload_experts,
         .simulate_used_memory_bytes = cfg.simulate_used_memory_bytes,
+        .glm_indexed_prefill_prepare = cfg.glm_indexed_prefill_prepare,
+        .glm_router_ahead = cfg.glm_router_ahead,
+        .streaming_expert_readahead = cfg.streaming_expert_readahead,
         .warm_weights = cfg.warm_weights,
         .quality = cfg.quality,
         .ssd_streaming = cfg.ssd_streaming,
@@ -4187,6 +4235,8 @@ int main(int argc, char **argv) {
         free(case_sequence);
         return 1;
     }
+    cfg.ssd_streaming =
+        ds4_engine_residency(engine) == DS4_RESIDENCY_SSD;
 
     int max_prompt_tokens = 0;
     int max_prompt_case = -1;

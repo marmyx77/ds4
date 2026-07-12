@@ -653,8 +653,27 @@ static agent_config parse_options(int argc, char **argv) {
             c.chdir_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
+        } else if (!strcmp(arg, "--glm-indexed-prefill-prepare")) {
+            c.engine.glm_indexed_prefill_prepare = DS4_TOGGLE_ON;
+        } else if (!strcmp(arg, "--no-glm-indexed-prefill-prepare")) {
+            c.engine.glm_indexed_prefill_prepare = DS4_TOGGLE_OFF;
+        } else if (!strcmp(arg, "--glm-router-ahead")) {
+            c.engine.glm_router_ahead = DS4_GLM_ROUTER_AHEAD_ADVISORY;
+        } else if (!strcmp(arg, "--no-glm-router-ahead")) {
+            c.engine.glm_router_ahead = DS4_GLM_ROUTER_AHEAD_OFF;
+        } else if (!strcmp(arg, "--glm-router-ahead-install")) {
+            c.engine.glm_router_ahead = DS4_GLM_ROUTER_AHEAD_INSTALL;
+        } else if (!strcmp(arg, "--streaming-expert-readahead")) {
+            c.engine.streaming_expert_readahead = DS4_TOGGLE_ON;
+        } else if (!strcmp(arg, "--no-streaming-expert-readahead")) {
+            c.engine.streaming_expert_readahead = DS4_TOGGLE_OFF;
         } else if (!strcmp(arg, "--ssd-streaming")) {
+            c.engine.residency = DS4_RESIDENCY_SSD;
             c.engine.ssd_streaming = true;
+        } else if (!strcmp(arg, "--resident") ||
+                   !strcmp(arg, "--no-ssd-streaming")) {
+            c.engine.residency = DS4_RESIDENCY_RESIDENT;
+            c.engine.ssd_streaming = false;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
             c.engine.ssd_streaming_cold = true;
         } else if (!strcmp(arg, "--ssd-streaming-cache-experts")) {
@@ -11046,6 +11065,10 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
 
 #ifndef DS4_AGENT_TEST_NO_MAIN
 int main(int argc, char **argv) {
+    if (ds4_build_info_requested(argc, argv)) {
+        ds4_build_info_print(stdout);
+        return 0;
+    }
     agent_config cfg = parse_options(argc, argv);
     if (cfg.chdir_path && chdir(cfg.chdir_path) != 0) {
         fprintf(stderr, "ds4-agent: failed to chdir to %s: %s\n",

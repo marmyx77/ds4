@@ -159,8 +159,64 @@ Then build:
 make                  # macOS Metal
 make cuda-spark       # Linux CUDA, DGX Spark / GB10
 make cuda-generic     # Linux CUDA, other local CUDA GPUs
-make cpu              # CPU-only diagnostics build
+make cpu              # CPU-only build, when supported by the selected branch
 ```
+
+On macOS, Metal artifacts live under `build/metal-arm64/`; the root `./ds4*`
+commands are Metal-only symlinks. CPU artifacts never replace those symlinks.
+The current GLM branch has a pre-existing `DS4_NO_GPU` compile blocker, so its
+`make cpu` target is intentionally non-publishing and reports that limitation
+instead of risking a mixed Metal/CPU checkout. Use `./ds4 --build-info` to see
+the exact git revision, compiled backend, and architecture.
+
+### Gold Metal + SSD profile for GLM 5.2
+
+On macOS, a bare GLM 5.2 invocation starts in AUTO residency. If the complete
+model plus context and conservative headroom do not fit the Metal recommended
+working set, AUTO selects SSD streaming and enables
+`glm52-metal-ssd-gold-v1`:
+
+- indexed-prefill layer preparation: on;
+- router-ahead prefetch: advisory, one layer ahead;
+- OS expert miss readahead: off.
+
+The indexed-prepare default is the same winner already present in this gold
+line, not a new kernel variant. Its independent paired A/B measured
+`3.88/4.10 t/s` OFF versus `9.60/10.28 t/s` ON (about 2.5x), with decode
+unchanged within variance and byte-identical greedy output. A later pinned
+sanity measured `3.77 t/s` OFF versus `8.48/9.29 t/s` ON (mean ratio 2.36x)
+with identical output SHA-256. This change promotes that verified switch into
+the scoped profile; it does not promote the later neutral or negative probes.
+The profile migration itself was re-run on the 288-token reference prompt:
+`3.75 -> 8.85 t/s` prefill (2.36x), `0.90 -> 0.86 t/s` decode (-4.4%), and
+identical greedy output SHA-256
+`43ad5f6400f1c3ba9399ced8be6cf28c607139284f5153138112bb9e5ab86993`.
+
+The advisory router mode prepares likely next-layer experts without installing
+predictions into the cache. The cache-installing variant remains experimental
+and is never selected by the default profile. DeepSeek and non-SSD execution
+keep the existing default profile.
+
+```sh
+./ds4 -m glm52.gguf -p "Reply exactly: OK" --nothink -n 2 --temp 0
+```
+
+Startup prints requested and resolved residency, the full memory arithmetic,
+build provenance, and the effective profile. Explicit controls take precedence
+over legacy environment variables, which take precedence over profile defaults:
+
+```sh
+--glm-indexed-prefill-prepare | --no-glm-indexed-prefill-prepare
+--glm-router-ahead | --no-glm-router-ahead
+--glm-router-ahead-install
+--streaming-expert-readahead | --no-streaming-expert-readahead
+--ssd-streaming | --resident
+```
+
+Use `--cuda`, `--rocm`, or `--cpu` only as explicit architecture requests.
+This GLM branch currently supports generation on Metal; unsupported GLM/backend
+combinations fail early instead of silently changing architecture. The main
+DeepSeek line retains its CUDA, ROCm, and CPU paths.
 
 `./ds4flash.gguf` is the default model path used by both binaries. Pass `-m` to
 select another supported GGUF from `./gguf/`. Run `./ds4 --help` and
@@ -193,12 +249,14 @@ Q4 requires the larger-memory machine class, so M3 Max Q4 numbers are `N/A`.
 
 ## Running models larger than RAM
 
-The normal Metal path tries to make the model resident in GPU-addressable
-memory. This is the fastest path and should remain your default when the model
-fits. When it does not fit, DwarfStar also has a Metal-only **SSD streaming**
-capacity mode. In this mode the non-routed model weights stay resident, while
-routed MoE experts are kept in an in-memory cache and loaded from the GGUF file
-on cache misses.
+Metal residency is automatic. At startup DwarfStar compares the GGUF tensor
+bytes plus context/KV/scratch and safety headroom with Metal's recommended
+working set. Models that fit use full residency; larger models use **SSD
+streaming** without requiring a flag. In streaming mode the non-routed model
+weights stay resident, while routed MoE experts are kept in an in-memory cache
+and loaded from the GGUF file on cache misses. Use `--resident` to force full
+residency or `--ssd-streaming` to force streaming; either choice and its memory
+arithmetic are printed at startup.
 
 Streaming is not as fast as fitting the full model in RAM. It still needs memory
 for non-routed weights, KV cache, graph scratch, activations, and the routed
@@ -207,7 +265,13 @@ Mac SSDs are fast enough to make cache misses tolerable. Long prefills can still
 be fast; generation is more sensitive to cache misses because every new token
 routes through experts again.
 
-Start with the automatic cache budget:
+Normally no residency flag is needed:
+
+```sh
+./ds4 -m ./ds4flash.gguf
+```
+
+To force SSD streaming while retaining its automatic cache budget:
 
 ```sh
 ./ds4 -m ./ds4flash.gguf --ssd-streaming
