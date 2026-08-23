@@ -1,7 +1,7 @@
 # I GGUF di Qwen3.6-35B-A3B sono stati rimossi il 2026-08-23
 
 Motivo: sul nodo il modello locale e' ora `Huihui-Qwen3.6-35B-A3B-abliterated-Q4_K`,
-servito da llama-server su `127.0.0.1:8080` (vedi ADR-30). I due file non abliterati
+servito da llama-server su `127.0.0.1:8080` (vedi ADR-32). I due file non abliterati
 occupavano 41,7 GB senza essere piu' usati da nulla.
 
 ## Cosa e' stato rimosso
