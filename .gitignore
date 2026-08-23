@@ -27,3 +27,4 @@ tests/test_q4k_top8
 tests/test_ssd_residency
 *.orig
 labestia_server.log
+qwen_server.log
