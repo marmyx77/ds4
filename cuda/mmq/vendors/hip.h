@@ -306,3 +306,9 @@ static __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigne
     }
     return c;
 }
+
+// ROCm 6.3 HIP has no __syncwarp. RDNA3 wave32 lanes run in lockstep, so only
+// the compiler ordering is needed (same shim as ds4_rocm.h).
+#ifndef __syncwarp
+#define __syncwarp(...) __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront")
+#endif
