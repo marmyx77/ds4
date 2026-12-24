@@ -15,6 +15,24 @@ static int ds4_rocm_is_gfx1151(void) {
     return cached;
 }
 
+/* gfx1100-gfx1103: same wave32 matrix instructions as gfx1151, but the tuned
+ * BLAS solution tables above do not apply to them. */
+static int ds4_rocm_is_gfx110x(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    int dev = 0;
+    cudaDeviceProp prop;
+    cached = cudaGetDevice(&dev) == cudaSuccess &&
+             cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+             strncmp(prop.gcnArchName, "gfx110", 6) == 0;
+    return cached;
+}
+
+static int ds4_rocm_gfx110x_flag(const char *name) {
+    const char *env = getenv(name);
+    return env ? env[0] != '0' : ds4_rocm_is_gfx110x();
+}
+
 /* The tuned paths are the production default on gfx1151. Setting an
  * individual selector to 0 keeps a simple fallback/debug escape hatch. */
 static int ds4_rocm_gfx1151_flag(const char *name) {

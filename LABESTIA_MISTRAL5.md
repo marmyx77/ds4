@@ -49,6 +49,21 @@ The greedy text of the 192-token run is identical. `DS4_ROCM_M5_Q2K_DECODE=0` se
 
 SSD: with 9,200 slots the decode part of that run had no cache misses; with 4,600 slots it had about 6,200 and fell to 9.9 t/s.
 
+## Prompt reading kernels (24/12)
+
+The rocBLAS half product, the MXFP4 expert product and the Q2_K expert product had no matrix-instruction path outside gfx1151. On gfx110x they now use `half_product_wmma`, `expert_mx_wmma` and `expert_q2k_wmma`.
+
+| 1,272-token prompt, `--mtp`, 160 tokens | Before | After |
+| --- | ---: | ---: |
+| Prefill, 4 runs before, 3 after | 68.1 / 62.2 / 61.8 / 62.4 t/s | 92.3 / 95.6 / 100.5 t/s |
+| Decode | 10.1 / 9.7 / 9.6 / 9.8 t/s | 14.6 / 14.4 / 14.5 t/s |
+
+KL of the next-token distribution against `--quality`, three prompts: before 0.0012 / 0.0037 / 0.0001, after 0.0013 / 0.0050 / 0.0002. A first Q2_K version that dropped the product of the two remainders gave 0.0234 on the longest prompt, so keep all four products. Greedy text can differ from the old kernels; the old kernels also gave two different texts over repeated runs.
+
+Switches, 0 selects the old path: `DS4_ROCM_HALF_WMMA`, `DS4_ROCM_M5_MX_WMMA`, `DS4_ROCM_M5_Q2K_WMMA`.
+
+ROCm 10.2 built for gfx1103 gave the same prefill speed as 6.3.1.
+
 ## Open
 
 - `ds4-bench` fails at the first snapshot: "failed to write session payload". Cause not investigated.

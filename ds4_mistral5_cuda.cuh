@@ -998,6 +998,73 @@ __global__ __launch_bounds__(128) void expert_mx_wmma(float *out, const float *x
         }
     }
 }
+
+/* Q2_K weights need more than BF16 keeps. Split weights and activations into
+ * a rounded BF16 part and its remainder, and sum the four products apart. */
+__global__ __launch_bounds__(128) void expert_q2k_wmma(float *out, const float *x,
+        const int *lists, const int *counts, const int *slots, const char *weights,
+        unsigned T, unsigned top_k, unsigned cols, unsigned rows, uint64_t stride, bool up, float clamp) {
+    using b16 = __bf16 __attribute__((ext_vector_type(16)));
+    using qwen4_rocm::float8;
+    const unsigned e = blockIdx.y, count = counts[e];
+    if (blockIdx.z * 16 >= count) return;
+    const int *list = lists + e * T;
+    const unsigned slot = slots ? slots[list[0]] : e;
+    const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+    const unsigned r0 = blockIdx.x * 64;
+    const char *base = weights + ((uint64_t)slot * rows + r0) * stride;
+    __shared__ __bf16 w[2][64][40], a[2][16][40];
+    for (unsigned first = blockIdx.z * 16; first < count; first += 16 * gridDim.z) {
+        const unsigned item = first + tid / 8;
+        const unsigned p = item < count ? list[item] : 0;
+        const unsigned src = (up ? p / top_k : p) * cols;
+        const unsigned col = (tid % 8) * 4;
+        float8 hh = {}, hl = {}, lh = {}, ll = {};
+        for (unsigned k = 0; k < cols; k += 32) {
+            const float4 v = *(const float4 *)(x + src + k + col);
+#pragma unroll
+            for (unsigned i = 0; i < 4; i++) {
+                const float f = ((const float *)&v)[i];
+                const __bf16 h = (__bf16)f;
+                a[0][tid / 8][col + i] = h;
+                a[1][tid / 8][col + i] = (__bf16)(f - (float)h);
+            }
+#pragma unroll
+            for (unsigned r = tid / 8; r < 64; r += 16) {
+                const float4 b = value4<10>(base + r * stride, k + col, nullptr, nullptr);
+#pragma unroll
+                for (unsigned i = 0; i < 4; i++) {
+                    const float f = ((const float *)&b)[i];
+                    const __bf16 h = (__bf16)f;
+                    w[0][r][col + i] = h;
+                    w[1][r][col + i] = (__bf16)(f - (float)h);
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (unsigned i = 0; i < 32; i += 16) {
+                b16 wh, wl, xh, xl;
+                __builtin_memcpy(&wh, &w[0][wave * 16 + lane % 16][i], sizeof(wh));
+                __builtin_memcpy(&wl, &w[1][wave * 16 + lane % 16][i], sizeof(wl));
+                __builtin_memcpy(&xh, &a[0][lane % 16][i], sizeof(xh));
+                __builtin_memcpy(&xl, &a[1][lane % 16][i], sizeof(xl));
+                hh = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xh, wh, hh);
+                hl = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xh, wl, hl);
+                lh = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xl, wh, lh);
+                ll = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xl, wl, ll);
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 8; i++) {
+            const unsigned at = first + i*2 + lane/16;
+            if (at >= count) continue;
+            const float y = hh[i] + ((hl[i] + lh[i]) + ll[i]);
+            out[(uint64_t)list[at] * rows + r0 + wave*16 + lane%16] =
+                up ? clamp_sqreluf(y, clamp) : y;
+        }
+    }
+}
 #endif
 
 /* Read a weight row once for several tokens routed to the same expert.
@@ -1777,12 +1844,19 @@ extern "C" int ds4_gpu_m5_expert_mm_tensor(
     const char *w = pool ? (const char *)pool->ptr : m5_gpu::weight_ptr(map, size, offset, bytes);
     if (!w) return 0;
 #ifdef __HIP_PLATFORM_AMD__
-    if (type == 39 && ds4_rocm_is_gfx1151() && !g_quality_mode) {
+    if (type == 39 && (ds4_rocm_is_gfx1151() || ds4_rocm_gfx110x_flag("DS4_ROCM_M5_MX_WMMA")) && !g_quality_mode) {
         const dim3 tiles(rows / 64, ne, tokens >= 2048 ? 4 : tokens >= 512 ? 2 : 1);
         m5_gpu::expert_mx_wmma<<<tiles, 128, 0, cuda_decode_stream()>>>(
             (float *)out->ptr, (const float *)x->ptr, (const int *)lists->ptr, (const int *)counts->ptr,
             pool ? (const int *)ids->ptr : NULL, w, tokens, top_k, cols, rows, stride, up, clamp);
         return m5_gpu::ok_launch("Mistral 5 expert MXFP4 WMMA");
+    }
+    if (type == 10 && !g_quality_mode && ds4_rocm_gfx110x_flag("DS4_ROCM_M5_Q2K_WMMA")) {
+        const dim3 tiles(rows / 64, ne, tokens >= 2048 ? 4 : tokens >= 512 ? 2 : 1);
+        m5_gpu::expert_q2k_wmma<<<tiles, 128, 0, cuda_decode_stream()>>>(
+            (float *)out->ptr, (const float *)x->ptr, (const int *)lists->ptr, (const int *)counts->ptr,
+            pool ? (const int *)ids->ptr : NULL, w, tokens, top_k, cols, rows, stride, up, clamp);
+        return m5_gpu::ok_launch("Mistral 5 expert Q2_K WMMA");
     }
 #else
     /* For mixed MXFP4/Q2_K use the usual CUDA MXFP4 product for up.

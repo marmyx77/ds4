@@ -6,7 +6,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "ds4_gpu.h"
 
@@ -162,6 +164,97 @@ static int check_up(uint32_t T) {
     return ok && !bad;
 }
 
+/* Grouped expert product used when reading a prompt. */
+static int check_grouped(uint32_t type, uint32_t T, int up) {
+    const uint32_t cols = up ? 768u : FE, rows = 256u, ne = 32u, top = 4u;
+    const uint64_t rb = type == 10u ? cols / 256u * 84u : cols / 32u * 17u;
+    const uint64_t bytes = (uint64_t)ne * rows * rb, pairs = (uint64_t)T * top;
+    const uint64_t xn = (up ? T : pairs) * cols;
+    uint8_t *pool = malloc(bytes);
+    float *x = malloc(xn * 4), *out = malloc(pairs * rows * 4);
+    int32_t *lists = calloc((uint64_t)ne * T, 4), *counts = calloc(ne, 4), *ids = malloc(pairs * 4);
+    if (!pool || !x || !out || !lists || !counts || !ids) return 0;
+    for (uint64_t i = 0; i + 4 <= bytes; i += 4) { const uint32_t v = rnd(); memcpy(pool + i, &v, 4); }
+    if (type == 10u) for (uint64_t i = 0; i < bytes; i += 84) {
+        const uint16_t d = (uint16_t)((8u + rnd() % 8u) << 10 | (rnd() & 1023u));
+        const uint16_t dm = (uint16_t)((rnd() & 1u) << 15 | (8u + rnd() % 8u) << 10 | (rnd() & 1023u));
+        memcpy(pool + i + 80, &d, 2); memcpy(pool + i + 82, &dm, 2);
+    } else for (uint64_t i = 0; i < bytes; i += 17) pool[i] = (uint8_t)(118u + rnd() % 8u);
+    for (uint64_t i = 0; i < xn; i++) x[i] = rndf();
+    for (uint32_t t = 0; t < T; t++) for (uint32_t k = 0; k < top; k++) {
+        const uint32_t e = (t + k * 7u + rnd() % 7u) % ne, p = t * top + k;
+        ids[p] = (int32_t)((e * 5u) % ne);
+        lists[(uint64_t)e * T + (uint32_t)counts[e]++] = (int32_t)p;
+    }
+    ds4_gpu_tensor *t[6] = {0};
+    const void *src[5] = {pool, x, lists, counts, ids};
+    const uint64_t len[5] = {bytes, xn * 4, (uint64_t)ne * T * 4, ne * 4u, pairs * 4};
+    int ok = 1;
+    for (int i = 0; i < 5; i++) ok = ok && (t[i] = ds4_gpu_tensor_alloc(len[i])) && ds4_gpu_tensor_write(t[i], 0, src[i], len[i]);
+    ok = ok && (t[5] = ds4_gpu_tensor_alloc(pairs * rows * 4)) &&
+         ds4_gpu_m5_expert_mm_tensor(t[5], t[1], t[2], t[3], t[4], t[0], NULL, 0, 0, type, ne, ne, T, top, cols, rows, up, 0.0f) &&
+         ds4_gpu_synchronize() && ds4_gpu_tensor_read(t[5], 0, out, pairs * rows * 4);
+    uint32_t bad = 0;
+    double worst = 0.0;
+    for (uint64_t p = 0; ok && p < pairs; p++) for (uint32_t r = 0; r < rows; r += 5u) {
+        const uint8_t *row = pool + ((uint64_t)ids[p] * rows + r) * rb;
+        const float *xr = x + (up ? p / top : p) * cols;
+        double y = 0.0, mag = 1e-30;
+        for (uint32_t c = 0; c < cols; c++) {
+            const double v = (type == 10u ? weight(row, c) : mx_weight(row, c)) * xr[c];
+            y += v; mag += fabs(v);
+        }
+        const double got = up ? sqrt(out[p * rows + r]) : out[p * rows + r];
+        const double err = fabs(got - (up && y < 0.0 ? 0.0 : y)) / mag;
+        if (err > worst) worst = err;
+        if (!(err < 1e-5)) bad++;
+    }
+    printf("Grouped type %u T=%u up=%d: worst relative error %.2e, failures %u %s\n", type, T, up, worst, bad, ok && !bad ? "PASS" : "FAIL");
+    for (int i = 0; i < 6; i++) ds4_gpu_tensor_free(t[i]);
+    free(pool); free(x); free(out); free(lists); free(counts); free(ids);
+    return ok && !bad;
+}
+
+/* Bulk Q8_0 product. It rounds scaled weights and activations to binary16,
+ * so the bound is that of two binary16 roundings, not of FP32. */
+static int check_q8(uint32_t T, uint32_t cols, uint32_t rows) {
+    const uint64_t rb = cols / 32u * 34u, bytes = ((uint64_t)rows * rb + 4095u) & ~UINT64_C(4095);
+    FILE *f = tmpfile();
+    uint8_t *w = MAP_FAILED;
+    if (f && !ftruncate(fileno(f), (off_t)bytes)) w = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(f), 0);
+    float *x = malloc((uint64_t)T * cols * 4), *out = malloc((uint64_t)T * rows * 4);
+    if (w == MAP_FAILED || !x || !out) return 0;
+    for (uint64_t i = 0; i + 4 <= bytes; i += 4) { const uint32_t v = rnd(); memcpy(w + i, &v, 4); }
+    for (uint64_t i = 0; i < (uint64_t)rows * rb; i += 34) {
+        const uint16_t d = (uint16_t)((5u + rnd() % 4u) << 10 | (rnd() & 1023u));
+        memcpy(w + i, &d, 2);
+    }
+    for (uint64_t i = 0; i < (uint64_t)T * cols; i++) x[i] = rndf();
+    ds4_gpu_tensor *gx = ds4_gpu_tensor_alloc((uint64_t)T * cols * 4), *go = ds4_gpu_tensor_alloc((uint64_t)T * rows * 4);
+    int ok = gx && go && ds4_gpu_set_model_fd(fileno(f)) && ds4_gpu_tensor_write(gx, 0, x, (uint64_t)T * cols * 4) &&
+             ds4_gpu_qwen4_matmul_q8_0_tensor(go, w, bytes, 0, cols, rows, gx, T) &&
+             ds4_gpu_synchronize() && ds4_gpu_tensor_read(go, 0, out, (uint64_t)T * rows * 4);
+    uint32_t bad = 0;
+    double worst = 0.0;
+    for (uint32_t t = 0; ok && t < T; t += 3u) for (uint32_t r = 0; r < rows; r += 7u) {
+        double y = 0.0, mag = 1e-30;
+        for (uint32_t c = 0; c < cols; c++) {
+            const uint8_t *b = w + (uint64_t)r * rb + c / 32u * 34u;
+            uint16_t d;
+            memcpy(&d, b, 2);
+            const double v = (double)half_to_float(d) * (int8_t)b[2u + c % 32u] * x[(uint64_t)t * cols + c];
+            y += v; mag += fabs(v);
+        }
+        const double err = fabs(out[(uint64_t)t * rows + r] - y) / mag;
+        if (err > worst) worst = err;
+        if (!(err < 1e-3)) bad++;
+    }
+    printf("Bulk Q8_0 T=%u %ux%u: worst relative error %.2e, failures %u %s\n", T, cols, rows, worst, bad, ok && !bad ? "PASS" : "FAIL");
+    ds4_gpu_tensor_free(gx); ds4_gpu_tensor_free(go);
+    munmap(w, bytes); fclose(f); free(x); free(out);
+    return ok && !bad;
+}
+
 int main(void) {
     const uint64_t bytes = (uint64_t)SLOTS * 1024u * ROW_BYTES;
     uint8_t *pool = malloc(bytes);
@@ -182,6 +275,13 @@ int main(void) {
     ok = ok && check(pool, g, 2, 766, 1);
     ok = check_up(1) && ok;
     ok = check_up(2) && ok;
+    ok = check_grouped(10u, 100, 0) && ok;
+    ok = check_grouped(10u, 530, 0) && ok;
+    ok = check_grouped(39u, 100, 1) && ok;
+    ok = check_grouped(39u, 530, 1) && ok;
+    ok = check_q8(33, 768, 72) && ok;
+    ok = check_q8(100, 3072, 200) && ok;
+    ok = check_q8(230, 1536, 1100) && ok;
     ds4_gpu_tensor_free(g);
     ds4_gpu_cleanup();
     free(pool);

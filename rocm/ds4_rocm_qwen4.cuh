@@ -1297,6 +1297,82 @@ __global__ void dense_rescale(float *out, const float *scales,
     if (i < (uint64_t)M*N) out[i] *= scales[i/M];
 }
 
+/* F16 x F16 product with FP32 accumulation, for GPUs where the BLAS library
+ * picks a VALU kernel. Four waves across rows, two across tokens, F x F
+ * matrix fragments per wave. K must be a multiple of 64. */
+template<unsigned F>
+__global__ __launch_bounds__(256) void half_product_wmma(float *out, const __half *w,
+        const __half *x, unsigned T, unsigned K, unsigned M, unsigned stride) {
+    using half16 = _Float16 __attribute__((ext_vector_type(16)));
+    using half8 = _Float16 __attribute__((ext_vector_type(8)));
+    const unsigned tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    constexpr unsigned rows = 64 * F, tokens = 32 * F, depth = 64;
+    constexpr unsigned na = rows * depth / 2048, nb = tokens * depth / 2048;
+    const unsigned r0 = blockIdx.x * rows, t0 = blockIdx.y * tokens;
+    const unsigned wr = (wave % 4) * 16 * F, wt = (wave / 4) * 16 * F;
+    /* Eight spare columns keep neighbouring rows off the same LDS bank. */
+    __shared__ _Float16 a[rows][depth+8], b[tokens][depth+8];
+    float8 acc[F][F] = {};
+    half8 aw[na], bx[nb];
+    auto fetch = [&](unsigned k0) {
+        #pragma unroll
+        for (unsigned i = 0; i < na; ++i) {
+            const unsigned idx = tid * 8 + i * 2048, r = r0 + idx / depth;
+            aw[i] = {};
+            if (r < M) __builtin_memcpy(&aw[i], w + (uint64_t)r*K + k0 + idx%depth, sizeof(aw[i]));
+        }
+        #pragma unroll
+        for (unsigned i = 0; i < nb; ++i) {
+            const unsigned idx = tid * 8 + i * 2048, t = t0 + idx / depth;
+            bx[i] = {};
+            if (t < T) __builtin_memcpy(&bx[i], x + (uint64_t)t*K + k0 + idx%depth, sizeof(bx[i]));
+        }
+    };
+    fetch(0);
+    for (unsigned k0 = 0; k0 < K; k0 += depth) {
+        #pragma unroll
+        for (unsigned i = 0; i < na; ++i) {
+            const unsigned idx = tid * 8 + i * 2048;
+            __builtin_memcpy(&a[idx/depth][idx%depth], &aw[i], sizeof(aw[i]));
+        }
+        #pragma unroll
+        for (unsigned i = 0; i < nb; ++i) {
+            const unsigned idx = tid * 8 + i * 2048;
+            __builtin_memcpy(&b[idx/depth][idx%depth], &bx[i], sizeof(bx[i]));
+        }
+        __syncthreads();
+        if (k0 + depth < K) fetch(k0 + depth);
+        #pragma unroll
+        for (unsigned k = 0; k < depth; k += 16) {
+            half16 av[F], bv[F];
+            #pragma unroll
+            for (unsigned i = 0; i < F; i++) {
+                __builtin_memcpy(&av[i], &a[wr + i*16 + lane%16][k], sizeof(av[i]));
+                __builtin_memcpy(&bv[i], &b[wt + i*16 + lane%16][k], sizeof(bv[i]));
+            }
+            #pragma unroll
+            for (unsigned i = 0; i < F; i++) {
+                #pragma unroll
+                for (unsigned j = 0; j < F; j++)
+                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(bv[j], av[i], acc[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < F; i++) {
+        #pragma unroll
+        for (unsigned j = 0; j < F; j++) {
+            const unsigned r = r0 + wr + i*16 + lane%16;
+            #pragma unroll
+            for (unsigned l = 0; l < 8; l++) {
+                const unsigned t = t0 + wt + j*16 + l*2 + lane/16;
+                if (t < T && r < M) out[(uint64_t)t*stride+r] = acc[i][j][l];
+            }
+        }
+    }
+}
+
 /* F16/Q8 products use FP32 accumulation and output, including strided
  * output slices. This gfx1151 library build's first heuristic is a slow VALU
  * kernel; use the measured zero-workspace WMMA solution after support checks.
@@ -1304,6 +1380,14 @@ __global__ void dense_rescale(float *out, const float *scales,
 static int dense_half_product(float *out, const __half *w, const __half *x,
         unsigned M, unsigned T, unsigned K, unsigned stride,
         float alpha, float beta, const char *label) {
+    if (T >= 32 && M >= 32 && !(K % 64) && alpha == 1.0f && beta == 0.0f &&
+        ds4_rocm_gfx110x_flag("DS4_ROCM_HALF_WMMA")) {
+        if (T >= 64 && M >= 128)
+            half_product_wmma<2><<<dim3((M+127)/128, (T+63)/64),256,0,0>>>(out, w, x, T, K, M, stride);
+        else
+            half_product_wmma<1><<<dim3((M+63)/64, (T+31)/32),256,0,0>>>(out, w, x, T, K, M, stride);
+        return launched();
+    }
     if (ds4_rocm_is_gfx1151() && g_hipblaslt_ready && T >= 32) {
         int version = 0;
         char revision[128] = {};
