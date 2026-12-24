@@ -332,6 +332,38 @@ __global__ static void matmul_f32_kernel(
     if (threadIdx.x == 0) out[tok * out_dim + row] = partial[0];
 }
 
+/* Two tokens in one block, so each weight is read once. The accumulation and
+ * the reduction order match matmul_f32_kernel for both rows. */
+__global__ static void matmul_f32_pair_kernel(
+        float *out,
+        const float *w,
+        const float *x,
+        uint32_t in_dim,
+        uint32_t out_dim) {
+    const uint32_t row = blockIdx.x, i0 = threadIdx.x;
+    const float *wr = w + (uint64_t)row * in_dim;
+    float s0 = 0.0f, s1 = 0.0f;
+    for (uint32_t i = i0; i < in_dim; i += 256u) {
+        const float v = wr[i];
+        s0 += v * x[i];
+        s1 += v * x[in_dim + i];
+    }
+    __shared__ float2 partial[256];
+    partial[i0] = make_float2(s0, s1);
+    __syncthreads();
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (i0 < stride) {
+            partial[i0].x += partial[i0 + stride].x;
+            partial[i0].y += partial[i0 + stride].y;
+        }
+        __syncthreads();
+    }
+    if (i0 == 0u) {
+        out[row] = partial[0].x;
+        out[out_dim + row] = partial[0].y;
+    }
+}
+
 __global__ static void repeat_hc_kernel(float *out, const float *row, uint32_t n_embd, uint32_t n_hc) {
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t n = (uint64_t)n_embd * n_hc;

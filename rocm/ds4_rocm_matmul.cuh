@@ -1297,6 +1297,11 @@ extern "C" int ds4_gpu_matmul_f32_tensor(ds4_gpu_tensor *out, const void *model_
                                         (int)out_dim);
         return cublas_ok(st, "f32 matmul");
     }
+    if (router_pair) {
+        matmul_f32_pair_kernel<<<(unsigned)out_dim, 256>>>((float *)out->ptr, w, (const float *)x->ptr,
+                                                           (uint32_t)in_dim, (uint32_t)out_dim);
+        return cuda_ok(cudaGetLastError(), "matmul_f32 pair launch");
+    }
     dim3 grid((unsigned)out_dim, (unsigned)n_tok, 1);
     matmul_f32_kernel<<<grid, 256>>>((float *)out->ptr, w, (const float *)x->ptr, in_dim, out_dim, n_tok);
     return cuda_ok(cudaGetLastError(), "matmul_f32 launch");

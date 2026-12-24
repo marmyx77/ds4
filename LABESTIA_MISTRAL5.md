@@ -35,6 +35,20 @@ HSA_OVERRIDE_GFX_VERSION=11.0.0 ./ds4 --rocm --ctx 2048 --mtp --think-low \
 
 Decode: first 921 bytes of redis.txt, 128 greedy tokens, single runs.
 
+## Q2_K decode kernel (24/12)
+
+The profile showed the Q2_K expert down projection at 14 GB/s of weights, against 75-81 GB/s for the Q8 products (GPU read limit measured here: 82 GB/s). `moe_down_accum_q2k_kernel` reads one 32-bit code word per lane instead of one word per 4 weights. `matmul_f32_pair_kernel` reads each router weight once for the two tokens of an MTP check.
+
+| Measure | Before | After |
+| --- | ---: | ---: |
+| Q2_K down, one token (`make test-mistral5-q2k-rocm`) | 724 us | 160 us |
+| Decode with MTP, 192 tokens, 3 alternating runs each | 10.61 / 10.12 / 9.95 t/s | 14.08 / 13.86 / 13.90 t/s |
+| avg_nll on redis.txt, 2,016 targets | 0.4354 | 0.4360 |
+
+The greedy text of the 192-token run is identical. `DS4_ROCM_M5_Q2K_DECODE=0` selects the generic kernel.
+
+SSD: with 9,200 slots the decode part of that run had no cache misses; with 4,600 slots it had about 6,200 and fell to 9.9 t/s.
+
 ## Open
 
 - `ds4-bench` fails at the first snapshot: "failed to write session payload". Cause not investigated.

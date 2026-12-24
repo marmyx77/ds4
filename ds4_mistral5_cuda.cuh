@@ -1275,6 +1275,73 @@ __global__ void moe_down_accum_kernel(float *out, const float *h_in,
     if ((threadIdx.x & 31u) == 0u) out[(uint64_t)t * LD + row] = acc;
 }
 
+/* Q2_K down projection for decode. Each lane reads one 32-bit word of 2-bit
+ * codes (16 weights) instead of one word per 4 weights, and R rows share the
+ * activations. A lane covers columns 4*word + 32*s, s = 0..3, of a 128-column
+ * half block; two 256-column blocks fill the 32 lanes. FE must be a multiple
+ * of 256. Grid: (ceil(LD / (4 * R)), T), blockDim = 128. */
+template<unsigned R>
+__global__ void moe_down_accum_q2k_kernel(float *out, const float *h_in,
+        const int32_t *top_idx, const float *top_w, const char *W_dn,
+        uint32_t T, uint32_t K, uint32_t FE, uint32_t LD,
+        uint64_t row_stride, uint64_t exp_stride) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row0 = (blockIdx.x * 4u + (threadIdx.x >> 5)) * R;
+    const uint32_t t = blockIdx.y;
+    if (t >= T || row0 >= LD) return;
+    const uint32_t half = (lane >> 3) & 1u, word = lane & 7u;
+    const uint32_t nb = FE >> 8;
+    float acc[R] = {};
+    for (uint32_t k = 0; k < K; k++) {
+        const uint32_t tk = t * K + k;
+        const int32_t ei = top_idx[tk];
+        if (ei < 0) continue;
+        const float wk = top_w[tk];
+        const char *w = W_dn + (uint64_t)(uint32_t)ei * exp_stride + (uint64_t)row0 * row_stride;
+        const float *h = h_in + (uint64_t)tk * FE + half * 128u + word * 4u;
+        float e[R] = {};
+        for (uint32_t ib = lane >> 4; ib < nb; ib += 2u) {
+            float4 x[4];
+            float sx[4];
+#pragma unroll
+            for (uint32_t s = 0; s < 4u; s++) {
+                x[s] = *(const float4 *)(h + ib * 256u + s * 32u);
+                sx[s] = (x[s].x + x[s].y) + (x[s].z + x[s].w);
+            }
+#pragma unroll
+            for (uint32_t r = 0; r < R; r++) {
+                if (row0 + r >= LD) break;
+                const char *b = w + r * row_stride + ib * sizeof(cuda_block_q2_K);
+                const uint32_t q = *(const uint32_t *)(b + 16u + half * 32u + word * 4u);
+                const uint2 sc = make_uint2(*(const uint32_t *)(b + half * 8u),
+                                            *(const uint32_t *)(b + half * 8u + 4u));
+                const __half2 d = *(const __half2 *)(b + 80u);
+                const float2 dd = __half22float2(d);
+                float pos = 0.0f, neg = 0.0f;
+#pragma unroll
+                for (uint32_t s = 0; s < 4u; s++) {
+                    const uint32_t c = (q >> (2u * s)) & 0x03030303u;
+                    const uint32_t m = (s < 2u ? sc.x : sc.y) >> (16u * (s & 1u) + 8u * (word >> 2));
+                    const float v = fmaf((float)(c & 255u), x[s].x,
+                                    fmaf((float)((c >> 8) & 255u), x[s].y,
+                                    fmaf((float)((c >> 16) & 255u), x[s].z,
+                                         (float)(c >> 24) * x[s].w)));
+                    pos = fmaf((float)(m & 15u), v, pos);
+                    neg = fmaf((float)((m >> 4) & 15u), sx[s], neg);
+                }
+                e[r] += dd.x * pos - dd.y * neg;
+            }
+        }
+#pragma unroll
+        for (uint32_t r = 0; r < R; r++) acc[r] = fmaf(wk, e[r], acc[r]);
+    }
+#pragma unroll
+    for (uint32_t r = 0; r < R; r++) {
+        const float v = sum(acc[r]);
+        if (lane == 0u && row0 + r < LD) out[(uint64_t)t * LD + row0 + r] = v;
+    }
+}
+
 /* 17. TP expert shard filter */
 __global__ void tp_filter_experts_kernel(int32_t *idx_out, float *w_out,
         const int32_t *idx_in, const float *w_in,
@@ -1337,6 +1404,18 @@ struct LaunchMoeDown {
 };
 
 } /* namespace m5_gpu */
+
+#ifdef __HIP_PLATFORM_AMD__
+/* DS4_ROCM_M5_Q2K_DECODE=0 selects the generic kernel for comparisons. */
+static bool m5_q2k_decode_enabled(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("DS4_ROCM_M5_Q2K_DECODE");
+        on = !(v && v[0] == '0');
+    }
+    return on != 0;
+}
+#endif
 
 extern "C" int ds4_gpu_m5_embed_replicate_tensor(
         ds4_gpu_tensor *R_out, const ds4_gpu_tensor *token_ids,
@@ -1827,6 +1906,14 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_tensor(
             (const float *)top_w->ptr, W, n_tokens, top_k, ff_exp, latent_dim, row_stride, exp_stride);
         return m5_gpu::ok_launch("Mistral 5 moe_down_mxfp4");
     }
+#ifdef __HIP_PLATFORM_AMD__
+    if (weight_type == 10u && (ff_exp & 255u) == 0u && m5_q2k_decode_enabled()) {
+        m5_gpu::moe_down_accum_q2k_kernel<1><<<dim3((latent_dim + 3u) / 4u, n_tokens), 128, 0, cuda_decode_stream()>>>(
+            (float *)out->ptr, (const float *)h_in->ptr, (const int32_t *)top_idx->ptr,
+            (const float *)top_w->ptr, W, n_tokens, top_k, ff_exp, latent_dim, row_stride, exp_stride);
+        return m5_gpu::ok_launch("Mistral 5 moe_down_q2k");
+    }
+#endif
     const m5_gpu::LaunchMoeDown fn{
         (float *)out->ptr, (const float *)h_in->ptr, (const int32_t *)top_idx->ptr,
         (const float *)top_w->ptr, W,
@@ -1861,6 +1948,14 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
             n_tokens, top_k, ff_exp, latent_dim, row_stride, exp_stride);
         return m5_gpu::ok_launch("Mistral 5 moe_down_buf_mxfp4");
     }
+#ifdef __HIP_PLATFORM_AMD__
+    if (weight_type == 10u && (ff_exp & 255u) == 0u && m5_q2k_decode_enabled()) {
+        m5_gpu::moe_down_accum_q2k_kernel<1><<<dim3((latent_dim + 3u) / 4u, n_tokens), 128, 0, cuda_decode_stream()>>>(
+            (float *)out->ptr, (const float *)h_in->ptr, (const int32_t *)slot_idx->ptr,
+            (const float *)top_w->ptr, (const char *)w_dn_pool->ptr, n_tokens, top_k, ff_exp, latent_dim, row_stride, exp_stride);
+        return m5_gpu::ok_launch("Mistral 5 moe_down_q2k");
+    }
+#endif
     const m5_gpu::LaunchMoeDown fn{
         (float *)out->ptr, (const float *)h_in->ptr, (const int32_t *)slot_idx->ptr,
         (const float *)top_w->ptr, (const char *)w_dn_pool->ptr,
