@@ -2787,6 +2787,11 @@ static int dist_coordinator_eval_span(
  * One-Shot Coordinator Generation Utilities
  * ========================================================================= */
 
+static bool dist_prompt_is_rendered_chat(const char *prompt) {
+    const char *bos = "<｜begin▁of▁sentence｜>";
+    return prompt && strncmp(prompt, bos, strlen(bos)) == 0;
+}
+
 static bool dist_json_utf8_valid(const char *s, size_t n) {
     for (size_t i = 0; i < n;) {
         unsigned char c = (unsigned char)s[i];
@@ -2871,8 +2876,7 @@ static int dist_write_logits_dump(
     }
 
     const int vocab = ds4_engine_vocab_size(state->engine);
-    const int argmax = dist_logits_argmax(
-        logits, ds4_engine_effective_vocab_size(state->engine));
+    const int argmax = dist_logits_argmax(logits, vocab);
     fprintf(fp,
             "{\n"
             "  \"source\":\"ds4-distributed\",\n"
@@ -3031,11 +3035,8 @@ static int dist_write_logprobs_dump(
     int rc = 0;
     const int eos = ds4_token_eos(state->engine);
     for (int generated = 0; generated < max_tokens; generated++) {
-        const int effective_vocab =
-            ds4_engine_effective_vocab_size(state->engine);
-        const int n = dist_logits_top_logprobs(
-            logits, effective_vocab, scores, k);
-        const int token = dist_logits_argmax(logits, effective_vocab);
+        const int n = dist_logits_top_logprobs(logits, ds4_engine_vocab_size(state->engine), scores, k);
+        const int token = dist_logits_argmax(logits, ds4_engine_vocab_size(state->engine));
         if (generated) fputs(",\n", fp);
         fprintf(fp, "    {\"step\":%d,\"selected\":", generated);
         dist_json_write_token(fp, state->engine, token);
@@ -3879,23 +3880,13 @@ static int dist_run_coordinator_generation(
     }
 
     ds4_tokens prompt = {0};
-    bool tokenized = false;
-    if (ds4_engine_prompt_is_rendered_chat(state->engine, gen->prompt)) {
-        tokenized = ds4_tokenize_rendered_chat_checked(state->engine, gen->prompt, &prompt);
+    if (dist_prompt_is_rendered_chat(gen->prompt)) {
+        ds4_tokenize_rendered_chat(state->engine, gen->prompt, &prompt);
     } else {
-        tokenized = ds4_encode_chat_prompt_checked(state->engine, gen->system, gen->prompt,
-                                                   gen->think_mode, &prompt);
-    }
-    if (!tokenized) {
-        fprintf(stderr, "ds4: distributed coordinator: failed to tokenize prompt\n");
-        ds4_tokens_free(&prompt);
-        ds4_session_free(session);
-        dist_route_plan_free(&plan);
-        return 1;
+        ds4_encode_chat_prompt(state->engine, gen->system, gen->prompt, gen->think_mode, &prompt);
     }
     if (prompt.len <= 0) {
         fprintf(stderr, "ds4: distributed coordinator: empty prompt\n");
-        ds4_tokens_free(&prompt);
         ds4_session_free(session);
         dist_route_plan_free(&plan);
         return 1;
@@ -4041,8 +4032,7 @@ static int dist_run_coordinator_generation(
     ds4_tokens_copy(&transcript, &prompt);
     while (generated < max_tokens) {
         int token = ds4_sample_logits(logits,
-                                      ds4_engine_effective_vocab_size(
-                                          state->engine),
+                                      ds4_engine_vocab_size(state->engine),
                                       gen->temperature,
                                       0,
                                       gen->top_p,
@@ -4626,6 +4616,16 @@ static bool dist_kv_layer_tensor_bytes(
         uint32_t n_index_comp,
         uint64_t *out) {
     if (!layout || !out) return false;
+    if (ds4_engine_is_glm_dsa(engine)) {
+        return ds4_engine_glm_layer_payload_bytes(engine,
+                                                  layer,
+                                                  layout->raw_live,
+                                                  layout->head_dim,
+                                                  layout->indexer_head_dim,
+                                                  n_comp,
+                                                  n_index_comp,
+                                                  out);
+    }
     uint64_t bytes = 0;
     uint64_t tmp = 0;
     if (!dist_u64_mul(layout->raw_live, layout->head_dim, &tmp) ||
@@ -4678,12 +4678,15 @@ static bool dist_kv_layout_matches(
            a->raw_live == b->raw_live;
 }
 
-static bool dist_kv_raw_live_valid(const ds4_dist_kv_layout *layout) {
+static bool dist_kv_raw_live_valid(ds4_engine *engine, const ds4_dist_kv_layout *layout) {
     if (!layout || layout->raw_window == 0 || layout->raw_cap == 0) return false;
-    const uint32_t expected =
+    const uint32_t max_live =
         layout->token_count < layout->raw_window ? layout->token_count : layout->raw_window;
-    return layout->raw_live == expected &&
-           layout->raw_live <= layout->raw_cap;
+    if (ds4_engine_is_glm_dsa(engine)) {
+        return layout->raw_live <= max_live &&
+               layout->raw_live <= layout->raw_cap;
+    }
+    return layout->raw_live == max_live && layout->raw_live <= layout->raw_cap;
 }
 
 static int dist_kv_parse_layer_payload(
@@ -4735,7 +4738,7 @@ static int dist_kv_parse_layer_payload(
         return 1;
     }
     if (got.n_layers != (uint32_t)ds4_engine_layer_count(engine) ||
-        !dist_kv_raw_live_valid(&got)) {
+        !dist_kv_raw_live_valid(engine, &got)) {
         if (errlen) snprintf(err, errlen, "distributed KV shard layout is invalid");
         return 1;
     }
@@ -5261,7 +5264,7 @@ int ds4_dist_session_load_payload(
         layout.ctx > (uint32_t)ds4_session_ctx(owner) ||
         layout.token_count >= (uint32_t)ds4_session_ctx(owner) ||
         layout.vocab != (uint32_t)ds4_engine_vocab_size(d->state.engine) ||
-        !dist_kv_raw_live_valid(&layout)) {
+        !dist_kv_raw_live_valid(d->state.engine, &layout)) {
         if (errlen) snprintf(err, errlen, "DS4 KV payload does not match current distributed runtime");
         return 1;
     }
@@ -5289,8 +5292,7 @@ int ds4_dist_session_load_payload(
             return 1;
         }
         if (tok > (uint32_t)INT_MAX ||
-            tok >= (uint32_t)ds4_engine_effective_vocab_size(
-                d->state.engine)) {
+            tok >= (uint32_t)ds4_engine_vocab_size(d->state.engine)) {
             free(tokens);
             free(logits);
             free(n_comp);
@@ -5659,10 +5661,6 @@ int ds4_dist_session_eval(
     }
     if (dist_session_ensure_route(d, err, errlen) != 0) return 1;
 
-    ds4_tokens transcript = {0};
-    ds4_tokens_copy(&transcript, checkpoint);
-    ds4_tokens_push(&transcript, token);
-
     int rc = dist_coordinator_eval_span(&d->state,
                                         owner,
                                         &d->plan,
@@ -5676,6 +5674,9 @@ int ds4_dist_session_eval(
                                         err,
                                         errlen);
     if (rc != 0) {
+        ds4_tokens transcript = {0};
+        ds4_tokens_copy(&transcript, checkpoint);
+        ds4_tokens_push(&transcript, token);
         if (dist_coordinator_rebuild_from_transcript(&d->state,
                                                      owner,
                                                      &d->plan,
@@ -5693,9 +5694,9 @@ int ds4_dist_session_eval(
             return 1;
         }
         d->plan_ready = true;
+        ds4_tokens_free(&transcript);
         rc = 0;
     }
-    ds4_tokens_free(&transcript);
     return rc;
 }
 
@@ -7011,6 +7012,17 @@ static int dist_worker_handle_snapshot_load(
         snprintf(err, sizeof(err), "invalid distributed snapshot load header");
     }
 
+    /* Reject a token_count larger than the worker context up front, before the
+     * allocation and the read loop below. token_count is only bounded to
+     * ~UINT32_MAX/4 by the header check above, so without this a peer could
+     * drive a multi-GB malloc and a full-length socket read before the
+     * matching-state check further down (which also tests token_count > ctx_size)
+     * finally rejects the request. */
+    if (!err[0] && begin.token_count > (uint32_t)state->ctx_size) {
+        dist_discard_bytes(upstream->fd, body_bytes);
+        snprintf(err, sizeof(err), "snapshot token count exceeds worker context size");
+    }
+
     int *tokens = NULL;
     if (!err[0]) {
         tokens = malloc((size_t)begin.token_count * sizeof(tokens[0]));
@@ -7028,8 +7040,7 @@ static int dist_worker_handle_snapshot_load(
         }
         uint32_t token = ntohl(wire_token);
         if (token > (uint32_t)INT_MAX ||
-            token >= (uint32_t)ds4_engine_effective_vocab_size(
-                state->engine)) {
+            token >= (uint32_t)ds4_engine_vocab_size(state->engine)) {
             snprintf(err, sizeof(err), "snapshot token id is outside the model vocabulary");
             tokens[i] = 0;
         } else {
@@ -7261,9 +7272,7 @@ static int dist_worker_process_work_payload(
             return -1;
         }
         uint32_t token = ntohl(wire_token);
-        if (token > (uint32_t)INT_MAX ||
-            token >= (uint32_t)ds4_engine_effective_vocab_size(
-                state->engine)) {
+        if (token > (uint32_t)INT_MAX || token >= (uint32_t)ds4_engine_vocab_size(state->engine)) {
             free(tokens);
             return dist_worker_upstream_send_work_error(upstream, request_id, "WORK token id is outside the model vocabulary");
         }

@@ -414,6 +414,13 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
     kv_le_put64(h + 40, payload_bytes);
 }
 
+/* routed-expert quantizations whose checkpoints the store keys on */
+bool ds4_kvstore_quant_bits_supported(int quant_bits) {
+    return quant_bits == 2 || quant_bits == 4 || quant_bits == 5 ||
+           quant_bits == 6 || quant_bits == 8 || quant_bits == 16 ||
+           quant_bits == 32;
+}
+
 bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
                              uint32_t *text_bytes) {
     uint8_t h[DS4_KVSTORE_FIXED_HEADER];
@@ -436,7 +443,7 @@ bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
     if (fread(tb, 1, sizeof(tb), fp) != sizeof(tb)) return false;
     *text_bytes = ds4_kvstore_le_get32(tb);
     e->text_bytes = *text_bytes;
-    return e->tokens != 0 && (e->quant_bits == 2 || e->quant_bits == 4);
+    return e->tokens != 0 && ds4_kvstore_quant_bits_supported(e->quant_bits);
 }
 
 bool ds4_kvstore_read_entry_file(const char *path, const char sha[41],
@@ -670,6 +677,22 @@ bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
            (prefix_len == 0 || memcmp(text, prefix, prefix_len) == 0);
 }
 
+/* Match the complete visible turn, including its closing delimiter, so an
+ * edited answer that just starts the same cannot hit. Decoding stops BEFORE
+ * evaluating EOS, however. In that case the next sync must evaluate it.
+ * Qwen's visible key may also include the newline following <|im_end|>. */
+size_t ds4_kvstore_visible_suffix_offset(ds4_engine *engine, const ds4_tokens *kv,
+                                         const char *text, size_t matched) {
+    const int eos = ds4_token_eos(engine);
+    if (eos < 0 || (kv->len && kv->v[kv->len - 1] == eos)) return matched;
+    size_t n = matched, len = 0;
+    if (n && text[n-1] == '\n') n--;
+    char *end = ds4_token_text(engine, eos, &len);
+    if (len && n >= len && !memcmp(text + n - len, end, len)) matched = n - len;
+    free(end);
+    return matched;
+}
+
 void ds4_kvstore_tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int n) {
     dst->len = 0;
     if (!src) return;
@@ -677,151 +700,24 @@ void ds4_kvstore_tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int 
     for (int i = 0; i < n; i++) ds4_tokens_push(dst, src->v[i]);
 }
 
-static bool kv_token_prefix_equal(const ds4_tokens *tokens,
-                                  const ds4_tokens *prefix) {
-    if (!tokens || !prefix || tokens->len < prefix->len) return false;
-    for (int i = 0; i < prefix->len; i++) {
-        if (tokens->v[i] != prefix->v[i]) return false;
-    }
-    return true;
+static void tokens_append(ds4_tokens *dst, const ds4_tokens *src) {
+    if (!dst || !src) return;
+    for (int i = 0; i < src->len; i++) ds4_tokens_push(dst, src->v[i]);
 }
 
-static bool kv_suffix_starts_with_utf8_continuation(const char *suffix) {
-    if (!suffix || !suffix[0]) return false;
-    return ((uint8_t)suffix[0] & 0xc0u) == 0x80u;
-}
-
-/* A token checkpoint can end between the bytes of one UTF-8 scalar.  Qwen's
- * strict tokenizer quite correctly rejects the resulting continuation-byte
- * suffix in isolation.  In that one case, reconstruct enough tokenizer
- * context to complete the scalar: the complete rendered exact prefix is the
- * conservative bound and keeps this rare recovery path simple.
- *
- * Retokenizing the combined text is safe only when it reproduces every loaded
- * token id before the checkpoint.  Generated histories can have a
- * non-canonical spelling of the same bytes, so byte equality alone is not
- * sufficient; reject those histories and leave the caller with a normal cache
- * miss rather than silently replacing their exact token semantics. */
-static bool kv_append_utf8_split_suffix(
-        ds4_engine       *engine,
-        const ds4_tokens *exact_prefix,
-        const char       *suffix_text,
-        ds4_tokens       *built) {
-    if (!kv_suffix_starts_with_utf8_continuation(suffix_text)) return false;
-
-    size_t prefix_text_len = 0;
-    char *prefix_text = ds4_kvstore_render_tokens_text(
-        engine, exact_prefix, &prefix_text_len);
-    /* Public tokenizer entry points take C strings.  A raw NUL in a sampled
-     * token history cannot be reconstructed through that API without losing
-     * bytes, so fail closed. */
-    if (memchr(prefix_text, '\0', prefix_text_len)) {
-        free(prefix_text);
-        return false;
-    }
-
-    kv_buf combined = {0};
-    kv_buf_append(&combined, prefix_text, prefix_text_len);
-    kv_buf_puts(&combined, suffix_text);
-    free(prefix_text);
-
-    ds4_tokens retokenized = {0};
-    const bool tokenized = ds4_tokenize_rendered_chat_checked(
-        engine, combined.ptr ? combined.ptr : "", &retokenized);
-    free(combined.ptr);
-    if (!tokenized || !kv_token_prefix_equal(&retokenized, exact_prefix)) {
-        ds4_tokens_free(&retokenized);
-        return false;
-    }
-
-    for (int i = exact_prefix->len; i < retokenized.len; i++) {
-        ds4_tokens_push(built, retokenized.v[i]);
-    }
-    ds4_tokens_free(&retokenized);
-    return true;
-}
-
-bool ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
+void ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
         ds4_engine *engine,
         const ds4_tokens *exact_prefix,
         const char *suffix_text,
         ds4_tokens *out) {
-    if (!engine || !exact_prefix || !out) return false;
+    ds4_tokens_copy(out, exact_prefix);
 
-    /* Qwen's structured renderer deliberately distinguishes template-authored
-     * control tokens from identical bytes supplied by a client.  A plain text
-     * suffix has lost that provenance, so retokenizing it as rendered chat can
-     * promote client text such as <|im_end|> into a control token.  Exact token
-     * prefix reuse is handled before this byte-prefix fallback in the server;
-     * reject every Qwen text reconstruction until cache entries carry trusted
-     * renderer segments (or the full canonical token stream) explicitly. */
-    if (ds4_engine_chat_format(engine) == DS4_CHAT_FORMAT_QWEN36) return false;
-
-    /* Build off to the side: callers often pass a reusable effective-prompt
-     * buffer, and a failed suffix tokenization must not leave it containing a
-     * valid-looking exact prefix followed by a partial/stale suffix. */
-    ds4_tokens built = {0};
-    ds4_tokens_copy(&built, exact_prefix);
+    ds4_tokens suffix = {0};
     /* The suffix may start with DS4 chat markers such as <｜User｜> or
      * </think>, so use the rendered-chat tokenizer, not plain text BPE. */
-    if (!ds4_tokenize_rendered_chat_checked(
-            engine, suffix_text ? suffix_text : "", &built)) {
-        /* Qwen rejects a suffix that starts midway through a UTF-8 scalar.
-         * Recover with full preceding context, but only if that reconstruction
-         * retains the exact loaded token prefix. */
-        if (!kv_append_utf8_split_suffix(
-                engine, exact_prefix, suffix_text ? suffix_text : "", &built)) {
-            ds4_tokens_free(&built);
-            return false;
-        }
-    }
-
-    ds4_tokens old = *out;
-    *out = built;
-    ds4_tokens_free(&old);
-    return true;
-}
-
-bool ds4_kvstore_build_prompt_from_exact_prefix_and_canonical_suffix(
-        ds4_engine *engine,
-        const ds4_tokens *exact_prefix,
-        const ds4_tokens *canonical_prompt,
-        const char *canonical_text,
-        size_t text_prefix_bytes,
-        ds4_tokens *out) {
-    if (!engine || !exact_prefix || !canonical_prompt || !canonical_text ||
-        !out || text_prefix_bytes > strlen(canonical_text)) {
-        return false;
-    }
-
-    size_t decoded = 0;
-    int token_boundary = text_prefix_bytes == 0 ? 0 : -1;
-    for (int i = 0;
-         i < canonical_prompt->len && decoded < text_prefix_bytes;
-         i++) {
-        size_t piece_len = 0;
-        char *piece = ds4_token_text(engine, canonical_prompt->v[i], &piece_len);
-        const size_t remaining = text_prefix_bytes - decoded;
-        const bool matches = piece && piece_len <= remaining &&
-            (piece_len == 0 ||
-             memcmp(piece, canonical_text + decoded, piece_len) == 0);
-        free(piece);
-        if (!matches) return false;
-        decoded += piece_len;
-        if (decoded == text_prefix_bytes) token_boundary = i + 1;
-    }
-    if (token_boundary < 0) return false;
-
-    ds4_tokens built = {0};
-    ds4_tokens_copy(&built, exact_prefix);
-    for (int i = token_boundary; i < canonical_prompt->len; i++) {
-        ds4_tokens_push(&built, canonical_prompt->v[i]);
-    }
-
-    ds4_tokens old = *out;
-    *out = built;
-    ds4_tokens_free(&old);
-    return true;
+    ds4_tokenize_rendered_chat(engine, suffix_text ? suffix_text : "", &suffix);
+    tokens_append(out, &suffix);
+    ds4_tokens_free(&suffix);
 }
 
 int ds4_kvstore_store_len(const ds4_kvstore *kc, int tokens) {
@@ -1060,12 +956,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                         char *err,
                                         size_t err_len) {
     if (!kc->enabled) return false;
-    /* Qwen controls carry provenance that a byte-only cache key cannot
-     * represent: client text may spell the same bytes as template-authored
-     * <|im_start|>/<|im_end|> tokens.  Loads are disabled for the same reason
-     * below; do not create unusable entries (or spend SSD writes) until the
-     * on-disk format records the exact canonical token prefix. */
-    if (ds4_engine_chat_format(engine) == DS4_CHAT_FORMAT_QWEN36) return false;
     if (!tokens || store_len < kc->opt.min_tokens) return false;
     const int original_len = tokens->len;
 
@@ -1073,7 +963,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     ds4_kvstore_tokens_copy_prefix(&store_tokens, tokens, store_len);
 
     const int quant_bits = ds4_engine_routed_quant_bits(engine);
-    if (quant_bits != 2 && quant_bits != 4) {
+    if (!ds4_kvstore_quant_bits_supported(quant_bits)) {
         ds4_tokens_free(&store_tokens);
         return false;
     }
@@ -1356,13 +1246,8 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
     if (result) memset(result, 0, sizeof(*result));
     if (effective_prompt) effective_prompt->len = 0;
     if (!kc->enabled || !prompt_text) return 0;
-    /* A Qwen byte key is not a token/provenance key: client data can spell the
-     * same control bytes as a different trusted template history. Qwen disk
-     * snapshots stay disabled until their index stores and compares the exact
-     * canonical token prefix. */
-    if (ds4_engine_chat_format(engine) == DS4_CHAT_FORMAT_QWEN36) return 0;
     const int quant_bits = ds4_engine_routed_quant_bits(engine);
-    if (quant_bits != 2 && quant_bits != 4) return 0;
+    if (!ds4_kvstore_quant_bits_supported(quant_bits)) return 0;
     const int model_id = ds4_engine_model_id(engine);
     const size_t prompt_bytes = strlen(prompt_text);
     int idx = ds4_kvstore_find_text_prefix(kc, prompt_text, model_id, quant_bits,
@@ -1416,35 +1301,23 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
     {
         const ds4_tokens *loaded_tokens = ds4_session_tokens(session);
         if (loaded_tokens && loaded_tokens->len == (int)hdr.tokens) {
-            bool prompt_ok = true;
+            loaded = (int)hdr.tokens;
             if (effective_prompt) {
                 /* The cache lookup was by bytes, but the graph state is still
                  * the exact token history stored in the payload.  Build the
                  * prompt from that exact history and tokenize only the text
                  * suffix after the byte prefix. */
-                prompt_ok =
-                    ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
-                        engine, loaded_tokens, prompt_text + text_bytes,
-                        effective_prompt);
-            }
-            if (prompt_ok) {
-                loaded = (int)hdr.tokens;
-                if (hooks && hooks->load && (hdr.ext_flags & hooks->ext_flag)) {
-                    hooks->load(hooks->ud, fp, hooks->load_wanted);
+                size_t offset = text_bytes;
+                if (hdr.ext_flags & (DS4_KVSTORE_EXT_RESPONSES_VISIBLE |
+                                     DS4_KVSTORE_EXT_THINKING_VISIBLE)) {
+                    offset = ds4_kvstore_visible_suffix_offset(
+                        engine, loaded_tokens, prompt_text, offset);
                 }
-            } else {
-                /* The payload itself may be intact, but it cannot be used for
-                 * this request if the text suffix failed strict tokenization.
-                 * Leave the file for a future valid request, discard the
-                 * loaded graph, and report a normal cache miss to the caller. */
-                ds4_session_invalidate(session);
-                kc->continued_last_store_tokens = 0;
-                kv_logf(kc, DS4_KVSTORE_LOG_WARNING,
-                        "%s: kv cache text suffix tokenization failed%s%s %s; treating as miss",
-                        kv_log_name(kc),
-                        responses_protocol ? " " : "",
-                        responses_protocol ? "RESPPROTO" : "",
-                        path);
+                ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
+                    engine, loaded_tokens, prompt_text + offset, effective_prompt);
+            }
+            if (hooks && hooks->load && (hdr.ext_flags & hooks->ext_flag)) {
+                hooks->load(hooks->ud, fp, hooks->load_wanted);
             }
         } else {
             ds4_session_invalidate(session);
@@ -1473,32 +1346,19 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
         const double load_ms = (kv_now_sec() - load_t0) * 1000.0;
         kc->continued_last_store_tokens = loaded;
         const char *key_kind = ds4_kvstore_key_kind(hdr.ext_flags);
-        bool consumed = false;
-        if (kc->opt.cold_max_tokens > 0 && loaded > kc->opt.cold_max_tokens) {
-            unlink(path);
-            consumed = true;
-            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                    "%s: kv cache hit text%s%s tokens=%d text=%u quant=%u key=%s load=%.1f ms consumed file=%s",
-                    kv_log_name(kc),
-                    responses_protocol ? " " : "",
-                    responses_protocol ? "RESPPROTO" : "",
-                    loaded, text_bytes, hdr.quant_bits, key_kind, load_ms, path);
-        } else {
-            ds4_kvstore_touch_file(path, hdr.hits + 1);
-            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                    "%s: kv cache hit text%s%s tokens=%d text=%u quant=%u key=%s load=%.1f ms file=%s",
-                    kv_log_name(kc),
-                    responses_protocol ? " " : "",
-                    responses_protocol ? "RESPPROTO" : "",
-                    loaded, text_bytes, hdr.quant_bits, key_kind, load_ms, path);
-        }
+        ds4_kvstore_touch_file(path, hdr.hits + 1);
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache hit text%s%s tokens=%d text=%u quant=%u key=%s load=%.1f ms file=%s",
+                kv_log_name(kc),
+                responses_protocol ? " " : "",
+                responses_protocol ? "RESPPROTO" : "",
+                loaded, text_bytes, hdr.quant_bits, key_kind, load_ms, path);
         if (result) {
             result->tokens = loaded;
             result->text_bytes = text_bytes;
             result->quant_bits = hdr.quant_bits;
             result->ext_flags = hdr.ext_flags;
             result->load_ms = load_ms;
-            result->consumed = consumed;
             result->path = kv_xstrdup(path);
         }
     }

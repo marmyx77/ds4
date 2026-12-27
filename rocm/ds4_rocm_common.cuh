@@ -3,6 +3,43 @@
 // Included from ds4_cuda.cu before more specialized modules; these helpers are
 // intentionally kept static in the single translation unit.
 
+static int ds4_rocm_is_gfx1151(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    int dev = 0;
+    cudaDeviceProp prop;
+    cached = cudaGetDevice(&dev) == cudaSuccess &&
+             cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+             strncmp(prop.gcnArchName, "gfx1151", 7) == 0 &&
+             (prop.gcnArchName[7] == '\0' || prop.gcnArchName[7] == ':');
+    return cached;
+}
+
+/* gfx1100-gfx1103: same wave32 matrix instructions as gfx1151, but the tuned
+ * BLAS solution tables above do not apply to them. */
+static int ds4_rocm_is_gfx110x(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    int dev = 0;
+    cudaDeviceProp prop;
+    cached = cudaGetDevice(&dev) == cudaSuccess &&
+             cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+             strncmp(prop.gcnArchName, "gfx110", 6) == 0;
+    return cached;
+}
+
+static int ds4_rocm_gfx110x_flag(const char *name) {
+    const char *env = getenv(name);
+    return env ? env[0] != '0' : ds4_rocm_is_gfx110x();
+}
+
+/* The tuned paths are the production default on gfx1151. Setting an
+ * individual selector to 0 keeps a simple fallback/debug escape hatch. */
+static int ds4_rocm_gfx1151_flag(const char *name) {
+    const char *env = getenv(name);
+    return env ? env[0] != '0' : ds4_rocm_is_gfx1151();
+}
+
 __global__ static void fill_f32_kernel(float *x, uint64_t n, float v) {
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = v;
@@ -313,11 +350,65 @@ __global__ static void matmul_f32_kernel(
     if (threadIdx.x == 0) out[tok * out_dim + row] = partial[0];
 }
 
+/* Two tokens in one block, so each weight is read once. The accumulation and
+ * the reduction order match matmul_f32_kernel for both rows. */
+__global__ static void matmul_f32_pair_kernel(
+        float *out,
+        const float *w,
+        const float *x,
+        uint32_t in_dim,
+        uint32_t out_dim) {
+    const uint32_t row = blockIdx.x, i0 = threadIdx.x;
+    const float *wr = w + (uint64_t)row * in_dim;
+    float s0 = 0.0f, s1 = 0.0f;
+    for (uint32_t i = i0; i < in_dim; i += 256u) {
+        const float v = wr[i];
+        s0 += v * x[i];
+        s1 += v * x[in_dim + i];
+    }
+    __shared__ float2 partial[256];
+    partial[i0] = make_float2(s0, s1);
+    __syncthreads();
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (i0 < stride) {
+            partial[i0].x += partial[i0 + stride].x;
+            partial[i0].y += partial[i0 + stride].y;
+        }
+        __syncthreads();
+    }
+    if (i0 == 0u) {
+        out[row] = partial[0].x;
+        out[out_dim + row] = partial[0].y;
+    }
+}
+
 __global__ static void repeat_hc_kernel(float *out, const float *row, uint32_t n_embd, uint32_t n_hc) {
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t n = (uint64_t)n_embd * n_hc;
     if (i >= n) return;
     out[i] = row[i % n_embd];
+}
+
+__global__ static void repeat_hc_rows_kernel(float *out, const float *rows, uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc) {
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t n = (uint64_t)n_tokens * n_hc * n_embd;
+    if (i >= n) return;
+
+    uint64_t hc_row = (uint64_t)n_hc * n_embd;
+    uint64_t tok = i / hc_row;
+    uint64_t embd = i % n_embd;
+    out[i] = rows[tok * n_embd + embd];
+}
+
+__global__ static void pack_slot_rows_f32_kernel(float *out, const float *slots, uint32_t n_rows, uint32_t width, uint32_t n_slots, uint32_t slot_cap) {
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t n = (uint64_t)n_rows * n_slots * width;
+    if (i >= n) return;
+
+    uint64_t col = i % width;
+    uint64_t slot = (i / width) % n_slots;
+    uint64_t row = i / ((uint64_t)n_slots * width);
+    out[i] = slots[((slot * slot_cap) + row) * width + col];
 }
 
 __global__ static void f32_to_f16_kernel(__half *out, const float *x, uint64_t n) {
@@ -374,4 +465,3 @@ __device__ static float f16_bits_to_f32(uint16_t bits) {
 __device__ static float dot4_f32(float4 a, float4 b) {
     return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
 }
-

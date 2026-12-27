@@ -1,48 +1,3 @@
-extern "C" int ds4_gpu_signal_selected_readback_ready(uint64_t *event_value) {
-    if (!event_value) return 0;
-    *event_value = 0;
-    if (!g_selected_readback_event) {
-        cudaError_t err =
-            cudaEventCreateWithFlags(&g_selected_readback_event,
-                                     cudaEventDisableTiming);
-        if (err != cudaSuccess) {
-            fprintf(stderr,
-                    DS4_GPU_LOG_PREFIX "selected readback event creation failed: %s\n",
-                    cudaGetErrorString(err));
-            (void)cudaGetLastError();
-            return 0;
-        }
-    }
-    cudaError_t err = cudaEventRecord(g_selected_readback_event, 0);
-    if (err != cudaSuccess) {
-        fprintf(stderr,
-                DS4_GPU_LOG_PREFIX "selected readback event record failed: %s\n",
-                cudaGetErrorString(err));
-        (void)cudaGetLastError();
-        return 0;
-    }
-    *event_value = ++g_selected_readback_event_value;
-    return 1;
-}
-
-extern "C" int ds4_gpu_commit_and_wait_selected_readback(uint64_t event_value, const char *label) {
-    if (event_value == 0 || !g_selected_readback_event) return 0;
-    cudaError_t err = cudaEventSynchronize(g_selected_readback_event);
-    if (err != cudaSuccess) {
-        fprintf(stderr,
-                DS4_GPU_LOG_PREFIX "selected readback wait failed for %s: %s\n",
-                label ? label : "selected-id readback",
-                cudaGetErrorString(err));
-        (void)cudaGetLastError();
-        return 0;
-    }
-    return 1;
-}
-
-extern "C" int ds4_gpu_wait_selected_readback_ready(uint64_t event_value, const char *label) {
-    return ds4_gpu_commit_and_wait_selected_readback(event_value, label);
-}
-
 extern "C" int ds4_gpu_tensor_read_after_selected_event(
         const ds4_gpu_tensor *tensor,
         uint64_t offset,
@@ -170,21 +125,19 @@ extern "C" void ds4_gpu_set_ssd_streaming(bool enabled) {
     g_stream_batch_selected_cache.loaded = 0;
 }
 
+extern "C" void ds4_gpu_set_glm_model(bool enabled) {
+    g_glm_model = enabled ? 1 : 0;
+}
+
+extern "C" void ds4_gpu_set_glm_streaming_prefill_full_layer(bool enabled) {
+    (void)enabled;
+}
+
 extern "C" void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts) {
     g_stream_expert_cache_budget = experts;
 }
 
-extern "C" void ds4_gpu_set_streaming_expert_cache_required_floor(
-        uint32_t experts) {
-    (void)experts;
-}
-
 extern "C" void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) {
-    (void)bytes;
-}
-
-extern "C" void ds4_gpu_set_streaming_expert_cache_slab_target_bytes(
-        uint64_t bytes) {
     (void)bytes;
 }
 
@@ -197,11 +150,6 @@ extern "C" uint64_t ds4_gpu_recommended_working_set_size(void) {
     }
     (void)free_b;
     return (uint64_t)total_b;
-}
-
-extern "C" int ds4_gpu_host_memory_snapshot(ds4_ssd_host_memory *out) {
-    if (out) memset(out, 0, sizeof(*out));
-    return 0;
 }
 
 extern "C" uint32_t ds4_gpu_stream_expert_cache_configured_count(void) {
@@ -299,16 +247,25 @@ extern "C" int ds4_gpu_stream_expert_cache_prepare_selected_batch(
 
 extern "C" int ds4_gpu_stream_expert_cache_load_layer(
         const ds4_gpu_stream_expert_table *table) {
-    if (!table) return 0;
-    return cuda_stream_layer_expert_cache_load(table->model_map,
-                                               table->model_size,
-                                               table->layer,
-                                               table->n_total_expert,
-                                               table->gate_offset,
-                                               table->up_offset,
-                                               table->down_offset,
-                                               table->gate_expert_bytes,
-                                               table->down_expert_bytes);
+    return cuda_stream_layer_start(table, false) && cuda_stream_layer_finish();
+}
+
+extern "C" int ds4_gpu_stream_expert_cache_advance_layer(
+        const ds4_gpu_stream_expert_table *t, const ds4_gpu_stream_expert_table *next) {
+    if (!t || (next && (next->layer != t->layer + 1u || next->model_map != t->model_map ||
+                        next->model_size != t->model_size))) return 0;
+    if (g_stream_layer_pending.slot && g_stream_layer_pending.slot->layer != t->layer) return 0;
+    if (!g_stream_layer_pending.slot) {
+        if (!cuda_stream_layer_start(t, true)) return 0;
+        g_stream_sweep_clock = g_stream_resident_clock;
+    }
+    if (!cuda_stream_layer_finish()) return 0;
+    const char *gate, *up, *down;
+    if (!cuda_stream_layer_expert_cache_apply(t->model_map, t->layer, t->n_total_expert,
+            t->gate_offset, t->up_offset, t->down_offset, t->gate_expert_bytes,
+            t->down_expert_bytes, &gate, &up, &down)) return 0;
+    if (!next) g_stream_sweep_clock = 0;
+    return !next || cuda_stream_layer_start(next, true);
 }
 
 extern "C" int ds4_gpu_stream_expert_cache_seed_from_layer_selected(
@@ -319,6 +276,7 @@ extern "C" int ds4_gpu_stream_expert_cache_seed_from_layer_selected(
         uint32_t                          n_selected) {
     if (!table) return 0;
     return cuda_stream_layer_expert_cache_seed_selected(table->model_map,
+                                                        table->model_size,
                                                         table->layer,
                                                         selected,
                                                         n_tokens,
@@ -332,9 +290,12 @@ extern "C" int ds4_gpu_stream_expert_cache_seed_from_layer_selected(
                                                         table->down_expert_bytes);
 }
 
+extern "C" int ds4_gpu_stream_expert_cache_finish_pending_batch(void) {
+    return cuda_stream_batch_selected_finish_pending_missing();
+}
+
 extern "C" int ds4_gpu_stream_expert_cache_release_layer_cache(void) {
-    cuda_stream_layer_expert_cache_release();
-    return 1;
+    return cuda_stream_layer_expert_cache_release();
 }
 
 extern "C" int ds4_gpu_stream_expert_cache_seed_experts(
@@ -342,11 +303,19 @@ extern "C" int ds4_gpu_stream_expert_cache_seed_experts(
         const int32_t                     *expert_ids,
         const uint32_t                    *expert_priorities,
         uint32_t                           n_experts) {
-    (void)table;
-    (void)expert_ids;
-    (void)expert_priorities;
-    (void)n_experts;
-    return 1;
+    if (!table) return 0;
+    return cuda_stream_resident_seed_experts(table->model_map,
+                                             table->model_size,
+                                             table->layer,
+                                             expert_ids,
+                                             expert_priorities,
+                                             n_experts,
+                                             table->n_total_expert,
+                                             table->gate_offset,
+                                             table->up_offset,
+                                             table->down_offset,
+                                             table->gate_expert_bytes,
+                                             table->down_expert_bytes);
 }
 
 extern "C" int ds4_gpu_routed_moe_set_selected_override(

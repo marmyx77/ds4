@@ -103,7 +103,6 @@ typedef struct {
     uint8_t quant_bits;
     uint8_t ext_flags;
     double load_ms;
-    bool consumed;
     char *path;
 } ds4_kvstore_load_result;
 
@@ -125,20 +124,13 @@ char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
                                      size_t *out_len);
 bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
                                    const char *prefix, size_t prefix_len);
+size_t ds4_kvstore_visible_suffix_offset(ds4_engine *engine, const ds4_tokens *kv,
+                                         const char *text, size_t matched);
 void ds4_kvstore_tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int n);
-bool ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
+void ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
         ds4_engine *engine,
         const ds4_tokens *exact_prefix,
         const char *suffix_text,
-        ds4_tokens *out);
-/* Keep an exact live checkpoint and append a suffix from an already-tokenized
- * canonical prompt. text_prefix_bytes must land exactly on a token boundary. */
-bool ds4_kvstore_build_prompt_from_exact_prefix_and_canonical_suffix(
-        ds4_engine *engine,
-        const ds4_tokens *exact_prefix,
-        const ds4_tokens *canonical_prompt,
-        const char *canonical_text,
-        size_t text_prefix_bytes,
         ds4_tokens *out);
 
 int ds4_kvstore_store_len(const ds4_kvstore *kc, int tokens);
@@ -223,5 +215,7 @@ char *ds4_kvstore_path_join(const char *dir, const char *name);
 char *ds4_kvstore_path_for_sha(ds4_kvstore *kc, const char sha[41]);
 void ds4_kvstore_le_put32(uint8_t *p, uint32_t v);
 uint32_t ds4_kvstore_le_get32(const uint8_t *p);
+
+bool ds4_kvstore_quant_bits_supported(int quant_bits);
 
 #endif
