@@ -2,6 +2,10 @@
   <img src="logo.svg" alt="DwarfStar logo" width="220">
 </p>
 
+> Personal fork of [antirez/ds4](https://github.com/antirez/ds4), kept in step with its `main`. It adds a faster Mistral 5
+> path for AMD RDNA3 graphics (Radeon 780M, ROCm 6.3.1): [build, run and measurements](LABESTIA_MISTRAL5.md).
+> The earlier `main`, based on [andreaborio/ds4](https://github.com/andreaborio/ds4), stays in the `archive/main-2026-07-15` branch.
+
 **DwarfStar** aims to be the best way to run a few excellent large
 language models on consumer hardware (that is, hardware that people
 can actually own). To reach this goal, we are building
